@@ -10,7 +10,7 @@
 
 <br>
 
-**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 80 cases in Release and 92 under `FASTALLOC_DEBUG` (plus 7 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, and a one-command cross-allocator benchmark verdict tool.
+**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 88 cases in Release and 107 under `FASTALLOC_DEBUG` (plus 11 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, and a one-command cross-allocator benchmark verdict tool.
 
 ---
 
@@ -22,7 +22,7 @@ FastAlloc is engineered for extreme multi-core scalability:
 - **Adaptive Slab Sizing:** OS-level memory mappings scale dynamically based on allocation size. Small objects use 64KB slabs, while larger objects scale up to 128KB (and up to 2MB dynamically). This balances throughput with memory efficiency, saving massive amounts of virtual memory versus fixed-density slabs.
 - **Lock-Free Memory Handoff:** Returning memory to other arenas is handled via isolated, lock-free MPSC (Multi-Producer, Single-Consumer) pending queues (`std::atomic::compare_exchange_weak`), eliminating O(N²) lock contention when threads deallocate cross-thread.
 - **Aggressive Memory Unmapping:** FastAlloc returns empty slabs to the OS aggressively (page-span cache with capped retention), keeping the footprint often smaller than the system `malloc` — measured 16 MB retained after purging a 1M-object workload vs 46.7 / 171.8 / 552.2 MB for glibc / jemalloc / mimalloc.
-- **Out-of-Lock Fresh Allocation:** fresh OS mappings (`VirtualAlloc` / `mmap`) for new slabs and large spans are made outside every spinlock, so slow page mapping on the growth path never blocks other threads. Known trade-off (documented in `docs/technical_design.md`): page-cache insertions and the release of fully-emptied slabs run under the short per-bin / per-class arena locks — bounded, syscall-only work; deferring span release out of the locks is tracked as future work.
+- **Bounded Work Under Locks:** page-cache insertions, the mapping of a new slab and the release of an emptied slab run under the short per-bin or per-class arena locks, so a slow page mapping stalls only that one (class, arena) stripe while the other classes and arenas stay available. Moving slab mapping and span release out of the locks is tracked as future work (documented in `docs/technical_design.md`).
 - **Exponential Spinlock Backoff:** Global stripe locks implement hardware-aware backoff (using `_mm_pause()` / `__builtin_ia32_pause()`) and `std::this_thread::yield()`, drastically improving stability under extreme contention.
 - **Memory-Safety Instrumentation (`FASTALLOC_DEBUG`):** front canaries, rear red zones, freed-block poisoning (use-after-free detection), slab/large-header magic validation, an exact allocation registry with double-free/invalid-free detection, leak reporting, a full statistics API and level-gated logging — all compiled out in release builds.
 - **Deterministic OOM Behaviour:** allocation failure returns `nullptr` cleanly; the allocator stays usable (verified by an OOM-injection test seam).
@@ -188,7 +188,8 @@ python3 analyze.py ../../benchmarks/results/cross_allocator_results.jsonl
 ```
 
 *Note (honest, re-measured on a 2-vCPU VM vs glibc 2.41 /
-jemalloc 5.3.0 / mimalloc 2.1.7, median of 5, one allocator per process):*
+jemalloc 5.3.0 / mimalloc 2.1.7, median of 5, one allocator per process;
+CI's benchmark-matrix job compares against mimalloc v3.6.1):*
 FastAlloc **wins 20/33 throughput cells vs glibc, 21/33 vs jemalloc and
 12/33 vs mimalloc**. It is fastest in every small-block pair workload at
 every thread count (small-mixed 1.24–1.51x vs glibc; random 1–4096 B up to
@@ -226,21 +227,23 @@ This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) 
 
 | Configuration | Tests | Status |
 | :--- | :--- | :--- |
-| Linux Release (`-O3 -march=native` + LTO, `-Wall -Wextra -Werror`) | 80 | all pass, zero warnings |
-| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 92 (incl. death tests; 1 debug-only skip by design) | all pass |
-| Linux AddressSanitizer + UBSan | 80 | zero memory errors |
-| Linux ThreadSanitizer | 80 | **zero data races** |
-| Linux LeakSanitizer | 80 | zero leaks |
-| Linux audit probes (`scripts/`, 14 ctest entries; filter with `ctest -R fast_alloc_probe`) | 14 | all pass (run by every POSIX ctest job: build-test Linux, sanitizers, leaks, WINVA-emulation) |
-| Windows/MSVC Release | 80 (2 POSIX-only runtime skips) | all pass |
-| Windows/MinGW UCRT64 Release (GCC 16.2) | 80 (2 POSIX-only runtime skips) | `ReallocFailurePreservesOriginal` platform-fails (OOM injection path differs — VirtualAlloc); remaining pass (last local run 2026-10-15) |
-| Windows/MinGW UCRT64 audit suite | 54 in tree (49 ran on 2026-10-15) | `EmptySlabReturnedToOs` platform-fails (`/proc/self/status` unavailable on Windows) |
+| Linux Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 88 | all pass, zero warnings |
+| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 107 (incl. death tests; 1 debug-only skip by design) | all pass |
+| Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 88 + 11 override cases | all pass |
+| Linux AddressSanitizer + UBSan | 88 | zero memory errors |
+| Linux ThreadSanitizer | 88 | **zero data races** |
+| Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 88 | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
+| Linux audit probes (`scripts/`, 16 ctest entries; filter with `ctest -R fast_alloc_probe`) | 16 | all pass (run by every POSIX ctest job: the Linux rows of build-test, sanitizers, Windows-VA emulation) |
+| Windows/MSVC Release and MSVC ASan | 88 (2 POSIX-only runtime skips) | run by CI on every push (`windows-latest`); see `docs/qa_report.md` §4 |
+| Windows/MinGW UCRT64 Release | not exercised by CI | last local run: `ApiTest.ReallocFailurePreservesOriginal` fails (OOM injection path differs — VirtualAlloc); the rest pass |
+| Windows/MinGW UCRT64 audit suite | not exercised by CI | last local run: `AuditSlab.EmptySlabReturnedToOs` fails (`/proc/self/status` unavailable on Windows) |
 | Benchmark checksums (132 suite cells + 92 gbench configs) | — | zero failures |
 
 CI runs on every push: ubuntu/windows × release/debug +
 clang builds, windows-msvc-asan (3x repeat), ASan+UBSan, TSan, LSan,
-Windows-VA emulation, and both benchmark jobs that execute *every*
-benchmark binary — see `docs/qa_report.md` §4 for the job table.
+the `new`/`delete` override job, Windows-VA emulation, the standalone fuzz
+campaigns, and both benchmark jobs that execute *every* benchmark binary —
+see `docs/qa_report.md` §4 for the job table.
 
 Reproduce locally:
 
@@ -250,7 +253,7 @@ cmake -B build-asan -DFASTALLOC_SANITIZE=address,undefined && cmake --build buil
 cmake -B build-tsan -DFASTALLOC_SANITIZE=thread && cmake --build build-tsan && ctest --test-dir build-tsan
 cmake -B build-lsan -DFASTALLOC_SANITIZE=leak && cmake --build build-lsan && ctest --test-dir build-lsan
 
-# Run adversarial audit probes only (14 entries):
+# Run the standalone probes only (16 entries):
 ctest --test-dir build -R fast_alloc_probe --output-on-failure
 ```
 

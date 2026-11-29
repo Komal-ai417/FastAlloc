@@ -31,7 +31,7 @@ bool Verify(const void* p, std::size_t n, std::size_t seed) {
 }
 } // namespace
 
-// ---- 1.1 every size-class boundary: N-1, N, N+1 for all classes -------------
+// ---- every size-class boundary: N-1, N, N+1 for all classes -------------
 TEST(AuditFunctional, AllClassBoundariesNMinus1NPlus1) {
     // Class c serves block (c+1)*16; request r maps to class (r+16-1)>>4.
     // Boundaries that matter: r where the class CHANGES: r = 16k+1 (new class
@@ -49,7 +49,7 @@ TEST(AuditFunctional, AllClassBoundariesNMinus1NPlus1) {
     }
 }
 
-// ---- 1.2 exhaustive every request size 1..8176 (the full small domain) ------
+// ---- exhaustive every request size 1..8176 (the full small domain) ------
 TEST(AuditFunctional, EverySmallSizeExhaustive) {
     std::size_t seed = 7;
     for (std::size_t r = 1; r <= 8176; ++r) {
@@ -61,7 +61,7 @@ TEST(AuditFunctional, EverySmallSizeExhaustive) {
     }
 }
 
-// ---- 1.3 powers of two +/- 1, small and large -------------------------------
+// ---- powers of two +/- 1, small and large -------------------------------
 TEST(AuditFunctional, PowersOfTwoAndNeighbours) {
     for (std::size_t e = 0; e <= 21; ++e) {
         std::size_t base = 1ull << e;
@@ -75,7 +75,7 @@ TEST(AuditFunctional, PowersOfTwoAndNeighbours) {
     }
 }
 
-// ---- 1.4 tiny/medium/large/huge ---------------------------------------------
+// ---- tiny/medium/large/huge ---------------------------------------------
 TEST(AuditFunctional, SizeRegimes) {
     const std::size_t sizes[] = {1, 2, 3, 15, 16, 17, 31, 32, 100, 1000, 4095, 4096, 8176,
                                  8177, 16384, 65536, 1 << 20, (1 << 20) + 1, 4 << 20, 16 << 20};
@@ -91,7 +91,7 @@ TEST(AuditFunctional, SizeRegimes) {
     }
 }
 
-// ---- 1.5 repeated allocate/free (same pointer reuse) ------------------------
+// ---- repeated allocate/free (same pointer reuse) ------------------------
 TEST(AuditFunctional, RepeatedAllocFreeSamePointer) {
     void* first = nullptr;
     for (int i = 0; i < 10000; ++i) {
@@ -104,7 +104,7 @@ TEST(AuditFunctional, RepeatedAllocFreeSamePointer) {
     }
 }
 
-// ---- 1.6 allocate without free (leak-only, no crash; stats live grows) -------
+// ---- allocate without free (leak-only, no crash; stats live grows) -------
 TEST(AuditFunctional, AllocateWithoutFree) {
     FastAllocStats before = fast_alloc_stats();
     std::vector<void*> keep;
@@ -114,7 +114,7 @@ TEST(AuditFunctional, AllocateWithoutFree) {
     for (void* p : keep) fast_free(p);
 }
 
-// ---- 1.7 free in arbitrary orders (fixed-seed permutations) -----------------
+// ---- free in arbitrary orders (fixed-seed permutations) -----------------
 TEST(AuditFunctional, FreeArbitraryOrders) {
     for (unsigned seed : {1u, 2u, 3u}) {
         std::vector<void*> ptrs;
@@ -130,7 +130,7 @@ TEST(AuditFunctional, FreeArbitraryOrders) {
     }
 }
 
-// ---- 1.8 alignment matrix: default + every supported power of two -----------
+// ---- alignment matrix: default + every supported power of two -----------
 TEST(AuditFunctional, AlignmentMatrixAllPowers) {
     for (std::size_t a = 2; a <= 4096; a *= 2) {
         for (std::size_t r : {1, 17, 100, 8176, 8192, 1 << 20}) {
@@ -154,14 +154,14 @@ TEST(AuditFunctional, AlignmentMatrixAllPowers) {
     }
 }
 
-// ---- 1.9 invalid alignments rejected ----------------------------------------
+// ---- invalid alignments rejected ----------------------------------------
 TEST(AuditFunctional, InvalidAlignmentRejected) {
     for (std::size_t a : {0u, 3u, 5u, 12u, 24u, 100u, 4095u, 8192u, 1u << 20}) {
         EXPECT_EQ(fast_aligned_alloc(a, 64), nullptr) << "a=" << a;
     }
 }
 
-// ---- 1.10 alignment x size-class boundary combinations ----------------------
+// ---- alignment x size-class boundary combinations ----------------------
 TEST(AuditFunctional, AlignmentTimesClassBoundaries) {
     for (std::size_t a : {16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u}) {
         for (std::size_t c : {1u, 2u, 15u, 16u, 31u, 32u, 255u, 256u, 511u}) {
@@ -177,7 +177,7 @@ TEST(AuditFunctional, AlignmentTimesClassBoundaries) {
     }
 }
 
-// ---- 1.11 realloc full semantics --------------------------------------------
+// ---- realloc full semantics --------------------------------------------
 TEST(AuditFunctional, ReallocSemanticsMatrix) {
     // realloc(NULL, n) == malloc(n)
     void* p = fast_realloc(nullptr, 100);
@@ -220,7 +220,7 @@ TEST(AuditFunctional, ReallocSemanticsMatrix) {
     }
 }
 
-// ---- 1.12 zero-size semantics ------------------------------------------------
+// ---- zero-size semantics ------------------------------------------------
 TEST(AuditFunctional, ZeroSizeUniquePointers) {
     // Distinctness is guaranteed among LIVE allocations; a freed pointer may
     // legitimately be recycled (glibc does the same). Hold 1000 live blocks.
@@ -241,7 +241,7 @@ TEST(AuditFunctional, ZeroSizeUniquePointers) {
     fast_free(q); fast_free(r);
 }
 
-// ---- 1.13 calloc zeroing + overflow ------------------------------------------
+// ---- calloc zeroing + overflow ------------------------------------------
 TEST(AuditFunctional, CallocZeroAndOverflow) {
     void* p = fast_calloc(1000, 8);
     ASSERT_NE(p, nullptr);
@@ -253,7 +253,7 @@ TEST(AuditFunctional, CallocZeroAndOverflow) {
     EXPECT_EQ(fast_calloc(SIZE_MAX / 2, 3), nullptr);
 }
 
-// ---- 1.14 huge sizes / SIZE_MAX neighbourhood ---------------------------------
+// ---- huge sizes / SIZE_MAX neighbourhood ---------------------------------
 // Two distinct regimes, asserted differently ON PURPOSE:
 //
 //  (a) Arithmetic-overflow neighbourhood: the header+size computation wraps
@@ -314,7 +314,7 @@ TEST(AuditFunctional, HugeAndOverflowSizes) {
     }
 }
 
-// ---- 1.15 full usable image writable for every class -------------------------
+// ---- full usable image writable for every class -------------------------
 TEST(AuditFunctional, FullUsableImageWritable) {
     for (std::size_t c = 1; c < NUM_SIZE_CLASSES; ++c) {
         std::size_t block = ClassIndexToSize(c);

@@ -285,9 +285,10 @@ static void BM_MallocFree_FastAlloc(benchmark::State& state) {
         for (int i = 0; i < batch; ++i) {
             void* ptr = fast_malloc(size);
             benchmark::DoNotOptimize(ptr);
-            // Store-time provenance: verify the pointer satisfies the plausibility
-            // predicate (>= 64 KB, < 2^47, 16-aligned) immediately after allocation.
-            if (FAST_UNLIKELY(ptr != nullptr && !IsPlausibleHeapPtr(ptr))) {
+            // Store-time provenance: verify the pointer satisfies the user-pointer
+            // plausibility predicate (inside the allocator's address range, 16-aligned)
+            // immediately after allocation.
+            if (FAST_UNLIKELY(ptr != nullptr && !IsPlausibleUserPtr(ptr))) {
                 guard_stats.ReportStoreTime(i, ptr);
                 violated = true;
             }
@@ -300,7 +301,7 @@ static void BM_MallocFree_FastAlloc(benchmark::State& state) {
         slots.FreezeWrites();
         for (int i = 0; i < batch; ++i) {
             void* p = slots.load(i);
-            // nullptr = a legitimate OOM return (skipped, as before).
+            // nullptr = a legitimate OOM return (skipped).
             if (p == nullptr) continue;
             void* w = (i < static_cast<int>(witness.size())) ? witness[i] : nullptr;
 
@@ -312,8 +313,9 @@ static void BM_MallocFree_FastAlloc(benchmark::State& state) {
                 violated = true;
                 continue;
             }
-            // Plausibility check: verify the pointer is valid heap memory before freeing.
-            if (FAST_UNLIKELY(!IsPlausibleHeapPtr(p))) {
+            // Plausibility check: verify the pointer can be one of the allocator's
+            // before freeing.
+            if (FAST_UNLIKELY(!IsPlausibleUserPtr(p))) {
                 guard_stats.ReportAllocatorReturn(i, p);
                 violated = true;
                 continue;

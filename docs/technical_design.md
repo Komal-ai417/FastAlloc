@@ -78,19 +78,33 @@ Dying threads and heavily contended thread queues return memory via 16 isolated,
 
 ---
 
-## 3. Link-Time Optimization (LTO) Integration
+## 3. Link-Time Optimization (LTO)
 
-Function call boundaries are a notable bottleneck for lightweight memory allocation routines. FastAlloc's build system implements Interprocedural Optimization (IPO/LTO) across target boundaries in `CMakeLists.txt`:
+Function call boundaries are a notable bottleneck for lightweight memory allocation routines. How whole-program optimization is switched on differs by compiler, and none of it applies to a build with `FASTALLOC_SANITIZE` set.
+
+**MSVC.** A Release build compiles every target with `/GL` and links it with `/LTCG`, through the compiler-specific options at the top of `CMakeLists.txt`.
+
+**GCC and Clang.** `CMakeLists.txt` asks CMake whether interprocedural optimization is available and, when it is, sets it on the library and on the five benchmark binaries:
 
 ```cmake
 include(CheckIPOSupported)
 check_ipo_supported(RESULT lto_supported)
-if(lto_supported)
+if(lto_supported AND NOT FASTALLOC_SANITIZE)
     set_property(TARGET fast_alloc PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
 ```
 
-This enables the compiler to optimize across the static library boundaries, allowing the hot-paths of `fast_malloc` and `fast_free` to be aggressively inlined directly into consumer loops.
+This lets the compiler optimize across the library's own translation units. The test binaries are left out of it, so that the instrumented paths stay easy to debug.
+
+Whether `lto_supported` is true depends on what else the configure enables. The project asks for C++ only (`project(FastAlloc ... LANGUAGES CXX)`), and googletest's own `project()` commands enable C as well, inside its directory. `check_ipo_supported` examines every enabled language in the top-level directory, finds no record of the C compiler there, and answers no. The consequence:
+
+- With `FASTALLOC_BUILD_TESTS=ON` (the default, and what the build and sanitizer jobs of the workflow use) no target is built with LTO.
+- With the tests switched off (how the benchmark jobs configure) the library and the benchmark binaries are.
+- A configure that enables C at the top level as well (`project(... LANGUAGES C CXX)`) gets LTO in every build without a sanitizer, on the library and the benchmark binaries only.
+
+Every executable built in a configure where the library has LTO has to carry the property as well: a library built this way holds intermediate code, and a link without the LTO flag cannot always read it. Clang rejects it (`libfast_alloc.a: error adding symbols: file format not recognized`). GCC accepts it where the system linker loads the compiler's LTO plugin by itself. That is why the test executables of a configure with both the tests and C at the top level still link with GCC and do not with Clang.
+
+The flags a build really carries are in `CMakeFiles/fast_alloc.dir/flags.make` of the build directory: `-flto=auto` with GCC 14, `-flto=thin` with Clang 19.
 
 
 ---
@@ -101,7 +115,7 @@ All of the following is gated behind `FASTALLOC_DEBUG` and costs nothing in
 release builds.
 
 ### Defense-in-depth on every block
-- **Front canary** — the old `_padding` dword of `FreeBlock` now holds
+- **Front canary** — the `_padding` dword of `FreeBlock` holds
   `0xC8C8C8C8`, written at allocation and validated at free; catches buffer
   underflows into the header.
 - **Rear red zone** — every byte from `user + requested_size` to the end of
@@ -127,6 +141,19 @@ pointer, size, call site, registry record and a backtrace (glibc), then
 aborts. Tests install their own handler or run faults in forked children
 (Google Test death tests).
 
+### Release builds: the live/free state stamp
+Without the registry, a release build decides whether a small block may be
+freed by a stamp in its header. A handed-out block carries the live stamp; a
+block on any free list (thread cache, pending queue, slab free list, or not
+yet carved) carries the free stamp; a free requires the live stamp and writes
+the free stamp. A second free of the same block therefore fails that check
+wherever the block sits on its list. Both stamps are mixed with a value that
+is made once per process and does not appear in the source, so a write that
+guesses the stamp revives nothing. A stamp copied out of a live block of the
+same process still passes, as does a complete forged header. Each thread
+cache resolves the two stamps when it is created, and the hot paths compare
+against that copy.
+
 ### Statistics without hot-path atomics
 Per-op counters are accumulated in the thread-local cache as plain
 increments and flushed to global relaxed atomics every 256 operations (and
@@ -136,29 +163,33 @@ global atomics had cost ~30 ns per operation.
 
 ## 5. Memory Retention Policy (v2.0.0)
 
-The page-span cache retention was reduced from an unbounded worst case of
-~8 GB (16 MB per bin × 513 bins) to:
+The page-span cache is bounded:
 
 - per-bin cap: 2 MB worth of spans (floor 2, ceiling 64 entries)
 - global cap: 64 MB (override with `FASTALLOC_PAGE_CACHE_MB`)
 - `fast_alloc_purge()` drops everything on demand
 
-Large-block realloc now shrinks in place (`mremap` on Linux, `MEM_DECOMMIT`
+Large-block realloc shrinks in place (`mremap` on Linux, `MEM_DECOMMIT`
 on Windows) and grows in place when adjacent VA allows (`MREMAP_MAYMOVE`),
 instead of always copy+remap.
 
 ## 6. Cross-Platform & Correctness Hardening (v2.0.0)
 
-- `_WIN32_WINNT >= 0x0600` pinned before any `windows.h` include (FLS APIs).
+- `_WIN32_WINNT >= 0x0600` is pinned before any `windows.h` include (FLS APIs).
 - Large-allocation rounding uses the **runtime** page size
-  (`OSMemory::GetPageSize()`), not the compile-time constant — fixing
-  wrong-size `munmap` and corrupted page-bin entries on 64 KB-page systems.
-- `pthread_key_create` / `FlsAlloc` results are checked; failure aborts
-  loudly instead of silently aliasing another library's TLS key 0.
-- The `GlobalHeap` singleton is intentionally leaked; an `atexit` flag
-  makes thread-cache destructors skip the global heap during process
-  shutdown, removing both destruction-order UB and the Windows
+  (`OSMemory::GetPageSize()`), not a compile-time constant, so sizes are right
+  on 64 KB-page systems.
+- `pthread_key_create` / `FlsAlloc` results are checked; failure aborts loudly
+  instead of silently aliasing another library's TLS key 0.
+- The `GlobalHeap` singleton is intentionally leaked; an `atexit` flag makes
+  thread-cache destructors skip the global heap during process shutdown,
+  removing both destruction-order UB and the Windows
   killed-thread-holding-a-lock deadlock.
-- `DeallocateBatch` routes every block by its **own** slab metadata
-  (arena + class), no longer assuming single-class batches.
-- ARM/AArch64 spin loops now emit `yield`.
+- ARM/AArch64 spin loops emit `yield`.
+- A pointer handed to `fast_free`/`fast_realloc` is judged by the allocator's
+  own address range before anything is read through it; large blocks carry a
+  live marker in every build; a block is returned only to the slab that owns
+  it, and a slab's free-list head is checked before it is read through.
+- `FASTALLOC_PAGE_CACHE_MB` is parsed once, in `src/page_cache_limit.h`, into a
+  byte count whose product cannot wrap in a 32-bit `size_t`; every value that
+  is not a positive integer within the range yields the default.

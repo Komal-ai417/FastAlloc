@@ -6,7 +6,7 @@ Runs EVERY benchmark in the repository and prints a per-category win/loss
 verdict with the exact multiplier ("MallocOnly 16B T=1: FastAlloc wins by
 1.29x", "Realloc 512B T=1: std wins by 1.29x", ...), for:
 
-  1. Legacy Google-Benchmark micro-suites (in-process, std vs FastAlloc):
+  1. Google-Benchmark micro-suites (in-process, std vs FastAlloc):
        fast_alloc_bench           (BM_MallocFree_{Std,FastAlloc})
        fast_alloc_bench_extended  (MallocOnly, FreeOnly, RandomSize, ScopedAlloc,
                                    LargeAlloc, Realloc, Calloc, HeavyContention)
@@ -34,9 +34,15 @@ Allocator discovery: jemalloc and mimalloc are located automatically (or via
 JEMALLOC_SO / MIMALLOC_SO env vars); missing allocators are skipped with a
 notice — the verdict table then covers whatever ran.
 
-Exit code: 0 unless a bench_suite checksum fails (rc=42) or a benchmark
-crashes twice — a failed allocator run is reported as such, never silently
-dropped.
+Exit code:
+  0  every run of this invocation completed and passed its checksum
+  1  a suite cell failed its block checksum (bench_suite exit code 42)
+  2  a run of this invocation failed or crashed (a suite cell is retried
+     once and counts as failed when both attempts fail), or its output
+     could not be parsed
+A failed run is listed in the "RUN FAILURES" block and never silently
+dropped. The JSONL keeps the records of earlier invocations, so a cell that
+failed here can still show an older result in the tables.
 """
 
 import argparse
@@ -63,6 +69,23 @@ SUITE_WORKLOADS = [
 PAIR_WORKLOADS = ["tiny", "small-mixed", "random-1-4096"]  # latency percentiles
 VERDICT_EPS = 1.02  # within +/-2% => statistical tie
 PER_CELL_TIMEOUT = 1800  # seconds per bench_suite invocation
+
+# Every run of this invocation that failed, crashed or timed out, as one line
+# each. The exit code of the whole comparison depends on this list.
+RUN_FAILURES = []
+
+
+def note_failure(message):
+    RUN_FAILURES.append(message)
+
+
+def describe_rc(rc):
+    """A subprocess return code in words: a negative one is a signal."""
+    if rc < 0:
+        return f"killed by signal {-rc}"
+    if rc == 124:
+        return "timed out"
+    return f"exit code {rc}"
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +242,8 @@ def phase_gbench(build, tmpdir, cache=None):
             continue
         print(f"  -- {binname}: ", end="", flush=True)
         fams = gbench_families(binary)
+        if not fams:
+            note_failure(f"gbench {binname}: no benchmark could be listed")
         pairs = {}
         for fam in fams:
             outjson = Path(cache or tmpdir) / f"{binname}_{fam}.json"
@@ -240,12 +265,17 @@ def phase_gbench(build, tmpdir, cache=None):
             rc, _ = run(cmd, timeout=1800)
             if rc != 0:
                 print(f"[{fam} rc={rc}]", end=" ", flush=True)
+                note_failure(f"gbench {binname} family {fam}: {describe_rc(rc)}")
                 continue
             try:
                 data = json.loads(outjson.read_text())
             except Exception:
+                note_failure(f"gbench {binname} family {fam}: output is not JSON")
                 continue
-            for b in data.get("benchmarks", []):
+            if not data.get("benchmarks"):
+                note_failure(f"gbench {binname} family {fam}: no benchmark in the output")
+                continue
+            for b in data["benchmarks"]:
                 _absorb_bench(pairs, b)
         print(f"{len(pairs)} paired configs")
         rows.extend(_pairs_to_rows(pairs, binname))
@@ -327,6 +357,8 @@ def run_suite_cell(binary, alloc, workload, threads, reps, ops, jsonl):
         if rc == 0:
             return True, out
         print(f"      [attempt {attempt} rc={rc}]", end="", flush=True)
+    note_failure(f"suite cell {alloc.label} {workload} T={threads}: "
+                 f"{describe_rc(last_rc)} on both attempts")
     return False, out + f"\n[FAILED twice rc={last_rc}]"
 
 
@@ -416,11 +448,14 @@ def phase_memory(build, threads_list, sizes, allocs_per_thread):
             rc, out = run(cmd, timeout=600)
             if rc != 0:
                 print(f"  !! bench_memory T={th} sz={sz} rc={rc}")
+                note_failure(f"bench_memory T={th} size={sz}: {describe_rc(rc)}")
                 continue
             m_t = re.search(r"time \(s\):\s+([\d.]+)\s+([\d.]+)", out)
             m_r = re.search(r"peak RSS \(MB\):\s+(\d+)\s+(\d+)", out)
             m_s = re.search(r"speedup:\s+([\d.]+)x", out)
             if not (m_t and m_r and m_s):
+                print(f"  !! bench_memory T={th} sz={sz}: output not recognised")
+                note_failure(f"bench_memory T={th} size={sz}: output not recognised")
                 continue
             std_t, fast_t = float(m_t.group(1)), float(m_t.group(2))
             std_rss, fast_rss = int(m_r.group(1)), int(m_r.group(2))
@@ -761,15 +796,23 @@ def main():
         "suite": [{"workload": k[0], "threads": k[1], "alloc": k[2], **v}
                   for k, v in suite_cells.items()],
         "bench_memory": mem_rows,
+        "run_failures": list(RUN_FAILURES),
     }
     Path(args.data).write_text(json.dumps(data, indent=1))
     print(f"data written   : {args.data}")
 
-    # hard-fail signal: any checksum failure in the suite
+    # Exit status: a failed checksum outranks a failed run, both are failures.
     bad = [k for k, v in suite_cells.items() if not v.get("checksum_ok", True)]
     if bad:
         print("CHECKSUM FAILURES:", bad)
+    if RUN_FAILURES:
+        print(f"RUN FAILURES ({len(RUN_FAILURES)}):")
+        for line in RUN_FAILURES:
+            print("  " + line)
+    if bad:
         return 1
+    if RUN_FAILURES:
+        return 2
     return 0
 
 

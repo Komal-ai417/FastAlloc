@@ -16,17 +16,18 @@ FAST_THREAD_LOCAL TLSCache* fast_path_cache = nullptr;
 // ===========================================================================
 namespace {
 
-std::atomic<std::uint64_t> g_double_push_guard_hits{0};
+std::atomic<std::uint64_t> g_rejected_frees{0};
 std::atomic<std::uint64_t> g_bin_heal_events{0};
 
 void PrintInvariantEvent(const char* kind, std::size_t class_index,
                           std::uint32_t claimed, std::size_t actual) {
     std::fprintf(stderr,
-                 "[fastalloc-invariant] %s: class=%zu count=%u list=%zu "
-                 "(duplicate hand-out/free upstream); guarded, self-healed. "
-                 "Total guard=%llu heal=%llu\n",
+                 "[fastalloc-invariant] %s: class=%zu count=%u list=%zu. The "
+                 "bin's count disagrees with its list; the list is flushed to "
+                 "the global heap and the count reset. Total rejected "
+                 "frees=%llu, heals=%llu\n",
                  kind, class_index, claimed, actual,
-                 (unsigned long long)g_double_push_guard_hits.load(
+                 (unsigned long long)g_rejected_frees.load(
                      std::memory_order_relaxed),
                  (unsigned long long)g_bin_heal_events.load(
                      std::memory_order_relaxed));
@@ -35,11 +36,21 @@ void PrintInvariantEvent(const char* kind, std::size_t class_index,
 
 } // namespace
 
-void ReportDoublePushGuard() {
-    std::uint64_t n =
-        g_double_push_guard_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+void ReportRejectedFree(std::size_t class_index, const void* block,
+                        const char* reason) {
+    const std::uint64_t n =
+        g_rejected_frees.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1) {
-        PrintInvariantEvent("double-push guard", 0, 0, 0);
+        std::fprintf(stderr,
+                     "[fastalloc-invariant] free of %p rejected: %s "
+                     "(class=%zu). The pointer is left alone and the free "
+                     "list is intact. Total rejected frees=%llu, "
+                     "heals=%llu\n",
+                     block, reason, class_index,
+                     (unsigned long long)n,
+                     (unsigned long long)g_bin_heal_events.load(
+                         std::memory_order_relaxed));
+        std::fflush(stderr);
     }
 }
 
@@ -49,7 +60,7 @@ void ReportBinHeadCorruption(std::size_t class_index, std::uintptr_t bad_head) {
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] corrupt TLS bin head: class=%zu "
-                     "head=%#zx (< 64 KB; never a FastAlloc block). Bin "
+                     "head=%#zx (not a plausible block address). Bin "
                      "re-derived from a fresh batch, allocator state "
                      "protected.\n",
                      class_index, bad_head);
@@ -64,23 +75,25 @@ void ReportWildFreelistLink(const char* where, std::size_t class_index,
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] wild freelist value at %s: "
-                     "class=%zu value=%#zx (fails <64KB / <2^47 / 16-aligned "
-                     "plausibility). Dropped, allocator state protected.\n",
+                     "class=%zu value=%#zx (not a plausible block address: "
+                     "outside the address range of the allocator's memory, "
+                     "or not 16-byte aligned). Dropped, allocator state "
+                     "protected.\n",
                      where, class_index, bad_link);
         std::fflush(stderr);
     }
 }
 
 // ===========================================================================
-// TLSCache recycling pool (thread-lifecycle optimization)
+// TLSCache recycling pool (thread lifecycle)
 //
-// Every thread used to pay an mmap + 3 first-touch page faults + a munmap
-// just to exist (the cache object is a page-rounded 12 KB allocation), which
-// made short-lived-thread workloads ~15x slower than glibc. Retired caches
-// are now parked in a small lock-guarded pool and re-used by new threads:
-// page-cache-warm memory, zero syscalls per lifecycle. The pool is capped
-// (kCachePoolCap x 12 KB = 384 KB worst case) and anything beyond the cap
-// (or arriving during process shutdown) is returned to the OS as before.
+// A fresh cache is a page-rounded 12 KB mapping: three first-touch page
+// faults to initialise and a munmap to release. Retired caches are parked
+// in a small lock-guarded pool instead and re-used by new threads, so a
+// thread lifecycle normally costs two lock-guarded pointer moves and no
+// syscall at all. The pool is capped (kCachePoolCap x 12 KB = 384 KB worst
+// case); a cache that does not fit, or that arrives during process
+// shutdown, is returned to the OS.
 // ===========================================================================
 namespace {
 
@@ -230,6 +243,10 @@ void TLSCache::InitTlsKey() {
 TLSCache::TLSCache() {
     arena_index_ = GlobalHeap::GetInstance().GetNextArena();
     stats::CountTlsCreate();
+#if !FASTALLOC_DEBUG_ENABLED
+    live_stamp_ = BlockLiveStamp();
+    free_stamp_ = BlockFreeStamp();
+#endif
 #if FASTALLOC_LOGGING_ENABLED
     LogEvent(LogLevel::Debug, "tls-create", "cache=%p arena=%u", (void*)this, arena_index_);
 #endif
@@ -423,7 +440,7 @@ void* TLSCache::AllocateBlockSlow(std::size_t class_index) {
     bins_[class_index].count = static_cast<uint32_t>(actual_count - 1);
 
 #if !FASTALLOC_DEBUG_ENABLED
-    block->canary = kBlockLiveStamp;  // user handoff: mark live
+    block->canary = live_stamp_;  // user handoff: mark live
 #endif
     return block;
 }
@@ -497,11 +514,7 @@ void* TLSCache::AllocateLargeCached(std::size_t size) {
             large_counts_[cls]--;
 
             LargeAllocHeader* header = reinterpret_cast<LargeAllocHeader*>(entry);
-#if FASTALLOC_DEBUG_ENABLED
-            header->slab = reinterpret_cast<void*>(debug::LARGE_MAGIC);
-#else
-            header->slab = nullptr;
-#endif
+            header->slab = reinterpret_cast<void*>(kLargeLiveMagic);
             header->alloc_size = entry->alloc_size;
             return reinterpret_cast<char*>(header) + sizeof(LargeAllocHeader);
         }
@@ -511,12 +524,8 @@ void* TLSCache::AllocateLargeCached(std::size_t size) {
     void* mem = GlobalHeap::GetInstance().AllocateLarge(size);
     if (mem) {
         LargeAllocHeader* header = static_cast<LargeAllocHeader*>(mem);
+        header->slab = reinterpret_cast<void*>(kLargeLiveMagic);
         header->alloc_size = size;
-#if FASTALLOC_DEBUG_ENABLED
-        header->slab = reinterpret_cast<void*>(debug::LARGE_MAGIC);
-#else
-        header->slab = nullptr;
-#endif
         return reinterpret_cast<char*>(mem) + sizeof(LargeAllocHeader);
     }
     return nullptr;

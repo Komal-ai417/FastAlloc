@@ -498,6 +498,9 @@ std::atomic<ViolationHandler> g_handler{ nullptr };
         case Violation::BadLargeMagic:     what = "CORRUPT LARGE HEADER (bad magic)"; break;
         case Violation::RegistryInconsistency: what = "REGISTRY INCONSISTENCY"; break;
         case Violation::InternalInvariant: what = "INTERNAL INVARIANT VIOLATED"; break;
+        case Violation::BadBlockHeader:
+            what = "CORRUPT BLOCK HEADER (block is not part of the slab it names)";
+            break;
     }
     std::fprintf(stderr, "\n*** FastAlloc FATAL: %s ***\n", what);
     std::fprintf(stderr, "    pointer : %p\n", info.ptr);

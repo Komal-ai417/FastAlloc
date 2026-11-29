@@ -16,6 +16,8 @@
 #include "fast_alloc_config.h"
 #include "test_hooks.h"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -131,4 +133,83 @@ TEST(OomTest, ThreadCacheStillServesFastPathDuringOom) {
     EXPECT_NE(p, nullptr); // served from TLS cache, no OS call
     fast_free(p);
     FastAllocTestSetOOMCountdown(0);
+}
+
+// POSIX asks of malloc that a failed allocation reports ENOMEM. A request
+// that cannot be represented is refused the same way; an alignment that is
+// not a power of two inside the supported range reports EINVAL.
+TEST(OomTest, RefusedAllocationReportsErrno) {
+    PurgeAll();
+    FastAllocTestSetOOMCountdown(2);
+    errno = 0;
+    EXPECT_EQ(fast_malloc(1u << 20), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(fast_calloc(1024, 4096), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    FastAllocTestSetOOMCountdown(0);
+
+    errno = 0;
+    EXPECT_EQ(fast_malloc(SIZE_MAX), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    errno = 0;
+    EXPECT_EQ(fast_calloc(SIZE_MAX, 3), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    // size + alignment + 32 does not fit in size_t.
+    errno = 0;
+    EXPECT_EQ(fast_aligned_alloc(64, SIZE_MAX - 100), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    PurgeAll();
+    FastAllocTestSetOOMCountdown(1);
+    errno = 0;
+    EXPECT_EQ(fast_aligned_alloc(64, 1u << 20), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    FastAllocTestSetOOMCountdown(0);
+
+    for (std::size_t alignment : {std::size_t(0), std::size_t(48), std::size_t(8192)}) {
+        errno = 0;
+        EXPECT_EQ(fast_aligned_alloc(alignment, 16), nullptr) << "alignment " << alignment;
+        EXPECT_EQ(errno, EINVAL) << "alignment " << alignment;
+    }
+
+    // The allocator is unaffected by the refusals.
+    void* p = fast_malloc(1u << 20);
+    ASSERT_NE(p, nullptr);
+    fast_free(p);
+}
+
+// A realloc that cannot get the memory for the new size returns nullptr and
+// reports ENOMEM, and the old block is still there, unchanged.
+TEST(OomTest, ReallocFailureReportsErrnoAndKeepsTheBlock) {
+    // Copy path: a small block grown into a large one.
+    unsigned char* small = static_cast<unsigned char*>(fast_malloc(100));
+    ASSERT_NE(small, nullptr);
+    std::memset(small, 0x77, 100);
+    PurgeAll();
+    FastAllocTestSetOOMCountdown(1);
+    errno = 0;
+    EXPECT_EQ(fast_realloc(small, 1u << 20), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    FastAllocTestSetOOMCountdown(0);
+    for (int i = 0; i < 100; ++i) ASSERT_EQ(small[i], 0x77) << "byte " << i;
+
+    // Grow-copy path of an over-aligned block.
+    unsigned char* aligned = static_cast<unsigned char*>(fast_aligned_alloc(64, 100));
+    ASSERT_NE(aligned, nullptr);
+    ASSERT_EQ(reinterpret_cast<std::uintptr_t>(aligned) & 63u, 0u);
+    std::memset(aligned, 0x99, 100);
+    PurgeAll();
+    FastAllocTestSetOOMCountdown(1);
+    errno = 0;
+    EXPECT_EQ(fast_realloc(aligned, 1u << 20), nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    FastAllocTestSetOOMCountdown(0);
+    for (int i = 0; i < 100; ++i) ASSERT_EQ(aligned[i], 0x99) << "byte " << i;
+
+    // Both blocks still resize and free normally afterwards.
+    void* grown = fast_realloc(small, 1u << 20);
+    ASSERT_NE(grown, nullptr);
+    for (int i = 0; i < 100; ++i) ASSERT_EQ(static_cast<unsigned char*>(grown)[i], 0x77) << "byte " << i;
+    fast_free(grown);
+    fast_free(aligned);
 }

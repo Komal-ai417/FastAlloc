@@ -23,7 +23,7 @@ unsigned char PB(std::size_t seed, std::size_t i) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Shadow allocator (item 42): address -> (size, alignment, contents).
+// Shadow allocator: address -> (size, alignment, contents).
 // Detects: overlapping allocations, double frees, wrong-size frees, stale
 // reuse. The shadow itself is an ordered multiset of disjoint intervals.
 // ---------------------------------------------------------------------------
@@ -62,7 +62,7 @@ public:
 };
 
 // One randomized run with the shadow model. On any invariant break, print the
-// seed + op index so the sequence is exactly reproducible (item 40).
+// seed + op index so the sequence is exactly reproducible.
 static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live,
                         std::size_t max_size, int realloc_pct, int aligned_pct,
                         bool cross_verify_patterns) {
@@ -152,7 +152,7 @@ static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live,
                 std::fprintf(stderr, "[seed %u op %zu] shadow: double free %p\n", seed, op, b.p); return false;
             }
             fast_free(b.p);
-        } else {  // WRITE + READ verify of a random live block (items 2/3)
+        } else {  // WRITE + READ verify of a random live block
             if (live_stack.empty()) continue;
             std::size_t idx = rng() % live_stack.size();
             auto& b = live_stack[idx];
@@ -190,7 +190,7 @@ TEST(AuditProperty, MillionOpTier) {
 }
 
 // ---------------------------------------------------------------------------
-// Pattern-preservation matrix (item 3): fill with each test pattern, run
+// Pattern-preservation matrix: fill with each test pattern, run
 // arbitrary allocator churn, verify contents remain intact.
 // ---------------------------------------------------------------------------
 TEST(AuditProperty, PatternPreservationUnderChurn) {
@@ -226,7 +226,7 @@ TEST(AuditProperty, PatternPreservationUnderChurn) {
 }
 
 // ---------------------------------------------------------------------------
-// Metamorphic state-equivalence (item 43): alloc+free orderings leave the
+// Metamorphic state-equivalence: alloc+free orderings leave the
 // allocator equally usable (verified by identical recycling behaviour).
 // ---------------------------------------------------------------------------
 TEST(AuditProperty, MetamorphicFreeOrderEquivalence) {

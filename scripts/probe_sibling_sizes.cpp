@@ -1,52 +1,93 @@
-// Adversarial probe: large shrink PageRoundUp wrap (T1 sibling path).
-// fast_realloc(p, new_size) where new_size > old (grow) is confirmed broken.
-// Sibling: the SHRINK branch also computes PageRoundUp(new_size + 16).
-// For new_size in [SIZE_MAX-15, SIZE_MAX] the shrink branch is only taken
-// when new_size <= old_size -> impossible. BUT: the mid branch
-// "new_size <= old_size && !should_shrink" returns ptr directly - fine.
-// The real sibling danger: new_size slightly less than a wrap such that
-// needed wraps BELOW header->alloc_size -> "shrink" releases wrong size.
-// new_size in [SIZE_MAX-15, SIZE_MAX] can't be <= old_size. So shrink
-// wrap needs new_size < old_size AND new_size+16 wraps -> impossible
-// since old_size < SIZE_MAX-16 realistically. Shrink path is SAFE.
+// Probe: growth to an impossible size is refused whichever path the block
+// takes, and the block survives.
 //
-// Instead probe: mremap-shrink accounting + PageRoundUp(new_size+16) when
-// new_size + 16 wraps ONLY in the GROW path (already confirmed).
-// Additional probe here: fast_realloc small->huge (small block path).
-#include <cstdio>
+// A small block grown beyond the slab range and a large block grown at all
+// end in the same request for a new span. Sizes near SIZE_MAX and just
+// below the wrap points of the header and page-rounding sums have to yield
+// nullptr, on realloc and on every other entry point, with the block passed
+// to realloc still valid.
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <initializer_list>
 #include "fast_alloc.h"
 
 using namespace FastAlloc;
 
-int main() {
-    const size_t max = static_cast<size_t>(-1);
+namespace {
 
-    // Small block grown to impossible size: takes generic path
-    // (is_large=false, new_size > old_size -> falls to generic malloc).
-    // fast_malloc(SIZE_MAX) has the overflow guard -> nullptr. Verify.
+int Refused(void* p, int err) {
+    if (p != nullptr) return 0;
+    return err == ENOMEM;
+}
+
+}  // namespace
+
+int main() {
+    const std::size_t max = static_cast<std::size_t>(-1);
+    int failures = 0;
+
+    // A small block grown to impossible sizes: the generic path asks for a
+    // new block of that size.
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(100));
-    void* r = fast_realloc(p, max);
-    std::printf("realloc(small 100, SIZE_MAX) -> %p (expect nullptr)\n", r);
-    if (r) { std::printf("DEFECT: small->huge returned non-null\n"); return 2; }
+    if (!p) { std::printf("SETUP-FAIL: cannot allocate 100 bytes\n"); return 1; }
+    for (std::size_t n : { max, max - 1, max - 4096, max - 8176, max - 8177 }) {
+        errno = 0;
+        void* r = fast_realloc(p, n);
+        if (!Refused(r, errno)) {
+            std::printf("FAIL: realloc(small, SIZE_MAX-%zu) returned %p with errno %d\n",
+                        max - n, r, errno);
+            ++failures;
+            if (r && r != p) fast_free(r);
+            break;
+        }
+    }
     fast_free(p);
 
-    // Large block with new_size just BELOW the wrap: e.g. SIZE_MAX - 4096 -
-    // no wrap (sum < SIZE_MAX), needed = huge > alloc -> mremap fails ->
-    // falls to copy path -> fast_malloc(SIZE_MAX-4096) -> guard -> nullptr.
-    void* big = fast_malloc(1 << 20);
-    void* r2 = fast_realloc(big, max - 4096);
-    std::printf("realloc(large 1MiB, SIZE_MAX-4096) -> %p (expect nullptr)\n", r2);
-    if (r2) { std::printf("DEFECT: large->huge(-4096) non-null\n"); return 3; }
-    fast_free(big);
+    // A large block grown to impossible sizes: the growth path and, when
+    // that fails, the copy path.
+    for (std::size_t n : { max, max - 4095, max - 4096, max - 4110, max - 4111,
+                           max - 5000, max - (1u << 30) }) {
+        void* big = fast_malloc(1u << 20);
+        if (!big) { std::printf("SETUP-FAIL: cannot allocate 1MiB\n"); return 1; }
+        errno = 0;
+        void* r = fast_realloc(big, n);
+        if (!Refused(r, errno)) {
+            std::printf("FAIL: realloc(large, SIZE_MAX-%zu) returned %p with errno %d\n",
+                        max - n, r, errno);
+            ++failures;
+            if (r && r != big) fast_free(r);
+            if (r == nullptr) fast_free(big);
+            continue;
+        }
+        fast_free(big);
+    }
 
-    // calloc overflow already guarded (test suite). Double-check extremes:
-    if (fast_calloc(max, max)) { std::printf("DEFECT calloc\n"); return 4; }
-    if (fast_malloc(max)) { std::printf("DEFECT malloc\n"); return 5; }
+    // The other entry points.
+    for (std::size_t n : { max, max - 1, max - 4111 }) {
+        errno = 0;
+        void* m = fast_malloc(n);
+        if (!Refused(m, errno)) {
+            std::printf("FAIL: fast_malloc(SIZE_MAX-%zu) returned %p with errno %d\n",
+                        max - n, m, errno);
+            ++failures;
+        }
+        errno = 0;
+        void* c = fast_calloc(max, max);
+        if (!Refused(c, errno)) {
+            std::printf("FAIL: fast_calloc(SIZE_MAX, SIZE_MAX) returned %p with errno %d\n",
+                        c, errno);
+            ++failures;
+        }
+        errno = 0;
+        void* z = fast_realloc(nullptr, n);
+        if (!Refused(z, errno)) {
+            std::printf("FAIL: realloc(nullptr, SIZE_MAX-%zu) returned %p with errno %d\n",
+                        max - n, z, errno);
+            ++failures;
+        }
+    }
 
-    // realloc(nullptr, huge) -> malloc path guarded
-    if (fast_realloc(nullptr, max)) { std::printf("DEFECT realloc(null)\n"); return 6; }
-
-    std::printf("PROBE-DONE\n");
-    return 0;
+    std::printf(failures ? "PROBE-FAILED failures=%d\n" : "PROBE-DONE\n", failures);
+    return failures ? 2 : 0;
 }

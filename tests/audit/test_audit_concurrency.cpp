@@ -31,7 +31,7 @@ struct Counters {
 };
 } // namespace
 
-// ---- 6.1 thread-count sweep --------------------------------------------------
+// ---- thread-count sweep --------------------------------------------------
 static bool ThreadSweep(int nthreads, std::size_t ops_per_thread, std::size_t max_size,
                         const char* tag) {
     Counters ct;
@@ -122,7 +122,7 @@ TEST(AuditConcurrency, MostlyLarge) {
     for (int n : {2, 8, 16}) EXPECT_TRUE(ThreadSweep(n, 500, 2u * 1024 * 1024, "large"));
 }
 
-// ---- 6.2 cross-thread ownership chain: A allocs, B frees, C reallocs, D allocs
+// ---- cross-thread ownership chain: A allocs, B frees, C reallocs, D allocs
 TEST(AuditConcurrency, OwnershipChainABCD) {
     for (int r = 0; r < 300; ++r) {
         void* p = nullptr;
@@ -143,7 +143,7 @@ TEST(AuditConcurrency, OwnershipChainABCD) {
     }
 }
 
-// ---- 6.3 barrier bursts --------------------------------------------------------
+// ---- barrier bursts --------------------------------------------------------
 TEST(AuditConcurrency, BurstAllAllocSimultaneous) {
     const int n = 16;
     std::atomic<int> go{0};
@@ -186,7 +186,7 @@ TEST(AuditConcurrency, BurstAllFreeSimultaneous) {
     EXPECT_EQ(freed.load(), held.size());
 }
 
-// ---- 6.4 allocation/free ratio variation --------------------------------------
+// ---- allocation/free ratio variation --------------------------------------
 TEST(AuditConcurrency, VaryingAllocFreeRatios) {
     for (int ratio : {10, 50, 90}) {  // % alloc ops
         std::atomic<int64_t> live{0};
@@ -212,7 +212,7 @@ TEST(AuditConcurrency, VaryingAllocFreeRatios) {
     }
 }
 
-// ---- 6.5 long duration: >=10M ops total ----------------------------------------
+// ---- long duration: >=10M ops total ----------------------------------------
 TEST(AuditConcurrency, LongDuration10MTotalOps) {
 #if FASTALLOC_DEBUG_ENABLED
     // 10M registry-tracked ops: minutes of runtime and GB-scale registry
@@ -300,7 +300,7 @@ TEST(AuditConcurrency, PendingQueueAccountingBalance) {
         << "page cache above its global cap";
 }
 
-// ---- 6.7b many producers -> one consumer (cross-thread frees, MPSC) ----------
+// ---- many producers -> one consumer (cross-thread frees, MPSC) ----------
 TEST(AuditConcurrency, ManyProducersOneConsumerMPSC) {
     const int producers = 8;
     std::atomic<int> go{0};

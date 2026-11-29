@@ -1,49 +1,96 @@
-// Adversarial probe: aligned-realloc overflow + shrink-wrapping edge (T1/T2).
-// H1: fast_aligned_alloc(alignment, size) with size near SIZE_MAX:
-//     raw_size = size + alignment + 32 wraps -> small raw block returned,
-//     stash written OUT OF BOUNDS of the raw block.
-// H2: fast_realloc aligned path: old_size stash > 2^30 rejected.
-//     Also probe shrink PageRoundUp wrap on aligned blocks.
-#include <cstdio>
+// Probe: an over-aligned allocation cannot be made for a size near SIZE_MAX.
+//
+// fast_aligned_alloc(alignment, size) asks the allocator for
+// size + alignment + a 32-byte stash; near SIZE_MAX that sum can wrap to a
+// small value. Such a request has to be refused with nullptr and ENOMEM
+// instead of returning a block whose stash lies outside it. A realloc of an
+// aligned block to such a size has to fail the same way and leave the block
+// untouched. Alignments the allocator does not support are refused with
+// EINVAL before any memory is requested.
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include "fast_alloc.h"
 
 using namespace FastAlloc;
 
 int main() {
-    // H1: aligned alloc with wrapping raw_size
-    const size_t max = static_cast<size_t>(-1);
-    for (size_t sz : { max, max - 1, max - 32, max - 33, max - 4096, max - 4128 }) {
+    const std::size_t max = static_cast<std::size_t>(-1);
+    int failures = 0;
+
+    // Sizes around the wrap of size + alignment + 32 (alignment = 4096).
+    for (std::size_t sz : { max, max - 1, max - 32, max - 33, max - 4096,
+                            max - 4127, max - 4128, max - 4129 }) {
+        errno = 0;
         void* p = fast_aligned_alloc(4096, sz);
-        std::printf("aligned_alloc(4096, SIZE_MAX-%zu) -> %p\n", max - sz, p);
-        if (p) { std::printf("  NON-NULL for wrapping size!\n"); return 2; }
+        if (p) {
+            std::printf("FAIL: aligned_alloc(4096, SIZE_MAX-%zu) returned %p\n", max - sz, p);
+            ++failures;
+            fast_free(p);
+        } else if (errno != ENOMEM) {
+            std::printf("FAIL: aligned_alloc(4096, SIZE_MAX-%zu) failed with errno %d, not ENOMEM\n",
+                        max - sz, errno);
+            ++failures;
+        }
     }
-    // control: sane aligned alloc works
-    void* ok = fast_aligned_alloc(4096, 1000);
-    std::printf("control aligned_alloc(4096, 1000) -> %p %%4096=%zu\n",
-                ok, ok ? (uintptr_t)ok % 4096 : 0u);
-    fast_free(ok);
 
-    // H2: grow a large aligned block past 2^30 via realloc: functional limit
-    void* big = fast_aligned_alloc(256, 1 << 20); // 1 MiB aligned
-    std::printf("aligned 1MiB -> %p\n", big);
-    // Grow to 2 GiB via realloc on the ALIGNED path (stash-limited?)
-    // NOTE: 4 GB machine: this would really allocate 2 GiB - skip the real
-    // grow; instead probe the >2^30 stash validation with a fake grow is
-    // not possible without real memory. Skip; documented functional limit.
-    fast_free(big);
+    // Control: an ordinary over-aligned allocation is aligned and writable.
+    unsigned char* ok = static_cast<unsigned char*>(fast_aligned_alloc(4096, 1000));
+    if (!ok) {
+        std::printf("FAIL: control aligned_alloc(4096, 1000) returned nullptr\n");
+        ++failures;
+    } else {
+        if (reinterpret_cast<std::uintptr_t>(ok) % 4096 != 0) {
+            std::printf("FAIL: control aligned_alloc(4096, 1000) returned %p, not 4096-aligned\n",
+                        static_cast<void*>(ok));
+            ++failures;
+        }
+        for (int i = 0; i < 1000; ++i) ok[i] = static_cast<unsigned char>(i);
+        fast_free(ok);
+    }
 
-    // H3: realloc(p, huge) on the ALIGNED path: alignment stash recovered,
-    // new_size <= old_size path? new_size huge > old_size -> fast_aligned_
-    // alloc(alignment, huge) which must fail cleanly (checked above), so
-    // aligned path returns nullptr. Confirmed by H1 returning nullptr.
-    void* a = fast_aligned_alloc(128, 4096);
+    // Growing an aligned block to a size near SIZE_MAX fails and keeps it.
+    unsigned char* a = static_cast<unsigned char*>(fast_aligned_alloc(128, 4096));
+    if (!a) { std::printf("SETUP-FAIL: cannot allocate an aligned 4096-byte block\n"); return 1; }
+    for (std::size_t i = 0; i < 4096; ++i) a[i] = static_cast<unsigned char>(i * 7);
+    errno = 0;
     void* r = fast_realloc(a, max - 100);
-    std::printf("realloc(aligned, SIZE_MAX-100) -> %p (expect nullptr)\n", r);
-    if (r) { std::printf("  DEFECT: non-null for aligned grow wrap\n"); return 3; }
-    fast_free(a);
+    if (r) {
+        std::printf("FAIL: realloc(aligned 4096, SIZE_MAX-100) returned %p\n", r);
+        ++failures;
+        if (r != a) fast_free(r);
+    } else {
+        if (errno != ENOMEM) {
+            std::printf("FAIL: realloc(aligned 4096, SIZE_MAX-100) failed with errno %d, not ENOMEM\n",
+                        errno);
+            ++failures;
+        }
+        for (std::size_t i = 0; i < 4096; ++i) {
+            if (a[i] != static_cast<unsigned char>(i * 7)) {
+                std::printf("FAIL: realloc(aligned 4096, SIZE_MAX-100) altered the block\n");
+                ++failures;
+                break;
+            }
+        }
+        fast_free(a);
+    }
 
-    std::printf("PROBE-DONE\n");
-    return 0;
+    // Alignments outside the supported range are refused with EINVAL.
+    for (std::size_t alignment : { 0u, 3u, 48u, 8192u }) {
+        errno = 0;
+        void* p = fast_aligned_alloc(alignment, 64);
+        if (p) {
+            std::printf("FAIL: aligned_alloc(%zu, 64) returned %p\n", alignment, p);
+            ++failures;
+            fast_free(p);
+        } else if (errno != EINVAL) {
+            std::printf("FAIL: aligned_alloc(%zu, 64) failed with errno %d, not EINVAL\n",
+                        alignment, errno);
+            ++failures;
+        }
+    }
+
+    std::printf(failures ? "PROBE-FAILED failures=%d\n" : "PROBE-DONE\n", failures);
+    return failures ? 2 : 0;
 }

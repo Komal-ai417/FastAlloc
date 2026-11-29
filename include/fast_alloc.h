@@ -16,12 +16,34 @@
 //
 // OOM behaviour:
 //   fast_malloc / fast_calloc / fast_realloc return nullptr on memory
-//   exhaustion; previously-allocated memory stays valid. The allocator
-//   remains usable afterwards (verified by the OOM injection unit tests).
+//   exhaustion and set errno to ENOMEM, as POSIX asks of malloc. A request
+//   that cannot be represented (a size whose rounding overflows, or a
+//   num*size product that overflows) is refused the same way. Previously
+//   allocated memory stays valid. The allocator remains usable afterwards
+//   (verified by the OOM injection unit tests).
+//
+//   A successful call leaves errno alone. fast_realloc additionally reports
+//   EINVAL, leaving the block untouched, when ptr is not a live block this
+//   allocator issued; fast_aligned_alloc reports EINVAL for an alignment
+//   that is not a power of two or exceeds its supported maximum.
 //
 // Alignment:
 //   Every pointer FastAlloc returns is aligned to at least 16 bytes.
 //   fast_aligned_alloc() provides alignments up to 4096 bytes.
+//
+// Pointers that are not live blocks of this allocator (a double free, an
+// interior or misaligned address, memory from another allocator, a stack or
+// static object):
+//   Outside FASTALLOC_DEBUG such a pointer is dropped at free time and at
+//   realloc time: nothing is freed or moved, the allocator's state is left
+//   intact, and one line per kind of rejection is printed to stderr with the
+//   tag [fastalloc-invariant]. A block that is dropped this way is leaked.
+//   Under FASTALLOC_DEBUG the same inputs are reported as violations and
+//   abort the process. The checks recognise the program's own mistakes. The
+//   live/free state stamp is private to the process, so a write that guesses
+//   it revives nothing; a writer who can also read the heap copies a stamp
+//   or forges a header, and that is not reliably told apart from a valid
+//   one (see docs/api_reference.md).
 // ============================================================================
 
 namespace FastAlloc {
@@ -29,16 +51,31 @@ namespace FastAlloc {
 /** @brief Allocates size bytes of memory from a thread-local cache. */
 void* fast_malloc(std::size_t size);
 
-/** @brief Deallocates memory previously allocated by fast_malloc. */
+/**
+ * @brief Deallocates a block obtained from fast_malloc, fast_calloc,
+ *        fast_realloc or fast_aligned_alloc.
+ */
 void fast_free(void* ptr);
 
-/** @brief Deallocates using a caller-provided size hint (faster free). */
+/**
+ * @brief Deallocates a block, giving the size it was allocated with.
+ *
+ * 'size' is checked against the block: a hint that does not match the block
+ * is ignored and the block is freed by its header, so a wrong hint never
+ * changes which block is freed or how.
+ */
 void fast_free_sized(void* ptr, std::size_t size);
 
 /** @brief Allocates and zero-initializes memory. */
 void* fast_calloc(std::size_t num, std::size_t size);
 
-/** @brief Reallocates memory to a new size, copying existing contents if necessary. */
+/**
+ * @brief Reallocates memory to a new size, copying existing contents if necessary.
+ *
+ * Returns nullptr (errno EINVAL) for a pointer that is not a live block of
+ * this allocator, leaving it alone; nullptr (ENOMEM) when the memory cannot
+ * be obtained, leaving the block untouched.
+ */
 void* fast_realloc(void* ptr, std::size_t new_size);
 
 /**
@@ -46,7 +83,9 @@ void* fast_realloc(void* ptr, std::size_t new_size);
  * @param alignment Power of two, 16 <= alignment <= 4096. Smaller values are
  *                  promoted to the natural 16-byte alignment.
  * @param size      Bytes to allocate.
- * @return Aligned pointer, or nullptr on failure/invalid alignment.
+ * @return Aligned pointer, or nullptr: errno is EINVAL for an alignment that
+ *         is not a power of two or exceeds 4096, ENOMEM when the memory
+ *         cannot be obtained or the size cannot be represented.
  *
  * Aligned blocks are freed with fast_free() like any other block.
  * fast_realloc() on an aligned block preserves the requested alignment.
@@ -86,19 +125,40 @@ struct FastAllocStats {
     std::size_t thread_caches_destroyed;
 };
 
-/** @brief Returns a snapshot of allocator statistics. */
+/**
+ * @brief Returns a snapshot of allocator statistics.
+ *
+ * The calling thread's pending counters are flushed first. Counters of other
+ * threads are included as of their last flush, so a value can lag by up to
+ * a few hundred operations of each of those threads. See docs/api_reference.md
+ * for which fields are exact outside FASTALLOC_DEBUG.
+ */
 FastAllocStats fast_alloc_stats();
 
 /**
  * @brief Prints every live allocation (leak report) to stderr.
- * Exact only when built with FASTALLOC_DEBUG; prints a notice otherwise.
+ * Exact only when FASTALLOC_DEBUG; prints a notice otherwise.
  */
 void fast_alloc_dump_leaks();
 
-/** @brief Drops every cached page span in the global page cache back to the OS. */
+/**
+ * @brief Returns the memory of the global page cache to the operating system.
+ *
+ * Blocks parked in the pending queues go back to their slabs first, so that
+ * slabs emptied this way are released too. Blocks and large spans still held
+ * in thread caches are not touched, and neither are slabs with live blocks;
+ * fast_alloc_purge_thread_cache() flushes the calling thread's caches.
+ */
 void fast_alloc_purge();
 
-/** @brief Flushes the calling thread's block and large caches to the global heap. */
+/**
+ * @brief Flushes the calling thread's block and large caches to the global heap.
+ *
+ * Large spans go to the global page cache. A block bin of up to 64 blocks is
+ * parked on its arena's pending queue and returns to its slabs when the class
+ * is next refilled or fast_alloc_purge() runs; a bigger bin returns to its
+ * slabs at once. A slab is released, into the page cache, when it is empty.
+ */
 void fast_alloc_purge_thread_cache();
 
 /**
@@ -122,18 +182,20 @@ void fast_alloc_log_set_level(int level);
 } // namespace FastAlloc
 
 // Optional global operator overrides (usually provided in a separate file or
-// conditionally enabled). The sized-delete override forwards the size hint
-// to fast_free_sized() to avoid an extra header lookup.
+// conditionally enabled). The sized-delete override forwards its size to
+// fast_free_sized().
 //
 // The full replacement set is mandatory: plain forms alone leave gaps that
 // turn into cross-allocator frees. `new (std::nothrow) T` would fall back to
 // libc while the plain `delete p` on the very same pointer routes here, and
 // C++17 over-aligned types (alignas(64), std::vector<alignas(32) T>) select
-// the align_val_t family. Every form below is therefore provided as a set:
-// plain, nothrow and (C++17) aligned new/delete plus the sized and nothrow
-// matching deallocation forms. Aligned forms support alignments up to
+// the align_val_t family. Every usual allocation and deallocation form is
+// therefore replaced, including the nothrow aligned delete forms: the
+// compiler calls those itself to release the memory when the constructor of
+// a nothrow aligned new throws. Aligned forms support alignments up to
 // fast_aligned_alloc's documented maximum (4096); larger align_val_t values
-// throw std::bad_alloc (throwing forms) or return nullptr (nothrow forms).
+// throw std::bad_alloc (throwing forms) or return nullptr (nothrow forms)
+// without consulting the new handler, which cannot provide an alignment.
 #ifdef FAST_ALLOC_OVERRIDE_NEW
 void* operator new(std::size_t size);
 void* operator new[](std::size_t size);
@@ -158,5 +220,9 @@ void operator delete(void* ptr, std::size_t size,
                      std::align_val_t alignment) noexcept;
 void operator delete[](void* ptr, std::size_t size,
                        std::align_val_t alignment) noexcept;
+void operator delete(void* ptr, std::align_val_t alignment,
+                     const std::nothrow_t&) noexcept;
+void operator delete[](void* ptr, std::align_val_t alignment,
+                       const std::nothrow_t&) noexcept;
 #endif
 #endif

@@ -14,15 +14,14 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Build & run ALL unit tests: release + debug-instrumented, Linux + Windows.
-  # The single gtest binary (fast_alloc_tests) registers every test case via
-  # ctest, so "Test" below runs the full suite (~79 cases Release / ~91 with
-  # FASTALLOC_DEBUG=ON) on every platform/compiler combination. On Linux,
-  # ctest also runs the audit suite (fast_alloc_audit_tests, 54 cases,
-  # registered in release configs) AND the adversarial audit probes
-  # (scripts/, 11 ctest entries incl. the reproducer probes; see the
-  # probe loop in CMakeLists.txt). The env-tunable fork/exec cases skip
-  # with a justified reason on Windows (POSIX-only mechanism).
+  # Build and run the test suite with and without debug instrumentation, on
+  # Linux and Windows. One gtest binary (fast_alloc_tests) holds every test
+  # case, so "Test" runs the full suite (some cases exist only with the
+  # instrumentation on, others only with it off). Without the instrumentation
+  # ctest also runs the audit suite (fast_alloc_audit_tests). On Linux it runs
+  # the probe programs as well (scripts/, see the probe loop in
+  # CMakeLists.txt) and the file-access tests (fast_alloc_file_access_tests).
+  # The cases that need fork/exec skip with a stated reason on Windows.
   # ---------------------------------------------------------------------------
   build-test:
     name: ${{ matrix.os }}-${{ matrix.compiler || 'default' }}-${{ matrix.config }}
@@ -75,6 +74,19 @@ jobs:
       - name: Test
         run: ctest --test-dir build --build-config Release --output-on-failure
 
+      - name: Library-only build (Linux, clang, tests off)
+        # With the tests off, check_ipo_supported answers yes and the library
+        # and the benchmark binaries are built with LTO. Clang stores the
+        # library as bitcode, so every binary that links it has to be linked
+        # with LTO as well. The benchmark jobs build this configure with the
+        # default compiler only.
+        if: runner.os == 'Linux' && matrix.compiler == 'clang' && matrix.config == 'release'
+        run: |
+          cmake -S . -B build-library -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DFASTALLOC_BUILD_TESTS=OFF
+          cmake --build build-library -j
+
       - name: Surface failure details (annotations)
         # A red job must be diagnosable from the public run page alone:
         # failing ctest entries and compiler/linker errors are emitted as
@@ -85,11 +97,10 @@ jobs:
         run: |
           set +e
           # 1) Failing / timed-out / not-run tests from ctest's last run.
-          for log in build/Testing/Temporary/LastTest.log \
-                     build-dbg/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
+          if [ -f build/Testing/Temporary/LastTest.log ]; then
+            grep -E '\((Failed|Timeout|Not Run)\)' build/Testing/Temporary/LastTest.log \
               | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
-          done
+          fi
           # 2) Compiler/linker errors: an incremental rebuild re-emits a
           #    deterministic build error within seconds (near no-op when
           #    the build had passed and only a test failed).
@@ -101,26 +112,40 @@ jobs:
           true
 
   # ---------------------------------------------------------------------------
-  # Global operator new/delete override: FASTALLOC_OVERRIDE_NEW=ON
-  # replaces the classic, nothrow AND C++17 align_val_t families as a
-  # complete set. This job compiles the WHOLE program - gtest included -
-  # against the overrides, so the run doubles as a drop-in stress test,
-  # and tests/test_override_new.cpp pins the routing of every family
-  # (plain, nothrow, aligned, vector<alignas(32) T>) plus the regression
-  # case: nothrow-new + plain-delete used to be a cross-allocator free
-  # (libc allocation freed through FastAlloc).
+  # Global operator new/delete override: FASTALLOC_OVERRIDE_NEW=ON replaces
+  # the classic, nothrow AND C++17 align_val_t families as a complete set.
+  # This job compiles the WHOLE program - gtest included - against the
+  # overrides, so the run doubles as a stress test of the replacement, and
+  # tests/test_override_new.cpp pins the routing of every family (plain,
+  # nothrow, aligned, vector<alignas(32) T>). A form left to the C++ library
+  # would take its memory from another allocator while the matching delete
+  # routes the pointer into fast_free: a cross-allocator free.
+  #
+  # The matrix runs the override alone and together with the Windows
+  # VirtualAlloc emulation. Under the override every new expression of the
+  # program goes through FastAlloc, the emulation's reservation registry
+  # included, so that registry must not allocate through new while it is
+  # being changed.
   # ---------------------------------------------------------------------------
   override-new-test:
-    name: ubuntu-latest-override-new
+    name: ubuntu-latest-override-new-${{ matrix.emulation }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        emulation: [ plain, winva ]
     steps:
       - uses: actions/checkout@v4
 
       - name: Configure
         run: |
+          EXTRA=""
+          if [ "${{ matrix.emulation }}" = "winva" ]; then
+            EXTRA='-DCMAKE_CXX_FLAGS=-DFASTALLOC_WINVA_EMULATION'
+          fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
                 -DFASTALLOC_BUILD_TESTS=ON \
-                -DFASTALLOC_OVERRIDE_NEW=ON
+                -DFASTALLOC_OVERRIDE_NEW=ON $EXTRA
 
       - name: Build
         run: cmake --build build --config Release -j
@@ -152,22 +177,19 @@ jobs:
   # no TSan/LSan, so Windows gets an ASan-only job).
   #
   # ASan runs in the RELEASE config: MSVC ASan on top of a Debug build
-  # (/Od, no inlining, _ITERATOR_DEBUG_LEVEL=2) is pathologically slow —
-  # the full suite blew past ctest's default 1500 s timeout on the runner
-  # without completing, while the same suite passes the non-ASan Debug
-  # build-test job in normal time. Release keeps every ASan shadow check
-  # on the allocator + test code; the debug battery (incl. 11 death tests)
-  # remains covered by build-test's debug matrix entry. An explicit
-  # --timeout 1800 gives Release+ASan generous headroom over the observed
-  # ~minutes runtime.
+  # (/Od, no inlining, _ITERATOR_DEBUG_LEVEL=2) is too slow to finish the
+  # suite within the job's time budget. Release keeps every ASan shadow
+  # check on the allocator + test code; the debug battery, the death tests
+  # included, is covered by the debug row of build-test. An explicit
+  # --timeout 1800 leaves headroom over the suite's run time under ASan.
   #
-  # A previously-green job failing with zero test output is an OPERATIONAL
-  # failure class, not a code defect: /fsanitize=address + /MD makes the
-  # exe import clang_rt.asan_dynamic-x86_64.dll from the MSVC toolset; if
-  # the runner's PATH does not resolve it after an image refresh
+  # A failure with zero test output is an operational failure, not a code
+  # defect: /fsanitize=address + /MD makes the exe import
+  # clang_rt.asan_dynamic-x86_64.dll from the MSVC toolset; if the
+  # runner's PATH does not resolve it after an image refresh
   # (windows-latest rolls new MSVC toolset versions), the process dies at
   # launch (0xC0000135) and ctest shows a bare failure with no output.
-  # Every silent class is closed by construction:
+  # What keeps such a failure diagnosable:
   #   1. The CMake build copies the ASan DLL next to the exe (self-
   #      contained load, PATH-independent).
   #   2. The staging step below re-verifies the DLL, puts the MSVC-bundled
@@ -178,7 +200,7 @@ jobs:
   #   4. On failure, a bounded post-mortem rerun under cdb (Windows SDK
   #      debugger, abort_on_error so ASan deaths are catchable) prints the
   #      last event + stack - the Windows analog of the ubuntu gdb rerun.
-  #   5. A green suite is repeated up to 3x (ctest --repeat until-fails:3)
+  #   5. A green suite is repeated up to 3x (ctest --repeat until-fail:3)
   #      so a transient/image-drift failure cannot pass as green; a
   #      deterministic failure still stops at the first occurrence.
   # ---------------------------------------------------------------------------
@@ -201,10 +223,10 @@ jobs:
       - name: Stage MSVC ASan runtime + symbolizer
         shell: pwsh
         run: |
-          # Belt-and-braces for the build-time DLL staging (CMake copies
-          # clang_rt.asan_dynamic-x86_64.dll next to the exe): re-locate it
-          # via vswhere and copy it into build\Release again if needed, so
-          # the loader resolves it from the exe dir regardless of PATH.
+          # The build already copies clang_rt.asan_dynamic-x86_64.dll next
+          # to the exe; locate it once more through vswhere and copy it
+          # into build\Release if needed, so the loader resolves it from
+          # the exe directory regardless of PATH.
           # Also put the MSVC-bundled llvm-symbolizer on PATH so any ASan
           # report is fully symbolized in the job log.
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -237,10 +259,11 @@ jobs:
         # green, while a deterministic failure still stops at the first one.
         run: ctest --test-dir build --build-config Release --output-on-failure -V --repeat until-fail:3 --timeout 1800
         env:
-          # allocator_may_return_null=1: the differential tests probe libc's
-          # "overflow fails cleanly" contract; sanitizer runtimes must behave
-          # libc-compatible instead of aborting (also default via
-          # tests/sanitizer_defaults.cpp -- env wins per-flag, keep in sync).
+          # allocator_may_return_null=1: the tests probe libc's "overflow
+          # fails cleanly" contract; the sanitizer runtime has to behave
+          # libc-compatible instead of aborting (also the compiled-in
+          # default of tests/sanitizer_defaults.cpp -- env wins per-flag,
+          # keep in sync).
           ASAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1
 
       - name: Surface failure details (annotations)
@@ -387,16 +410,15 @@ jobs:
   # ---------------------------------------------------------------------------
   # Windows VirtualAlloc/VirtualFree semantics, emulated on Linux.
   #
-  # The page cache SPLITS cached spans and frees interior sub-spans. On
-  # Windows a blind VirtualFree(ptr, 0, MEM_RELEASE) there either failed
-  # silently (interior address -> leak) or released the WHOLE reservation,
-  # wiping still-cached split tails -> 0xC0000005 on the windows runners.
-  # Fixed with a reservation registry (see src/os_memory.cpp) and reproduced
-  # deterministically with -DFASTALLOC_WINVA_EMULATION, which runs the same
-  # registry code on Linux (mmap/mprotect/munmap standing in for the
-  # Virtual* calls, decommitted pages become PROT_NONE tripwires). This job
-  # keeps that whole class of Windows-only lifetime bug caught on plain
-  # Linux hardware, in release AND debug configs.
+  # VirtualFree with MEM_RELEASE frees a whole reservation and fails on an
+  # interior address, and the page cache splits cached spans and frees
+  # interior sub-spans. The reservation registry in src/os_memory.cpp
+  # decommits exactly the pages of a freed span and releases a reservation
+  # only when its last live span is gone. FASTALLOC_WINVA_EMULATION compiles
+  # that registry on Linux with mmap/mprotect/munmap standing in for the
+  # Virtual* calls (decommitted pages become PROT_NONE), so the Windows
+  # release logic runs under the test suite on Linux, with and without debug
+  # instrumentation. It does not exercise the Virtual* calls themselves.
   # ---------------------------------------------------------------------------
   windows-va-emulation:
     name: windows-va-emulation-${{ matrix.config }}
@@ -416,10 +438,10 @@ jobs:
           -DCMAKE_CXX_FLAGS="-DFASTALLOC_WINVA_EMULATION"
 
       - name: Build
-        # Every binary ctest may invoke — not just the two gtest suites.
-        # ctest runs every registered test, and the probes are registered
-        # too: listing only the suites left the 11 probe executables
-        # unbuilt, which ctest reports as "Not Run" and fails the job.
+        # ctest runs every registered test, the probes included: build every
+        # binary it may invoke, not only the two gtest suites. A registered
+        # test whose binary was not built is reported as "Not Run" and fails
+        # the job.
         run: cmake --build build -j --target fast_alloc_test_binaries
 
       - name: Test
@@ -446,20 +468,18 @@ jobs:
           true
 
   # ---------------------------------------------------------------------------
-  # Fuzzing (audit §8): the fuzz/ harness family — shared byte-program ISA
-  # (8 op classes) + shadow model, invariants checked after EVERY op.
+  # Fuzzing: the fuzz/ harness family. One byte-program interpreter (8 op
+  # classes) runs against a shadow model, and the invariants are checked
+  # after every operation.
   #
-  #   1. fast_alloc_fuzz_standalone, release semantics — deterministic seed,
-  #      120 s budget, exit 0 + "FUZZ-CLEAN" = no invariant violations.
-  #   2. fast_alloc_fuzz_standalone, FASTALLOC_DEBUG semantics — canaries,
-  #      exact-size registry, poison and leak machinery active WHILE
-  #      fuzzing (the debug-build campaign runs clean, proving the
-  #      canary/registry invariants hold under random programs).
-  #   3. libFuzzer campaign — clang, -fsanitize=fuzzer,address,undefined,
-  #      persistent allocator state across inputs; mirrors the audit's
-  #      build_fuzz.sh (480 s campaign: 36 794 units, 76 exec/s, 0 ASan/
-  #      UBSan/LSan errors). CI budget: 300 s + corpus + crash artifacts
-  #      uploaded on every run.
+  #   1. fast_alloc_fuzz_standalone with release semantics: a fixed seed, a
+  #      120 s budget, exit 0 and "FUZZ-CLEAN" mean no invariant violation.
+  #   2. The same harness with FASTALLOC_DEBUG semantics: canaries, the
+  #      exact-size registry, poison and the leak machinery are active while
+  #      the programs run.
+  #   3. A libFuzzer campaign: clang, -fsanitize=fuzzer,address,undefined,
+  #      the allocator state kept across inputs; 300 s, with the corpus and
+  #      any crash artifact uploaded on every run.
   # ---------------------------------------------------------------------------
   fuzzing:
     name: fuzzing
@@ -483,7 +503,7 @@ jobs:
       - name: Standalone campaign — release semantics (120 s)
         run: |
           set -o pipefail
-          ./build/fast_alloc_fuzz_standalone 120 20260930 2>&1 | tee fuzz-standalone-release.log
+          ./build/fast_alloc_fuzz_standalone 120 31337 2>&1 | tee fuzz-standalone-release.log
           grep -q "FUZZ-CLEAN" fuzz-standalone-release.log
 
       - name: Configure (FASTALLOC_DEBUG semantics + fuzz harnesses)
@@ -499,7 +519,7 @@ jobs:
       - name: Standalone campaign — debug semantics (120 s)
         run: |
           set -o pipefail
-          ./build-dbg/fast_alloc_fuzz_standalone 120 20260931 2>&1 | tee fuzz-standalone-debug.log
+          ./build-dbg/fast_alloc_fuzz_standalone 120 31338 2>&1 | tee fuzz-standalone-debug.log
           grep -q "FUZZ-CLEAN" fuzz-standalone-debug.log
 
       - name: libFuzzer campaign (clang, fuzzer+address+undefined, 300 s)
@@ -507,10 +527,8 @@ jobs:
           # pipefail: a raw abort()/SIGSEGV in the fuzzer must fail the step
           # even though 'tee' is the last command in the pipeline and exits 0.
           set -o pipefail
-          # Identical flag set to audit-scripts/build_fuzz.sh, which produced
-          # the audit's 480 s campaign (0 sanitizer findings). The library
-          # sources are compiled INTO the harness so ASan/UBSan instrument
-          # the allocator itself.
+          # The library sources are compiled INTO the harness so ASan/UBSan
+          # instrument the allocator itself.
           LIBS="src/fast_alloc.cpp src/slab.cpp src/global_heap.cpp src/tls_cache.cpp src/os_memory.cpp src/debug_aid.cpp"
           mkdir -p fuzz-artifacts corpus
           clang++ -g -O1 -std=gnu++17 -fsanitize=fuzzer,address,undefined \
@@ -540,77 +558,78 @@ jobs:
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
-  # EVERY benchmark, on BOTH Linux and Windows, executed (not just built):
+  # Every benchmark, on Linux and Windows, executed (not just built):
   #
   #   1. fast_alloc_bench          — every google-benchmark case (filter '.*')
   #   2. fast_alloc_bench_extended — every google-benchmark case (filter '.*')
-  #   3. fast_alloc_bench_memory   — full config sweep: threads {1,2,4}
-  #                                  x sizes {64, 256, 4096}
+  #   3. fast_alloc_bench_memory   — threads {1,2,4} x sizes {64, 256, 4096}
   #   4. fast_alloc_bench_audit    — latency percentiles (warm/cold),
-  #                                  throughput scaling, 4 realistic
-  #                                  workloads (20 reps, CoV, 95% CI)
-  #   5. bench_suite               — FULL matrix: all 11 workloads
-  #                                  x allocators {std, fast}
-  #                                  x threads {1, 2, 4}
-  #                                  = 66 runs per OS, every one
+  #                                  throughput scaling, realistic workloads
+  #                                  (20 reps, CoV, 95% CI)
+  #   5. bench_suite               — every workload x allocators {std, fast}
+  #                                  x threads {1, 2, 4}, every run
   #                                  checksum-verified (exit 42 = corruption
   #                                  = failed job). std = glibc on Linux, UCRT
   #                                  on Windows.
   #
   # Release mode is mandatory (CMAKE_BUILD_TYPE=Release switches on the
-  # -O3/-march=native / /Ox/GL-LTCG paths). Op counts are CI-scaled (the full
-  # 66-run sweep is ~seconds locally; the checksums exercise every size class,
-  # slab, cross-thread queue and realloc path). Cross-allocator timing
-  # comparisons live in the benchmark-matrix job below.
+  # -O3/-march=native / /Ox/GL-LTCG paths). Op counts are CI-scaled; the
+  # checksums exercise every size class, slab, cross-thread queue and realloc
+  # path. Cross-allocator timing comparisons live in the benchmark-matrix job
+  # below.
   #
   # google-benchmark runs use FIXED iteration counts (--benchmark_min_time=3000x)
-  # instead of adaptive time-based mode: v1.8.3's adaptive scheduling has a
-  # heap-corruption defect (reproduced locally with zero FastAlloc code linked
-  # — a pure google-benchmark v1.8.3 + allocator interplay). Fixed 'Nx' mode
-  # provably avoids it and is deterministic across machines.
+  # instead of adaptive time-based mode: a fixed count gives every case the
+  # same work and is deterministic across machines. The library is pinned to
+  # v1.9.4. Every multithreaded ->Threads(N) registration is kept.
   #
-  # The library is pinned to v1.9.4: the 1.9.x series removed v1.8.3's
-  # ThreadManager teardown machinery and its adaptive-mode heap corruption,
-  # and is the correct modern pin. ALL multithreaded ->Threads(N)
-  # registrations are kept: coverage is never reduced to work around a crash.
+  # What the benchmarks check while they measure:
+  #   1. IsPlausibleHeapPtr (fast_alloc_config.h) is the one predicate that
+  #      decides whether an address lies inside the memory the allocator
+  #      obtained from the operating system (recorded where that memory is
+  #      mapped) and is 16-aligned; IsPlausibleUserPtr adds that the block
+  #      header in front of the pointer lies inside that range as well. The
+  #      library applies it at every site that dereferences or returns a
+  #      pointer, so an address outside the range is never read.
+  #   2. fast_alloc_bench records a store-time witness of every fast_malloc
+  #      return and frees only a pointer that still equals its witness and is
+  #      a plausible user pointer; anything else is dropped, with the reason
+  #      in a [bench-guard] line.
+  #   3. Event lines are rate-limited (the first 8 in full detail, then every
+  #      1024th, and a summary when the benchmark ends; at most 3 audits of
+  #      the allocator's head arrays per benchmark), so reporting cannot
+  #      dominate the measurement.
+  #   4. The crash reporter prints si_code, the faulting address and the
+  #      faulting RIP. On Linux a write fault inside the benchmark's own
+  #      frozen pointer page is healed (the page is made writable again, the
+  #      writer's backtrace is printed) and the run continues; on Windows the
+  #      same write is fatal with a full report.
   #
-  # HARDENING DESIGN (wild-pointer crash classes are closed by construction
-  # in any codegen - runner codegen demonstrably differs from local builds,
-  # so no guard may rely on source shape):
-  #   1. ONE shared full plausibility predicate, IsPlausibleHeapPtr
-  #      (fast_alloc_config.h): >= 64 KB AND < 2^47 AND 16-aligned. Applied
-  #      at EVERY dereference/return site: fast_free / fast_free_sized /
-  #      fast_realloc entry, the TLS pop guard, the batch-head validation,
-  #      the fast_malloc return gates, and every freelist walk in
-  #      tls_cache.cpp / global_heap.cpp (pending queues, arena splits,
-  #      slab extraction). The non-canonical #GP class is unreachable.
-  #   2. DeallocateBlock (push) guard: a wild block pointer can no longer
-  #      turn a freelist push into the wild write itself.
-  #   3. The benchmark frees ONLY witness-proven pointers (value == the
-  #      recorded store-time fast_malloc return); anything else is dropped
-  #      with full provenance (slot overwritten vs allocator-returned), so
-  #      no forged value can reach the allocator from the bench, and the
-  #      freelist-corruption cycle is starved instead of sustained.
-  #   4. Multi-shot rate-limited telemetry (first 8 in full detail, then
-  #      every 1024th, totals at instance end) - a one-shot report can be
-  #      consumed by the very event it should have explained. The audit is
-  #      capped at 3 per instance (a per-sweep audit inflated row time 10x
-  #      through sheer reporting volume).
-  #   5. The crash handler prints si_code with the faulting address and
-  #      the faulting RIP, and HEALS write faults inside the registered
-  #      trap pages (mprotect RW + retry) with the writer's backtrace - a
-  #      free-s-phase writer can no longer kill the run either.
-  # The [fastalloc-invariant] channels, the [bench-trap] heal reports and
-  # the gdb rerun stay as the independent safety net for any NEW class.
+  # The tags and what they mean:
+  #   [fastalloc-invariant]  the library was handed a pointer that is not a
+  #                          live block, or found a corrupt header
+  #   [bench-guard]          fast_alloc_bench saw an implausible return
+  #                          value, an overwritten slot or a witness mismatch
+  #   [bench-trap]           a write fault was healed in the benchmark's
+  #                          frozen pointer page (Linux)
+  #   [fastalloc-audit]      the dump fast_alloc_audit_pointers prints of the
+  #                          allocator's head arrays (fast_alloc_bench runs
+  #                          it after a guard event)
+  #   [bench-crash]          a fatal signal or exception was caught
+  # The first three mean corruption: "Check benchmark results" fails the job
+  # when any of them appears in a captured log, and "Surface healed invariant
+  # telemetry" prints every tag into the job log. The output of every
+  # benchmark binary is captured under crashlogs/, so the tags are kept even
+  # when the binary itself exits 0.
   #
   # Each google-benchmark binary runs its benchmark FAMILIES in separate
   # process invocations (family list discovered via --benchmark_list_tests,
   # so coverage is exactly the '.*' filter). Family isolation means a crash
-  # in one family can never silently skip the remaining families — with a
-  # single '.*' invocation, a SIGSEGV aborts the whole binary and every
-  # later registration is lost. It also names the exact failing family in
-  # FAILURES.txt and captures a per-family gdb backtrace, and the final gate
-  # step prints those captures into the job log.
+  # in one family cannot hide the remaining families: with a single '.*'
+  # invocation, a SIGSEGV aborts the whole binary and every later
+  # registration is lost. It also names the exact failing family in
+  # FAILURES.txt and captures a per-family gdb backtrace, which the final gate
+  # step prints into the job log.
   #
   # Every step is marked continue-on-error and records failures into
   # FAILURES.txt; a final gate step turns the job red, so one crash never
@@ -698,21 +717,26 @@ jobs:
             else
               "$BIN/fast_alloc_bench$EXT" --benchmark_filter="^${fam}/" \
                 --benchmark_min_time=3000x --benchmark_repetitions=1 \
-                --benchmark_report_aggregates_only=false || r1=$?
+                --benchmark_report_aggregates_only=false \
+                2>&1 | tee "crashlogs/fast_alloc_bench_${fam}_raw.txt" || r1=$?
             fi
             if [ $r1 -ne 0 ] && [ "$RUNNER_OS" = "Linux" ]; then
-              gdb -q -batch \
-                -ex 'set disable-randomization off' \
-                -ex run \
-                -ex 'bt 30' \
-                -ex 'info registers' \
-                -ex 'x/12i $pc-32' \
-                -ex 'p $_siginfo' \
-                -ex 'info proc mappings' \
-                --args "$BIN/fast_alloc_bench$EXT" --benchmark_filter="^${fam}/" \
-                --benchmark_min_time=3000x --benchmark_repetitions=1 \
-                --benchmark_report_aggregates_only=false \
-                2>&1 | tee "crashlogs/fast_alloc_bench_${fam}_gdb.txt"
+              # Diagnostics only: a gdb that is missing or fails must not end
+              # the step before the retry below has recorded the crash.
+              command -v gdb >/dev/null 2>&1 && \
+                gdb -q -batch \
+                  -ex 'set disable-randomization off' \
+                  -ex run \
+                  -ex 'bt 30' \
+                  -ex 'info registers' \
+                  -ex 'x/12i $pc-32' \
+                  -ex 'p $_siginfo' \
+                  -ex 'info proc mappings' \
+                  --args "$BIN/fast_alloc_bench$EXT" --benchmark_filter="^${fam}/" \
+                  --benchmark_min_time=3000x --benchmark_repetitions=1 \
+                  --benchmark_report_aggregates_only=false \
+                  2>&1 | tee "crashlogs/fast_alloc_bench_${fam}_gdb.txt" \
+                || echo "gdb rerun of fast_alloc_bench/$fam produced no backtrace"
             fi
             if [ $r1 -ne 0 ]; then
               # transient runner kill? retry once: pass -> FLAKES, fail -> gate
@@ -734,21 +758,35 @@ jobs:
         timeout-minutes: 10
         continue-on-error: true
         run: |
+          # pipefail: the status of a captured run is the binary's, not tee's.
+          set -o pipefail
           FAMS=$("$BIN/fast_alloc_bench_extended$EXT" --benchmark_list_tests=true \
                  | sed 's|/.*||' | uniq)
           echo "fast_alloc_bench_extended families: $FAMS"
           for fam in $FAMS; do
             r1=0
-            "$BIN/fast_alloc_bench_extended$EXT" --benchmark_filter="^${fam}/" \
-              --benchmark_min_time=3000x --benchmark_repetitions=1 \
-              --benchmark_report_aggregates_only=false || r1=$?
-            if [ $r1 -ne 0 ] && [ "$RUNNER_OS" = "Linux" ]; then
-              gdb -q -batch -ex 'set disable-randomization off' -ex run \
-                -ex 'bt 30' -ex 'info registers' \
-                --args "$BIN/fast_alloc_bench_extended$EXT" --benchmark_filter="^${fam}/" \
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              stdbuf -oL "$BIN/fast_alloc_bench_extended$EXT" \
+                --benchmark_filter="^${fam}/" \
                 --benchmark_min_time=3000x --benchmark_repetitions=1 \
                 --benchmark_report_aggregates_only=false \
-                2>&1 | tee "crashlogs/fast_alloc_bench_extended_${fam}_gdb.txt"
+                2>&1 | tee "crashlogs/fast_alloc_bench_extended_${fam}_raw.txt" || r1=$?
+            else
+              "$BIN/fast_alloc_bench_extended$EXT" --benchmark_filter="^${fam}/" \
+                --benchmark_min_time=3000x --benchmark_repetitions=1 \
+                --benchmark_report_aggregates_only=false \
+                2>&1 | tee "crashlogs/fast_alloc_bench_extended_${fam}_raw.txt" || r1=$?
+            fi
+            if [ $r1 -ne 0 ] && [ "$RUNNER_OS" = "Linux" ]; then
+              # Diagnostics only, as in the step above.
+              command -v gdb >/dev/null 2>&1 && \
+                gdb -q -batch -ex 'set disable-randomization off' -ex run \
+                  -ex 'bt 30' -ex 'info registers' \
+                  --args "$BIN/fast_alloc_bench_extended$EXT" --benchmark_filter="^${fam}/" \
+                  --benchmark_min_time=3000x --benchmark_repetitions=1 \
+                  --benchmark_report_aggregates_only=false \
+                  2>&1 | tee "crashlogs/fast_alloc_bench_extended_${fam}_gdb.txt" \
+                || echo "gdb rerun of fast_alloc_bench_extended/$fam produced no backtrace"
             fi
             if [ $r1 -ne 0 ]; then
               sleep 5
@@ -764,24 +802,27 @@ jobs:
             fi
           done
 
-      # --- custom memory benchmark: full threads x sizes sweep ---
+      # --- custom memory benchmark: full threads x sizes sweep. Every run's
+      #     output is captured, as in the steps around it. ---
       - name: Run fast_alloc_bench_memory (threads 1/2/4 x sizes 64/256/4096)
         shell: bash
         timeout-minutes: 10
         continue-on-error: true
         run: |
+          set -o pipefail
           rc=0
           for th in 1 2 4; do
             for sz in 64 256 4096; do
+              cap="crashlogs/bench_memory_T${th}_S${sz}_raw.txt"
               echo "== bench_memory T=$th size=$sz =="
               r1=0
               "$BIN/fast_alloc_bench_memory$EXT" --threads "$th" \
-                --allocs 20000 --size "$sz" || r1=$?
+                --allocs 20000 --size "$sz" 2>&1 | tee "$cap" || r1=$?
               if [ $r1 -ne 0 ]; then
                 sleep 5
                 r2=0
                 "$BIN/fast_alloc_bench_memory$EXT" --threads "$th" \
-                  --allocs 20000 --size "$sz" || r2=$?
+                  --allocs 20000 --size "$sz" 2>&1 | tee -a "$cap" || r2=$?
                 if [ $r2 -eq 0 ]; then
                   echo "bench_memory T=$th size=$sz rc=$r1 -> retry PASS (transient)" | tee -a FLAKES.txt
                 else
@@ -792,19 +833,21 @@ jobs:
             done
           done
 
-      # --- bench_suite: the FULL matrix — every workload, every allocator
-      #     path (std AND fast), every thread count (1/2/4). Checksums are
-      #     verified on every free; rc=42 fails the step. ---
-      - name: Run bench_suite (all 11 workloads x std+fast x threads 1/2/4)
+      # --- bench_suite: every workload, both allocator paths (std AND fast),
+      #     every thread count (1/2/4). Checksums are verified on every free;
+      #     rc=42 fails the run. ---
+      - name: Run bench_suite (every workload x std+fast x threads 1/2/4)
         shell: bash
         timeout-minutes: 15
         continue-on-error: true
         run: |
-          run2() {  # run2 <label> <cmd...>: run; retry a crash once; classify
-            local label="$1"; shift
-            "$@" && return 0
+          # pipefail: the status of a captured run is the binary's, not tee's.
+          set -o pipefail
+          run2() {  # run2 <capture> <label> <cmd...>: run; retry a crash once; classify
+            local cap="$1" label="$2"; shift 2
+            "$@" 2>&1 | tee "$cap" && return 0
             sleep 5
-            "$@" && {
+            "$@" 2>&1 | tee -a "$cap" && {
               echo "$label rc=1 -> retry PASS (transient)" | tee -a FLAKES.txt
               return 0
             }
@@ -818,11 +861,11 @@ jobs:
             OPS=30000; [ "$wl" = "large" ] && OPS=3000
             for th in 1 2 4; do
               echo "== std $wl T=$th ops=$OPS =="
-              run2 "bench_suite std/$wl/T=$th" \
+              run2 "crashlogs/bench_suite_std_${wl}_T${th}_raw.txt" "bench_suite std/$wl/T=$th" \
                 "$BIN/bench_suite$EXT" --alloc std --label std \
                 --workload "$wl" --threads "$th" --ops "$OPS" --reps 1 || rc=$?
               echo "== FastAlloc $wl T=$th ops=$OPS =="
-              run2 "bench_suite fast/$wl/T=$th" \
+              run2 "crashlogs/bench_suite_fast_${wl}_T${th}_raw.txt" "bench_suite fast/$wl/T=$th" \
                 "$BIN/bench_suite$EXT" --alloc fast --label FastAlloc \
                 --workload "$wl" --threads "$th" --ops "$OPS" --reps 1 || rc=$?
             done
@@ -830,20 +873,22 @@ jobs:
           if [ $rc -ne 0 ]; then echo "bench_suite rc=$rc (see FAILURES.txt above)"; fi
 
       # --- bench_audit: latency percentiles (warm/cold), throughput scaling
-      #     (2M ops/rep) and 4 realistic workloads, 20 reps with CoV/CI95.
-      #     Fixed-workload binary (no flags): full run is bounded by the
+      #     (2M ops/rep) and the realistic workloads, 20 reps with CoV/CI95.
+      #     Fixed-workload binary (no flags): the full run is bounded by the
       #     step timeout; crash -> one retry -> FLAKES/FAILURES like above. ---
       - name: Run fast_alloc_bench_audit (percentiles + scaling + workloads)
         shell: bash
         timeout-minutes: 15
         continue-on-error: true
         run: |
+          set -o pipefail
+          cap=crashlogs/fast_alloc_bench_audit_raw.txt
           r1=0
-          "$BIN/fast_alloc_bench_audit$EXT" || r1=$?
+          "$BIN/fast_alloc_bench_audit$EXT" 2>&1 | tee "$cap" || r1=$?
           if [ $r1 -ne 0 ]; then
             sleep 5
             r2=0
-            "$BIN/fast_alloc_bench_audit$EXT" || r2=$?
+            "$BIN/fast_alloc_bench_audit$EXT" 2>&1 | tee -a "$cap" || r2=$?
             if [ $r2 -eq 0 ]; then
               echo "fast_alloc_bench_audit rc=$r1 -> retry PASS (transient)" | tee -a FLAKES.txt
             else
@@ -851,13 +896,10 @@ jobs:
             fi
           fi
 
-      # --- Surface HEALED invariant events. The guards above keep the
-      #     benchmarks alive when the corruption class recurs, so the event
-      #     would otherwise only live inside the tee'd crashlog files. This
-      #     step greps every capture for the telemetry lines and prints them
-      #     into the job log - a green run with healed events is visible as
-      #     such, with full provenance (store-time witness verdicts and the
-      #     [fastalloc-audit] dumps). ---
+      # --- Surface the event lines. Every benchmark's output is captured
+      #     under crashlogs/; this step prints the tagged lines into the job
+      #     log, so a run with events is visible as such, with the
+      #     benchmark's own verdicts and the allocator dumps. ---
       - name: Surface healed invariant telemetry
         shell: bash
         run: |
@@ -873,7 +915,8 @@ jobs:
             echo "No crashlogs captured: allocator ran clean."
           fi
 
-      # --- gate: turn the job red if ANY benchmark failed twice above ---
+      # --- gate: turn the job red if ANY benchmark failed twice above, or if
+      #     a captured output holds a corruption indicator ---
       - name: Check benchmark results
         shell: bash
         run: |
@@ -905,7 +948,18 @@ jobs:
             fi
             exit 1
           fi
-          echo "all benchmarks passed"
+          # A benchmark that exits 0 after the library rejected one of its
+          # pointers, or after a write into its frozen pointer page was
+          # healed, is not a pass. [fastalloc-audit] is left out on purpose:
+          # it is the informational dump that follows a guard event.
+          if grep -l -E '\[fastalloc-invariant\]|\[bench-guard\]|\[bench-trap\]' crashlogs/*.txt >/dev/null 2>&1; then
+            echo "=== CORRUPTION INDICATORS IN CAPTURED OUTPUT ==="
+            grep -n -E '\[fastalloc-invariant\]|\[bench-guard\]|\[bench-trap\]' crashlogs/*.txt | head -80 || true
+            grep -l -E '\[fastalloc-invariant\]|\[bench-guard\]|\[bench-trap\]' crashlogs/*.txt \
+              | sed 's/^/::error::bench: corruption indicators in /' | head -20
+            exit 1
+          fi
+          echo "all benchmarks passed, no corruption indicators in captured output"
 
       - name: Upload crash diagnostics
         if: always()
@@ -920,14 +974,16 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Cross-allocator matrix (glibc + jemalloc + mimalloc + FastAlloc): the same
-  # bench_suite workloads again, but with LD_PRELOAD'd allocators for
+  # bench_suite workloads again, with jemalloc and mimalloc preloaded, for
   # allocator-vs-allocator comparisons. Runs on every push to main and on
-  # manual dispatch (not on PRs, which already run the full std+fast sweep
-  # above). mimalloc is BUILT here (pinned v3.6.1, shared lib with malloc
-  # override) so the column can never be silently dropped again, and T=4 is
-  # part of the sweep (the standard runner's 4 vCPU saturate exactly at T=4).
-  # Results are noise on shared runners — treat them as smoke/regression data,
-  # not publishable numbers.
+  # manual dispatch (not on PRs, which run the std+fast sweep of the
+  # benchmarks job above). mimalloc is BUILT here from a pinned tag (shared
+  # library with the malloc override), so the column is present whenever the
+  # build succeeds, and T=4 is part of the sweep. run_matrix.sh refuses a
+  # preload library that is not at its path: the dynamic loader ignores such
+  # a preload, and the run would be recorded under the wrong name.
+  # Results on shared runners are noise-prone: treat them as smoke and
+  # regression data, not as publishable numbers.
   # ---------------------------------------------------------------------------
   benchmark-matrix:
     name: benchmark-matrix
@@ -959,10 +1015,10 @@ jobs:
             -DMI_BUILD_OBJECT=OFF -DMI_BUILD_TESTS=OFF \
             -DMI_OVERRIDE=ON
           cmake --build mimalloc/build -j
-          # ABSOLUTE path: the consumer (run_matrix.sh) runs after
-          # 'cd benchmarks/benchsuite', so a workspace-relative path does not
-          # resolve there — that exact bug failed the first CI run (26 s,
-          # "MIMALLOC_SO=mimalloc/build/libmimalloc.so.3.6 not found").
+          # The consumer (run_matrix.sh) runs after 'cd benchmarks/benchsuite',
+          # so the path handed to it has to be absolute: a workspace-relative
+          # one does not resolve there. The glob resolves the fully-versioned
+          # file (libmimalloc.so.<version>) regardless of the tag's naming.
           MI_SO="$(ls -1 "$PWD"/mimalloc/build/libmimalloc.so.* | sort -V | tail -1)"
           if [ -z "$MI_SO" ] || [ ! -f "$MI_SO" ]; then
             echo "libmimalloc.so not produced by the build" >&2
@@ -985,14 +1041,27 @@ jobs:
         run: cmake --build build -j --target bench_suite
 
       - name: Run full cross-allocator matrix
+        shell: bash
         run: |
+          # pipefail: the status of the analyzer pipeline is analyze.py's,
+          # not tee's.
+          set -o pipefail
           cd benchmarks/benchsuite
+          # The driver exits 1 when a cell failed twice or bench_suite
+          # printed a corruption indicator; the summary is still produced,
+          # so the job log shows which cells are missing.
+          matrix_rc=0
           BENCH_SUITE="$PWD/../../build/bench_suite" \
             MIMALLOC_SO="$MIMALLOC_SO" \
-            OPS=300000 THREADS="1 2 4" bash ./run_matrix.sh ci_matrix.jsonl 3
-          python3 analyze.py ci_matrix.jsonl | tee ci_matrix_summary.md \
-            || echo "analyze.py failed (raw jsonl still uploaded)" \
-               | tee -a matrix_failures.txt
+            OPS=300000 THREADS="1 2 4" bash ./run_matrix.sh ci_matrix.jsonl 3 || matrix_rc=$?
+          python3 analyze.py ci_matrix.jsonl | tee ci_matrix_summary.md
+          if [ "$matrix_rc" -ne 0 ]; then
+            echo "=== MATRIX FAILURES (raw records are uploaded) ==="
+            cat matrix_failures.txt
+            sed 's/^/::error::matrix: /' matrix_failures.txt | head -20
+            exit 1
+          fi
+          echo "matrix complete: every cell passed"
 
       - name: Upload matrix results
         if: always()
@@ -1003,4 +1072,5 @@ jobs:
             benchmarks/benchsuite/ci_matrix.jsonl
             benchmarks/benchsuite/ci_matrix_summary.md
             benchmarks/benchsuite/matrix_failures.txt
+            benchmarks/benchsuite/matrix_runs.log
           if-no-files-found: ignore

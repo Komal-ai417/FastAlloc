@@ -37,6 +37,10 @@ int  FastAllocTestGetOOMCountdown();
 // Global page-span cache introspection & control.
 std::size_t FastAllocTestPageCacheBytes();      // bytes currently cached
 std::size_t FastAllocTestPurgePageCache();      // drop everything, return bytes freed
+
+// Pages kept readable in front of spans already returned to the OS.
+std::size_t FastAllocTestKeptPages();           // kept right now
+std::size_t FastAllocTestKeptPageLimit();       // never more than this many
 } // namespace FastAlloc
 
 using namespace FastAlloc;

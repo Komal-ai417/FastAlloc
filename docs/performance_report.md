@@ -7,7 +7,8 @@
 > stress benchmark — and prints a per-category win/loss verdict with the exact
 > multiplier ("MallocOnly 16B T=1: FastAlloc wins by 1.29x"). Baselines:
 > **glibc 2.41 (ptmalloc+tcache)**, **jemalloc 5.3.0**, **mimalloc 2.1.7**
-> (built from source, LD_PRELOAD). Each `bench_suite` cell is the **median of
+> (built from source, LD_PRELOAD; CI's benchmark-matrix job pins mimalloc
+> v3.6.1, and its numbers are smoke data, not this report's). Each `bench_suite` cell is the **median of
 > 5 repetitions** after a warmup rep, one allocator per process, launch order
 > rotated per workload, every block checksum-verified on free (zero failures
 > across the 132-cell matrix; the tool exits non-zero if any checksum fails).
@@ -18,9 +19,13 @@
 
 - CPU: 2 vCPU x86-64 VM (Intel Xeon), 4 GB RAM — T=4 is 2x oversubscribed
 - OS: Debian 13 (trixie), Linux
-- Toolchain: GCC 14.2, `-O3 -march=native` + LTO (CMake Release), CMake 4.4
+- Toolchain: GCC 14.2, `-O3 -march=native` (CMake Release), CMake 4.4. The
+  library and the benchmark binaries carry LTO when the tests are switched
+  off at configure time (`-DFASTALLOC_BUILD_TESTS=OFF`); in a build with the
+  tests on, the default, they carry none (see the technical design document, §3)
 - Baselines: glibc 2.41 (default), jemalloc 5.3.0 (LD_PRELOAD),
-  mimalloc 2.1.7 (LD_PRELOAD, built from source)
+  mimalloc 2.1.7 (LD_PRELOAD, built from source; CI's benchmark-matrix job
+  pins mimalloc v3.6.1)
 - Suite: 11 workloads × {1, 2, 4} threads × 4 allocators = 132 throughput
   cells + latency percentiles + memory accounting + thread-lifecycle data
 
@@ -217,7 +222,7 @@ Threads {1,2,4} × block sizes {64, 256, 4096} B, 20,000 allocs per thread:
 FastAlloc wins all 9 time configurations (1.33x–2.22x faster) at comparable
 peak RSS (e.g. 4096 B/T=4: 283 MB std vs 292 MB FastAlloc — within 3%).
 
-## Where FastAlloc still loses (and why) — unchanged root causes
+## Where FastAlloc still loses, and why
 
 | workload | this session's evidence | root cause |
 | :--- | :--- | :--- |

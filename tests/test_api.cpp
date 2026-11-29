@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cerrno>
+#include <iterator>
 #include <vector>
 #include <set>
 
@@ -28,9 +29,9 @@ TEST(ApiTest, FreeNullIsNoop) {
     SUCCEED();
 }
 
-// Non-canonical pointer guard: pointers below 64 KB cannot be valid heap
-// blocks (first 64 KB is unmapped or reserved). The allocator must ignore
-// such invalid pointers safely without crashing in both release and debug modes.
+// Pointers in the null page can never be heap blocks: that page is never
+// mapped. The allocator must ignore such pointers safely without crashing in
+// both release and debug modes.
 TEST(ApiTest, FreeNonCanonicalPointerIsDroppedNotFatal) {
     fast_free(reinterpret_cast<void*>(0x10));           // low invalid address
     fast_free(reinterpret_cast<void*>(0x1000));        // anywhere in the null page
@@ -65,19 +66,22 @@ TEST(ApiTest, FreeSizedWrongHintRoutesToTrueClass) {
     SUCCEED();
 }
 
-// Blocks with corrupt header metadata (e.g. unaligned or invalid allocation sizes)
-// must be dropped on the large-block path rather than cached.
+// A header that carries the large-block liveness marker but a span size that
+// is not a page-rounded span describes a damaged block: nothing about it can
+// be trusted, so it must be dropped rather than cached.
 TEST(ApiTest, FreeWithCorruptLargeHeaderIsDroppedNotCached) {
 #if FASTALLOC_DEBUG_ENABLED
     GTEST_SKIP() << "debug build: the registry fatals on forged pointers by design";
 #else
-    // Forge a 16-byte header in writable memory: slab=0 (reads "large" on
-    // the release discrimination path), alloc_size=0xDD (not a page-rounded
-    // span). The user pointer follows the header.
-    alignas(16) unsigned char forged[64] = {};
-    forged[0] = forged[1] = forged[2] = forged[3] = 0;          // slab == nullptr
-    std::memset(forged + 8, 0xDD, 8);                          // alloc_size = garbage
-    void* user = forged + 16;
+    // Forge a 16-byte header in a block the allocator owns (only a pointer
+    // inside its memory reaches the large-block checks): the liveness marker
+    // in the slab slot, alloc_size = 0xDD (not a page-rounded span). The user
+    // pointer follows the header.
+    unsigned char* const holder = static_cast<unsigned char*>(fast_malloc(256));
+    ASSERT_NE(holder, nullptr);
+    std::memcpy(holder, &kLargeLiveMagic, sizeof(kLargeLiveMagic));
+    std::memset(holder + 8, 0xDD, 8);                             // alloc_size = garbage
+    void* user = holder + 16;
     fast_free(user); // must be dropped, not cached, not crashed
 
     // Same for fast_realloc: a bogus large header yields EINVAL/nullptr,
@@ -85,6 +89,7 @@ TEST(ApiTest, FreeWithCorruptLargeHeaderIsDroppedNotCached) {
     errno = 0;
     void* r = fast_realloc(user, 128);
     EXPECT_EQ(r, nullptr);
+    EXPECT_EQ(errno, EINVAL);
 
     // The allocator stays serviceable; the large path still works.
     void* live = fast_malloc(64 * 1024);
@@ -94,7 +99,49 @@ TEST(ApiTest, FreeWithCorruptLargeHeaderIsDroppedNotCached) {
     void* small = fast_malloc(32);
     ASSERT_NE(small, nullptr);
     fast_free(small);
+    fast_free(holder);
     SUCCEED();
+#endif
+}
+
+// A pointer the allocator never issued must not enter a free list, however
+// plausible the bytes in front of it look. Release builds carry no pointer
+// registry, so "is this a live large block?" may only be decided by a marker
+// the allocator itself wrote - never by an empty slot followed by a
+// page-rounded size, a pattern found in ordinary user memory (zeroed padding
+// followed by a length).
+TEST(ApiTest, ForeignPointerIsNotTakenForALargeBlock) {
+#if FASTALLOC_DEBUG_ENABLED
+    GTEST_SKIP() << "debug build: the registry fatals on forged pointers by design";
+#else
+    // The bytes are laid out inside a block the allocator owns: only for a
+    // pointer in its memory do the large-block checks run at all.
+    constexpr std::size_t holder_size = 512;
+    unsigned char* const foreign = static_cast<unsigned char*>(fast_malloc(holder_size));
+    ASSERT_NE(foreign, nullptr);
+    std::memset(foreign, 0xEE, holder_size);
+    void* user = foreign + 32;
+    std::memset(foreign + 16, 0, 8);                              // empty slot
+    *reinterpret_cast<std::size_t*>(foreign + 24) = 16384;        // page-rounded size
+    fast_free(user);
+
+    // A 12000-byte request rounds to a 12288-byte span, the size class in
+    // which a 16384-byte entry is looked up: a cached foreign pointer would
+    // be returned from here.
+    for (int i = 0; i < 8; ++i) {
+        void* p = fast_malloc(12000);
+        ASSERT_NE(p, nullptr);
+        const unsigned char* bytes = static_cast<const unsigned char*>(p);
+        EXPECT_FALSE(bytes >= foreign && bytes < foreign + holder_size)
+            << "a pointer the allocator never issued was handed out";
+        fast_free(p);
+    }
+
+    // Nor may realloc read through the foreign pointer as a span.
+    errno = 0;
+    EXPECT_EQ(fast_realloc(user, 32u * 1024), nullptr);
+    EXPECT_EQ(errno, EINVAL);
+    fast_free(foreign);
 #endif
 }
 
@@ -124,10 +171,141 @@ TEST(ApiTest, FreeNonCanonicalHighPointerIsDroppedNotFatal) {
     SUCCEED();
 }
 
+// ---------------------------------------------------------------------------
+// The allocator hands out memory only out of what it obtains from the
+// operating system, so an address outside that memory was never one of its
+// blocks, and nothing may be read through it: not the first address above the
+// null page, not a pointer truncated to 32 bits, not static data or the stack
+// of the calling thread. Debug builds stop on the aligned ones with a
+// violation instead (DebugAidsDeathTest).
+// ---------------------------------------------------------------------------
+TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
+#if FASTALLOC_DEBUG_ENABLED
+    GTEST_SKIP() << "debug build: an aligned address outside the allocator's memory is a fatal violation";
+#else
+    // Under ASan a frame whose variables' addresses are taken may live on a
+    // fake stack mapped next to the allocator's memory, inside its address
+    // range, and the header read that follows is what the sanitizer reports:
+    // the stack object is probed where the stack is where the operating
+    // system put it.
+    [[maybe_unused]] alignas(16) unsigned char stack_object[64] = {};
+    alignas(16) static unsigned char static_object[64] = {};
+    const void* const outside[] = {
+        reinterpret_cast<const void*>(0x10000),  // the lowest address a mapping can have; mapped nowhere
+        reinterpret_cast<const void*>(0x00000000deadbe00ull),  // a pointer truncated to 32 bits
+        static_object,
+#if !defined(__SANITIZE_ADDRESS__)
+        stack_object,
+#endif
+        reinterpret_cast<const void*>(0x0000800000000000ull),  // above every mapping where the OS keeps them below 2^47
+    };
+    // Nothing of it is taken for a free. Between the two snapshots only the
+    // calls under test run, and the framework is used after the second: with
+    // the global operator new replaced, its bookkeeping allocates through
+    // this allocator as well.
+    void* resized[std::size(outside)] = {};
+    int failure[std::size(outside)] = {};
+    const FastAllocStats before = fast_alloc_stats();
+    for (std::size_t i = 0; i < std::size(outside); ++i) {
+        void* const p = const_cast<void*>(outside[i]);
+        fast_free(p);
+        fast_free_sized(p, 64);
+        errno = 0;
+        resized[i] = fast_realloc(p, 128);
+        failure[i] = errno;
+    }
+    const FastAllocStats after = fast_alloc_stats();
+
+    for (std::size_t i = 0; i < std::size(outside); ++i) {
+        SCOPED_TRACE(outside[i]);
+        EXPECT_EQ(resized[i], nullptr);
+        EXPECT_EQ(failure[i], EINVAL);
+    }
+    // Real blocks are unaffected.
+    EXPECT_EQ(after.small_frees, before.small_frees);
+    EXPECT_EQ(after.large_frees, before.large_frees);
+    void* live = fast_malloc(64);
+    ASSERT_NE(live, nullptr);
+    EXPECT_TRUE(IsPlausibleUserPtr(live));
+    std::memset(live, 0x5A, 64);
+    fast_free(live);
+    SUCCEED();
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The bounds of the allocator's address range are not user pointers: the
+// lowest mapping begins with block headers, never with user data, and the
+// highest one ends with a block. Freed, they are rejected like any other
+// address outside the range, without the header read a block gets. Every
+// block the allocator hands out, small, large or over-aligned, lies inside
+// the range.
+// ---------------------------------------------------------------------------
+TEST(ApiTest, RangeBoundsAreRejectedAndEveryBlockLiesInside) {
+#if FASTALLOC_DEBUG_ENABLED
+    GTEST_SKIP() << "debug build: an aligned address that is not a block is a fatal violation";
+#else
+    void* small = fast_malloc(48);
+    void* big = fast_malloc(3u << 20);
+    void* over_aligned = fast_aligned_alloc(4096, 1000);
+    ASSERT_NE(small, nullptr);
+    ASSERT_NE(big, nullptr);
+    ASSERT_NE(over_aligned, nullptr);
+    const std::uintptr_t floor = HeapAddressFloor();
+    const std::uintptr_t ceiling = HeapAddressCeiling();
+    EXPECT_GT(ceiling, floor);
+    EXPECT_EQ(floor % 4096, 0u);
+    EXPECT_EQ(ceiling % 4096, 0u);
+    for (const void* p : {small, big, over_aligned}) {
+        const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(p);
+        EXPECT_GE(v, floor) << p;
+        EXPECT_LT(v, ceiling) << p;
+        EXPECT_TRUE(IsPlausibleUserPtr(p)) << p;
+    }
+    // The bounds belong to the allocator's memory, but no user pointer can
+    // sit there: the lowest mapping begins with a header and the highest one
+    // ends with a block.
+    EXPECT_TRUE(IsPlausibleHeapPtr(reinterpret_cast<const void*>(floor)));
+    for (const void* bound : {reinterpret_cast<const void*>(floor),
+                              reinterpret_cast<const void*>(ceiling)}) {
+        EXPECT_FALSE(IsPlausibleUserPtr(bound)) << bound;
+    }
+
+    // The same window as above: the calls under test between the snapshots,
+    // the framework after the second.
+    const std::uintptr_t bounds[] = {floor, ceiling};
+    void* resized[std::size(bounds)] = {};
+    int failure[std::size(bounds)] = {};
+    const FastAllocStats before = fast_alloc_stats();
+    for (std::size_t i = 0; i < std::size(bounds); ++i) {
+        void* const bound = reinterpret_cast<void*>(bounds[i]);
+        fast_free(bound);
+        fast_free_sized(bound, 48);
+        errno = 0;
+        resized[i] = fast_realloc(bound, 128);
+        failure[i] = errno;
+    }
+    const FastAllocStats after = fast_alloc_stats();
+    for (std::size_t i = 0; i < std::size(bounds); ++i) {
+        SCOPED_TRACE(reinterpret_cast<void*>(bounds[i]));
+        EXPECT_EQ(resized[i], nullptr);
+        EXPECT_EQ(failure[i], EINVAL);
+    }
+    EXPECT_EQ(after.small_frees, before.small_frees);
+    EXPECT_EQ(after.large_frees, before.large_frees);
+
+    fast_free(small);
+    fast_free(big);
+    fast_free(over_aligned);
+    SUCCEED();
+#endif
+}
+
 TEST(ApiTest, FreeMisalignedPointerIsDroppedNotFatal) {
-    // Canonical and above 64 KB but NOT 16-byte aligned: every real FastAlloc
-    // user pointer is 16-aligned by construction (fast_aligned_alloc clamps
-    // alignment to >= 16), so a misaligned value is forged or shifted.
+    // Inside the range where the program's objects live, but NOT 16-byte
+    // aligned: every real FastAlloc user pointer is 16-aligned by
+    // construction (fast_aligned_alloc clamps alignment to >= 16), so a
+    // misaligned value is forged or shifted.
     fast_free(reinterpret_cast<void*>(0x00007f0000001008ull));
     fast_free(reinterpret_cast<void*>(0x0000555555555555ull + 8));
     fast_free_sized(reinterpret_cast<void*>(0x00007f0000001008ull), 16);
@@ -142,9 +320,9 @@ TEST(ApiTest, FreeMisalignedPointerIsDroppedNotFatal) {
     SUCCEED();
 }
 
-// Every pointer the allocator hands out must satisfy the full shared
-// plausibility predicate (>= 64 KB, < 2^47, 16-aligned) across small, large,
-// and aligned allocation paths.
+// Every pointer the allocator hands out must satisfy the user-pointer
+// plausibility predicate (itself and its block header inside the allocator's
+// address range, 16-aligned) across small, large, and aligned allocation paths.
 TEST(ApiTest, AllReturnsPassFullPlausibility) {
     const std::size_t sizes[] = {1, 8, 16, 24, 64, 100, 256, 1024, 4096,
                                  8192, 8193, 16 * 1024, 256 * 1024,
@@ -152,13 +330,13 @@ TEST(ApiTest, AllReturnsPassFullPlausibility) {
     for (std::size_t size : sizes) {
         void* p = fast_malloc(size);
         ASSERT_NE(p, nullptr);
-        EXPECT_TRUE(IsPlausibleHeapPtr(p)) << "size=" << size;
+        EXPECT_TRUE(IsPlausibleUserPtr(p)) << "size=" << size;
         fast_free_sized(p, size);
     }
     for (std::size_t align : {16u, 32u, 64u, 4096u}) {
         void* p = fast_aligned_alloc(align, 128);
         ASSERT_NE(p, nullptr);
-        EXPECT_TRUE(IsPlausibleHeapPtr(p)) << "align=" << align;
+        EXPECT_TRUE(IsPlausibleUserPtr(p)) << "align=" << align;
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % align, 0u);
         fast_free(p);
     }

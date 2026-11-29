@@ -1,16 +1,16 @@
 // ============================================================================
-// Concurrency tests. THE most important additions in this suite:
+// Concurrency tests:
 //
 //  - CrossThreadFree : thread A allocates, thread B frees. This exercises
-//    the lock-free MPSC pending_returns_ handoff, which the original test
-//    suite never touched (it only freed on the allocating thread).
+//    the pending-return handoff between threads, which a test that only
+//    frees on the allocating thread never reaches.
 //  - ThreadExitFlush : a thread allocates and exits WITHOUT freeing; the
 //    TLS destructor must safely flush everything back to the global heap.
 //  - Contended churn  : many threads, mixed classes, randomized frees.
 //
 // Assertions are never made from worker threads (Google Test assertions are
 // not thread-safe); workers record failures locally and the main thread
-// verifies afterwards (fixes the original suite's unsafe EXPECT-in-thread).
+// verifies afterwards.
 // ============================================================================
 #include <gtest/gtest.h>
 #include "fast_alloc.h"

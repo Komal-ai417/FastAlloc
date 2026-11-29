@@ -1,13 +1,19 @@
-// Remaining §6.2 hunt targets, batch probe (T2/T3/T5/T7/T8):
-// - free of freshly-freed block payload write (UAF write into next-link)
-//   [release semantics: UB by contract; skip]
-// - fast_free_sized wrong hints incl. large/aligned (T2)
-// - size-class boundary N-1/N/N+1 across all 512 classes incl. debug
-//   red-zone sizing (T3) [release here]
-// - OOM rollback: countdown during batch refill (T5)
-// - purge + retention caps under FASTALLOC_PAGE_CACHE_MB=2 (T7)
-// - stats: concurrent fast_alloc_stats during churn (T8)
+// Probe: a battery of checks on the release build that the gtest suite does
+// not exercise in this form, each one cheap enough for every CI job.
+//
+//   - a failed page allocation during a batch refill returns nullptr and
+//     leaves the allocator usable (it has to run first: a warm class is
+//     served from the thread cache without any page allocation);
+//   - fast_free_sized with a hint that does not match the block (zero, a
+//     neighbouring class, a slab-size hint on a small block, a large hint)
+//     still returns exactly that block;
+//   - every size on both sides of every class boundary allocates, is
+//     16-byte aligned, can be written over its full length and is freed;
+//   - the page cache stays within the global cap and is empty after a purge;
+//   - live counters stay exact while other threads allocate and free and a
+//     further thread reads statistics.
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -26,50 +32,64 @@ using namespace FastAlloc;
 static int failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { std::printf("FAIL: %s\n", msg); ++failures; } } while (0)
 
+namespace {
+
+bool LiveIs(const FastAllocStats& a, const FastAllocStats& b) {
+    return a.current_live_blocks == b.current_live_blocks &&
+           a.current_live_bytes == b.current_live_bytes;
+}
+
+// Allocates, frees with the hint, and requires that the block was really
+// returned: the live counts are back at their value before the allocation.
+// 'aligned' selects an over-aligned block, which carries a stash in front of
+// the user pointer.
+void CheckSizedFree(std::size_t size, std::size_t hint, bool aligned) {
+    const FastAllocStats before = fast_alloc_stats();
+    void* p = aligned ? fast_aligned_alloc(256, size) : fast_malloc(size);
+    if (!p) { CHECK(false, "allocation for the sized free"); return; }
+    if (fast_alloc_stats().current_live_blocks != before.current_live_blocks + 1) {
+        CHECK(false, "live count after the allocation");
+    }
+    fast_free_sized(p, hint);
+    if (!LiveIs(fast_alloc_stats(), before)) {
+        std::printf("FAIL: fast_free_sized(hint=%zu) did not return a %zu-byte block%s\n",
+                    size, hint, aligned ? " that was over-aligned" : "");
+        ++failures;
+    }
+}
+
+}  // namespace
+
 int main() {
-    // ---- T5: OOM during batch refill ----
-    // NOTE: must run BEFORE the boundary sweep below, which warms every
-    // TLS class bin (a warm bin serves from the TLS cache without any
-    // OS call, by design).
+    // ---- a failed page allocation during a batch refill ----
     {
         FastAllocTestSetOOMCountdown(3);
         void* a = fast_malloc(7001);  // cold class -> miss -> refill -> OS -> fail
         CHECK(a == nullptr, "OOM during refill returns null");
         FastAllocTestSetOOMCountdown(0);
-        void* b = fast_malloc(4997);  // allocator must be usable again
+        void* b = fast_malloc(4997);
         CHECK(b != nullptr, "allocator usable after OOM");
         fast_free(b);
-        void* c = fast_malloc(63);    // small path after OOM (cold class)
+        void* c = fast_malloc(63);
         CHECK(c != nullptr, "small path after OOM");
         fast_free(c);
     }
 
-    // ---- T2: fast_free_sized wrong hints ----
+    // ---- fast_free_sized with hints that do not match the block ----
     {
-        void* p = fast_malloc(1000);
-        CHECK(p, "alloc 1000");
-        fast_free_sized(p, 0);        // zero hint -> general path
-        void* q = fast_malloc(1000);
-        CHECK(q, "realloc after zero hint");
-        fast_free_sized(q, 999);      // wrong class hint -> general path
-        void* r = fast_malloc(1000);
-        CHECK(r, "alloc after wrong hint");
-        fast_free_sized(r, 8176);     // oversized hint -> general path
-        void* s = fast_malloc(1000);
-        fast_free_sized(s, 100000);   // large hint -> full path
-        CHECK(true, "sized free battery done");
+        CheckSizedFree(1000, 1000, false);     // the matching hint
+        CheckSizedFree(1000, 0, false);        // zero
+        CheckSizedFree(1000, 999, false);      // a neighbouring class
+        CheckSizedFree(1000, 8176, false);     // the largest small request
+        CheckSizedFree(1000, 8177, false);     // a large hint on a small block
+        CheckSizedFree(1000, 100000, false);   // a large hint on a small block
+        CheckSizedFree(100000, 100000, false); // a large block with its size
+        CheckSizedFree(100000, 1000, false);   // a large block with a small hint
+        CheckSizedFree(1000, 1000, true);      // an over-aligned block
+        CheckSizedFree(1000, 100000, true);    // an over-aligned block, large hint
     }
-    // ---- T2: sized free of large and aligned blocks ----
-    {
-        void* l = fast_malloc(100000);
-        CHECK(l, "large alloc");
-        fast_free_sized(l, 100000);   // must route through full path
-        void* a = fast_aligned_alloc(256, 1000);
-        CHECK(a, "aligned alloc");
-        fast_free_sized(a, 1000);     // ALIGN_MAGIC stash -> full path
-        CHECK(true, "sized large/aligned done");
-    }
-    // ---- T3: class boundaries N-1/N/N+1 (release sizing) ----
+
+    // ---- every size on both sides of every class boundary ----
     {
         for (std::size_t c = 1; c < 512; ++c) {
             std::size_t block = (c + 1) * 16;
@@ -78,65 +98,76 @@ int main() {
                 void* p = fast_malloc(req);
                 if (!p) { std::printf("FAIL alloc %zu\n", req); ++failures; continue; }
                 std::memset(p, 0xAB, req);
-                if (((uintptr_t)p & 15) != 0) { std::printf("FAIL align %zu\n", req); ++failures; }
+                if ((reinterpret_cast<std::uintptr_t>(p) & 15) != 0) {
+                    std::printf("FAIL align %zu\n", req);
+                    ++failures;
+                }
                 fast_free(p);
             }
         }
-        CHECK(true, "boundary sweep done");
     }
-    // ---- T7: retention cap honoured (FASTALLOC_PAGE_CACHE_MB=2, set by env) ----
+
+    // ---- the page cache stays within the global cap; a purge empties it ----
     {
-        // (env preset by runner; default 64MB otherwise - check bounded)
-        std::size_t hold_n = 40;
-        std::vector<void*> hold(hold_n);
+        const std::size_t global_cap = 64u * 1024 * 1024;
+        std::vector<void*> hold(40);
         for (auto& h : hold) h = fast_malloc(60000);
         for (auto& h : hold) fast_free(h);
-        std::size_t cached = FastAllocTestPageCacheBytes();
+        const std::size_t cached = FastAllocTestPageCacheBytes();
         std::printf("page-cache bytes after 40x60KB churn: %zu\n", cached);
-        CHECK(cached <= 64u * 1024 * 1024, "cache within global cap");
-        std::size_t purged = FastAllocTestPurgePageCache();
+        CHECK(cached <= global_cap, "cache within global cap");
+        FastAllocTestPurgePageCache();
         CHECK(FastAllocTestPageCacheBytes() == 0, "purge empties cache");
-        (void)purged;
     }
-    // ---- T8: concurrent stats during churn ----
+
+    // ---- live counters stay exact under concurrent churn and reads ----
     {
-        std::atomic<bool> stop{false};
-        std::thread stats([&] {
-            // In-flight polling only exercises concurrent reads (crash/tear
-            // freedom). It must NOT gate on the aggregate value: release
-            // live counters are per-thread batched, and under
-            // FASTALLOC_OVERRIDE_NEW std::thread machinery itself allocates
-            // via FastAlloc across threads, so a freeing thread's flushed
-            // batch can legitimately outrun the allocating thread's
-            // unflushed one for the whole churn window. A GENUINE wrap -
-            // lost updates, torn aggregation - survives thread exit, and
-            // all batches flush at thread exit; the post-join reads below
-            // are therefore exact and are the real gate.
-            while (!stop.load(std::memory_order_relaxed)) {
-                FastAllocStats s = fast_alloc_stats();
-                (void)s;
+        // One thread started and joined first: whatever the thread support
+        // of the C++ library allocates for its first thread is then no
+        // longer part of the measured window.
+        std::thread warmup([] {});
+        warmup.join();
+
+        const FastAllocStats before = fast_alloc_stats();
+        {
+            std::atomic<bool> stop{false};
+            std::thread stats([&] {
+                // Reading concurrently must not crash or tear. The value is
+                // not judged while the churn runs: the release counters are
+                // flushed per thread, so another thread's frees can be
+                // counted before its allocations are. Everything is flushed
+                // once the threads have exited; the reads below are exact.
+                while (!stop.load(std::memory_order_relaxed)) {
+                    const FastAllocStats s = fast_alloc_stats();
+                    (void)s;
+                }
+            });
+            std::vector<std::thread> churn;
+            for (int t = 0; t < 2; ++t) {
+                churn.emplace_back([] {
+                    for (int i = 0; i < 20000; ++i) {
+                        void* p = fast_malloc((i % 8000) + 1);
+                        if (p) fast_free(p);
+                    }
+                });
             }
-        });
-        std::vector<std::thread> churn;
-        for (int t = 0; t < 2; ++t) churn.emplace_back([&] {
-            for (int i = 0; i < 20000; ++i) {
-                void* p = fast_malloc((i % 8000) + 1);
-                if (p) fast_free(p);
-            }
-        });
-        for (auto& th : churn) th.join();
-        stop.store(true, std::memory_order_relaxed);
-        stats.join();
-        // Every participant has exited (batches flushed at thread exit) and
-        // this call flushes this thread's own batch: the aggregate is now
-        // exact. A wrapped value here is real counter corruption.
-        long bad = 0;
-        for (int i = 0; i < 100; ++i) {
-            FastAllocStats s = fast_alloc_stats();
-            if (s.current_live_blocks > (1ull << 40)) ++bad;
+            for (auto& th : churn) th.join();
+            stop.store(true, std::memory_order_relaxed);
+            stats.join();
         }
-        CHECK(bad == 0, "concurrent stats never wrapped");
+        const FastAllocStats after = fast_alloc_stats();
+        if (!LiveIs(before, after)) {
+            std::printf("FAIL: live blocks %zu -> %zu, live bytes %zu -> %zu across the churn\n",
+                        before.current_live_blocks, after.current_live_blocks,
+                        before.current_live_bytes, after.current_live_bytes);
+            ++failures;
+        }
+        CHECK(after.small_frees - before.small_frees == after.small_allocs - before.small_allocs,
+              "small alloc and free counts balance");
+        CHECK(after.large_frees - before.large_frees == after.large_allocs - before.large_allocs,
+              "large alloc and free counts balance");
     }
+
     std::printf(failures ? "PROBE-FAILURES=%d\n" : "PROBE-DONE\n", failures);
     return failures ? 2 : 0;
 }

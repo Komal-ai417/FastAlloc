@@ -17,15 +17,24 @@ void* fast_aligned_alloc(std::size_t alignment, std::size_t size);
 
 ### `fast_malloc(size)`
 Allocates `size` bytes, 16-byte aligned, from the calling thread's cache.
-Returns `nullptr` on overflow or memory exhaustion. **`fast_malloc(0)`
+Returns `nullptr` (with `errno = ENOMEM`) on overflow or memory exhaustion. **`fast_malloc(0)`
 returns a unique non-null pointer** (glibc-compatible policy) — free it with
 `fast_free`.
 
 ### `fast_free(ptr)`
 Returns a block to the allocator. `fast_free(nullptr)` is a no-op. Passing
 a pointer that FastAlloc did not allocate, or freeing a pointer twice, is
-undefined behaviour — **detected and reported with a diagnostic + abort in
-`FASTALLOC_DEBUG` builds** (see Diagnostics below).
+undefined behaviour by contract. The allocator nevertheless checks what it
+can: `FASTALLOC_DEBUG` builds detect it through the allocation registry and
+**abort with a diagnostic**; release builds recognise a pointer outside the
+allocator's address range, a large block that was already returned, a small
+block that is already on a free list, and a block the slab it names does not
+own, and drop it without touching a free list (a `[fastalloc-invariant]`
+line is printed). A small block counts as live because its header carries
+this process's live stamp, a value that differs between runs and cannot be
+written from knowledge of the source. What release builds do not detect is a
+stamp copied from a live block, or a whole header forged inside live
+allocator memory.
 
 ### `fast_free_sized(ptr, size)`
 Same as `fast_free` but uses the caller's size hint to skip header parsing
@@ -44,14 +53,17 @@ overflow. Zero-size operands yield a unique non-null pointer.
 - Large growth first attempts `mremap` (Linux) in place before copying.
 - Large shrink of ≥ 1 page releases tail pages **in place** (same pointer).
 - Data is always preserved up to `min(old, new)` bytes.
-- On allocation failure the original block stays valid and `nullptr` is
-  returned.
+- If `ptr` is not a live FastAlloc block (never allocated, or already
+  returned), nothing is freed, `nullptr` is returned and `errno` is `EINVAL`.
+- On allocation failure the original block stays valid, `nullptr` is returned
+  and `errno` is `ENOMEM`.
 
 ### `fast_aligned_alloc(alignment, size)`
 `alignment` must be a power of two in `[16, 4096]` (values below 16 are
 promoted to the natural alignment). Over-aligned blocks are freed with
 `fast_free` and `fast_realloc` preserves the alignment. Invalid alignments
-return `nullptr`.
+return `nullptr` with `errno = EINVAL`; a size that cannot be represented
+returns `nullptr` with `errno = ENOMEM`.
 
 ## Diagnostics
 
@@ -103,14 +115,15 @@ set with the `FASTALLOC_LOG_LEVEL` environment variable (0–5).
 | Variable | Meaning | Default |
 | :--- | :--- | :--- |
 | `FASTALLOC_LOG_LEVEL` | Initial log level 0–5 | 0 (release) / 2 (debug) |
-| `FASTALLOC_PAGE_CACHE_MB` | Global page-cache retention cap in MB. Parsed with `strtoull`: fully-parsed integers in (0, 2^20] MB; `0`, trailing garbage, and overflow all fall back to the default (0 does NOT disable the cache) | 64 |
+| `FASTALLOC_PAGE_CACHE_MB` | Global page-cache retention cap in MB. Parsed once, with `strtoull`: a decimal integer with optional leading blanks and sign, in (0, 2^20] MB (at most 4095 MB where `size_t` is 32 bits wide); `0`, negative values, trailing garbage and values out of range all fall back to the default (0 does NOT disable the cache) | 64 |
 
 ## Error Handling Summary
 
 | Situation | Result |
 | :--- | :--- |
-| OOM / mmap failure | `nullptr` from `fast_malloc`/`calloc`/`realloc`; allocator remains usable |
+| OOM / mmap failure | `nullptr` with `errno = ENOMEM` from `fast_malloc`/`calloc`/`realloc`; allocator remains usable |
+| `fast_realloc` of a pointer that is not a live block | `nullptr` with `errno = EINVAL`; nothing is freed |
 | `num * size` overflow in `calloc` | `nullptr` |
-| Invalid alignment request | `nullptr` |
-| Double free / invalid free / overflow / underflow / UAF write | `nullptr` never returned; debug builds abort with a diagnostic, release builds are undefined (documented) |
+| Invalid alignment request | `nullptr` with `errno = EINVAL` |
+| Double free / invalid free / overflow / underflow / UAF write | debug builds abort with a diagnostic; release builds drop a pointer they recognise as not live (see `fast_free`) and are otherwise undefined |
 | TLS key creation failure at startup | loud `abort()` with message (never silent corruption) |

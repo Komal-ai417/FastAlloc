@@ -31,8 +31,9 @@ namespace FastAlloc {
 class TLSCache;
 extern FAST_THREAD_LOCAL TLSCache* fast_path_cache;
 
-// Logs diagnostic information once if a double push of the bin head is detected.
-void ReportDoublePushGuard();
+// Diagnostic for a free the thread cache refused: reported once per process.
+void ReportRejectedFree(std::size_t class_index, const void* block,
+                        const char* reason);
 
 // Logs diagnostic information once if a bin head contains an invalid pointer.
 void ReportBinHeadCorruption(std::size_t class_index, std::uintptr_t bad_head);
@@ -60,7 +61,7 @@ public:
             bin.head = block->next;
             bin.count--;
 #if !FASTALLOC_DEBUG_ENABLED
-            block->canary = kBlockLiveStamp;  // user handoff: mark live
+            block->canary = live_stamp_;  // user handoff: mark live
 #endif
             return block;
         }
@@ -77,32 +78,40 @@ public:
 
     void* AllocateBlockSlow(std::size_t class_index);
 
-    inline void DeallocateBlock(std::size_t class_index, FreeBlock* block) {
+    // Links a block into the bin of its size class. Returns false, having
+    // changed nothing, when the block is not live - it already sits on a
+    // free list, or was never issued - so that the caller does not account
+    // for a free that did not happen.
+    inline bool DeallocateBlock(std::size_t class_index, FreeBlock* block) {
         // Validate block pointer plausibility before linking into bin.
         if (FAST_UNLIKELY(!IsPlausibleHeapPtr(block))) {
             ReportWildFreelistLink("DeallocateBlock(push)", class_index,
                                    reinterpret_cast<std::uintptr_t>(block));
-            return;
+            return false;
         }
 #if !FASTALLOC_DEBUG_ENABLED
-        // Non-head double-free guard. The canary dword carries the
-        // live/free state: a block must be LIVE (handed to a user, not yet
-        // returned) to be freed. This catches EVERY double free and every
-        // wild free that lands on a real block boundary - comparing only
-        // against the free-list head would catch just the head. Drop +
-        // report, keep the bin intact.
-        if (FAST_UNLIKELY(block->canary != kBlockLiveStamp)) {
-            ReportDoublePushGuard();
-            return;
+        // The canary dword carries the live/free state: a block is stamped
+        // live when it is handed out and free when it is linked into any
+        // free container. Only a live block may be freed, wherever it sits
+        // on the list; a block that is not live is dropped and reported, and
+        // the bin stays intact. The debug registry makes the same decision.
+        if (FAST_UNLIKELY(block->canary != live_stamp_)) {
+            ReportRejectedFree(class_index, block,
+                               "the block is not live (already freed, or never "
+                               "issued)");
+            return false;
         }
-        block->canary = kBlockFreeStamp;
+        block->canary = free_stamp_;
 #endif
         CacheBin& bin = bins_[class_index];
         if (FAST_UNLIKELY(bin.head == block)) {
-            // Guard against double-pushing the current head block.
-            // (Subsumed by the canary state check; kept as defense in depth.)
-            ReportDoublePushGuard();
-            return;
+            // Unreachable for a block that passed the state check, because
+            // the head of a bin is free, not live. Kept as a second line of
+            // defence.
+            ReportRejectedFree(class_index, block,
+                               "the block already heads the free list of its "
+                               "class");
+            return false;
         }
         block->next = bin.head;
         bin.head = block;
@@ -111,6 +120,7 @@ public:
         if (FAST_UNLIKELY(bin.count >= CACHE_LIMITS[class_index])) {
             DeallocateBlockSlow(class_index);
         }
+        return true;
     }
 
     void DeallocateBlockSlow(std::size_t class_index);
@@ -178,6 +188,13 @@ private:
     };
     std::array<CacheBin, NUM_SIZE_CLASSES> bins_{};
     uint32_t arena_index_{0};
+#if !FASTALLOC_DEBUG_ENABLED
+    // The live and free state stamps of this process, resolved once per
+    // thread: the hot paths then compare against a word kept beside the
+    // bins instead of deriving the stamp on every call.
+    uint32_t live_stamp_{0};
+    uint32_t free_stamp_{0};
+#endif
 
     struct LargeFreeEntry {
         LargeFreeEntry* next;
@@ -185,8 +202,11 @@ private:
     };
 
     static inline std::size_t GetMaxLargeCacheSize(std::size_t size) {
-        // Per-class retention cap: ~2 MB of spans per large class per thread,
-        // bounded between 4 and 64 entries.
+        // Per-class retention cap: about 2 MB of spans per large class per
+        // thread, between 4 and 64 entries. 'size' is the page-rounded span
+        // size. The floor of 4 holds whatever the span size: a thread that
+        // freed blocks of 1 MB keeps four of them, 4 MB, in this cache until
+        // it exits or flushes.
         std::size_t count = (2 * 1024 * 1024) / (size ? size : 1);
         if (count < 4) return 4;
         if (count > 64) return 64;

@@ -11,9 +11,13 @@
 #include "fast_alloc.h"
 #include "fast_alloc_config.h"
 #include "debug_aid.h"
+#include "slab.h"
+#include "test_slab_helpers.h"
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <vector>
 
 using namespace FastAlloc;
 
@@ -36,17 +40,43 @@ TEST(DebugAidsDeathTest, DoubleFreeLargeIsDetected) {
     EXPECT_DEATH(fast_free(p), "DOUBLE FREE");
 }
 
+// realloc resizes only a block its caller still owns. A returned block is
+// rejected the same way a second free is, whether the request would shrink
+// the block or grow it.
+TEST(DebugAidsDeathTest, ReallocOfFreedBlockIsDetected) {
+    void* p = fast_malloc(64);
+    ASSERT_NE(p, nullptr);
+    fast_free(p);
+    EXPECT_DEATH(fast_realloc(p, 32), "DOUBLE FREE");
+    EXPECT_DEATH(fast_realloc(p, 64 * 1024), "DOUBLE FREE");
+}
+
+TEST(DebugAidsDeathTest, ReallocOfFreedAlignedBlockIsDetected) {
+    void* p = fast_aligned_alloc(64, 1000);
+    ASSERT_NE(p, nullptr);
+    fast_free(p);
+    EXPECT_DEATH(fast_realloc(p, 500), "DOUBLE FREE");
+}
+
 TEST(DebugAidsDeathTest, InvalidFreeStackPointerIsDetected) {
     // A pointer FastAlloc never allocated must be rejected instead of
     // corrupting the arena. Under ASan, the sanitizer itself may catch
     // the invalid access first - both diagnostics confirm rejection.
     //
-    // The stack slot is explicitly 16-byte aligned so the plausibility check
-    // passes it through to the debug registry check to verify invalid-pointer detection.
+    // The stack slot is 16-byte aligned, so nothing in its value marks it as
+    // garbage: only its address does, which lies outside the memory the
+    // allocator holds. Nothing is read through it.
     EXPECT_DEATH({
         alignas(16) int stack_var = 0;
         fast_free(&stack_var);
     }, "not live|stack-buffer|FATAL");
+}
+
+// The lowest address a mapping can have, mapped nowhere in practice: aligned,
+// and inside the range where the program's objects live, so it is told apart
+// from garbage only by the memory the allocator holds.
+TEST(DebugAidsDeathTest, InvalidFreeOfLowAlignedAddressIsDetected) {
+    EXPECT_DEATH(fast_free(reinterpret_cast<void*>(0x10000)), "INVALID FREE");
 }
 
 TEST(DebugAidsDeathTest, BufferOverflowRearCanaryIsDetected) {
@@ -83,6 +113,134 @@ TEST(DebugAidsDeathTest, UseAfterFreeWriteIsDetectedOnReuse) {
         void* q = fast_malloc(32);
         (void)q;
     }, "use-after-free|FATAL");
+}
+
+// FreeBlock::next shares its storage with the first eight bytes of the user
+// area. A write through a dangling pointer to a block that has already gone
+// back to its slab rewrites the slab's free list; the slab must refuse to
+// follow the link instead of reading through it.
+TEST(DebugAidsDeathTest, StaleWriteIntoSlabFreeListIsDetected) {
+    EXPECT_DEATH({
+        // More returned blocks than a thread cache hands on without the
+        // slabs, and one in four still owned, so that no slab is released.
+        const std::size_t request = 200;
+        std::vector<void*> owned;
+        std::vector<void*> returned;
+        for (std::size_t i = 0; i < 1201; ++i) {
+            void* p = fast_malloc(request);
+            if (!p) std::abort();
+            std::memset(p, 0x5A, request);
+            (i % 4 == 0 ? owned : returned).push_back(p);
+        }
+        if (owned.size() != 301 || returned.size() != 900) std::abort();
+        for (void* p : returned) fast_free(p);
+        fast_alloc_purge_thread_cache();
+
+        // A returned block on the free list of its slab, with a successor
+        // behind it (the link of a last node is never read).
+        void* stale = nullptr;
+        for (void* p : returned) {
+            auto* block = reinterpret_cast<FreeBlock*>(static_cast<char*>(p) - USER_OFFSET);
+            if (block->next == nullptr) continue;
+            const FreeBlock* node = block->slab->free_list;
+            while (node != nullptr && node != block) node = node->next;
+            if (node == block) { stale = p; break; }
+        }
+        if (!stale) std::abort();
+
+        // The stale write, through the pointer that was already returned.
+        const std::uintptr_t link = 8;
+        std::memcpy(stale, &link, sizeof(link));
+
+        // Draining the class reaches the free list of that slab.
+        for (std::size_t i = 0; i < 4000; ++i) {
+            void* p = fast_malloc(request);
+            if (!p) std::abort();
+            std::memset(p, 0x66, request);
+        }
+    }, "INTERNAL INVARIANT VIOLATED");
+}
+
+// FreeBlock::slab is the word right before the user area. A program bug can
+// replace it (a length field kept at the wrong offset, a stale write into the
+// header of a returned block) and leave the rest of the header intact. A
+// block whose header names a slab that does not own it must be refused when
+// it is freed, and again when the batch it travels with reaches the slabs:
+// followed, the address puts the block on the free list of another slab, or
+// writes slab fields into a live block.
+namespace {
+
+struct ForeignSlabSetup {
+    const Slab* named = nullptr;  // the slab the header will name
+    void* block = nullptr;        // the block whose header is corrupted
+    std::vector<void*> batch;     // returned with it, so the batch reaches the slabs
+    std::vector<void*> owned;     // everything that stays owned
+};
+
+ForeignSlabSetup SetupForeignSlab() {
+    ForeignSlabSetup s;
+    auto by_slab = fastalloc_test::OwnedWholeSlabs(1000, 3);
+    std::vector<const Slab*> whole;
+    for (const auto& entry : by_slab) {
+        if (entry.second.size() == entry.first->total_blocks) {
+            whole.push_back(entry.first);
+        }
+    }
+    if (whole.size() < 3) std::abort();
+    s.named = whole[0];
+    s.owned = {by_slab[whole[0]][0], by_slab[whole[1]][0]};
+    s.block = by_slab[whole[1]][1];
+    s.batch.assign(by_slab[whole[2]].begin(), by_slab[whole[2]].end());
+    for (const auto& entry : by_slab) {
+        for (void* q : entry.second) {
+            const bool kept =
+                std::find(s.owned.begin(), s.owned.end(), q) != s.owned.end() ||
+                q == s.block || entry.first == whole[2];
+            if (!kept) fast_free(q);
+        }
+    }
+    fast_alloc_purge_thread_cache();
+    if (s.named->free_blocks != s.named->total_blocks - 1) std::abort();
+    return s;
+}
+
+} // namespace
+
+TEST(DebugAidsDeathTest, BlockNamingAnotherSlabIsRejectedAtFree) {
+    EXPECT_DEATH({
+        ForeignSlabSetup s = SetupForeignSlab();
+        const_cast<FreeBlock*>(fastalloc_test::BlockOf(s.block))->slab =
+            const_cast<Slab*>(s.named);
+        fast_free(s.block);
+        std::abort();
+    }, "CORRUPT BLOCK HEADER");
+}
+
+TEST(DebugAidsDeathTest, BlockNamingAnotherSlabIsRejectedAtFlush) {
+    EXPECT_DEATH({
+        ForeignSlabSetup s = SetupForeignSlab();
+        fast_free(s.block);
+        // The stale write, into the header of the returned block.
+        const_cast<FreeBlock*>(fastalloc_test::BlockOf(s.block))->slab =
+            const_cast<Slab*>(s.named);
+        for (void* q : s.batch) fast_free(q);
+        fast_alloc_purge_thread_cache();
+        std::abort();
+    }, "CORRUPT BLOCK HEADER");
+}
+
+TEST(DebugAidsDeathTest, BlockNamingALiveBlockIsDetected) {
+    EXPECT_DEATH({
+        void* host = fast_malloc(200);
+        if (!host) std::abort();
+        std::memset(host, 0, 200);
+        void* p = fast_malloc(200);
+        if (!p) std::abort();
+        const_cast<FreeBlock*>(fastalloc_test::BlockOf(p))->slab =
+            reinterpret_cast<Slab*>(host);
+        fast_free(p);
+        std::abort();
+    }, "CORRUPT SLAB HEADER");
 }
 
 // ---------------------------------------------------------------------------

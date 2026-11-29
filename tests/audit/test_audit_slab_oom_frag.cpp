@@ -30,7 +30,7 @@ bool Verify(const void* p, std::size_t n, std::size_t seed) {
 }
 }  // namespace
 
-// ---- 10.1 slab exhaustion & new-slab creation per class ----------------------
+// ---- slab exhaustion & new-slab creation per class ----------------------
 TEST(AuditSlab, SlabExhaustionAndNewSlabPerClass) {
     for (std::size_t c : {1u, 16u, 64u, 200u, 511u}) {
         std::size_t block = ClassIndexToSize(c);
@@ -74,7 +74,7 @@ TEST(AuditSlab, SlabExhaustionAndNewSlabPerClass) {
     }
 }
 
-// ---- 10.2 empty slabs are returned (OS free observed) -------------------------
+// ---- empty slabs are returned (OS free observed) -------------------------
 TEST(AuditSlab, EmptySlabReturnedToOs) {
     // Slabs that empty out are retained in arena partial lists for reuse by
     // design; memory returns to the OS via purge / page-cache pressure. Here
@@ -103,7 +103,7 @@ TEST(AuditSlab, EmptySlabReturnedToOs) {
     }
 }
 
-// ---- 11.1 size-class transitions: correct bin (recycling exactness) -----------
+// ---- size-class transitions: correct bin (recycling exactness) -----------
 TEST(AuditSizeClass, RecyclingGoesToTrueClassBin) {
     for (std::size_t c = 1; c < NUM_SIZE_CLASSES; c += 37) {  // sample 14 classes
         std::size_t block = ClassIndexToSize(c);
@@ -132,7 +132,7 @@ TEST(AuditSizeClass, UsableCapacityPerClass) {
     }
 }
 
-// ---- 14.1 OOM during slab allocation, large allocation, mid-burst --------------
+// ---- OOM during slab allocation, large allocation, mid-burst --------------
 TEST(AuditOom, OomDuringSlabAllocationRecover) {
     FastAllocTestPurgePageCache();
     FastAllocStats t0 = fast_alloc_stats();  // this test's own balance
@@ -283,7 +283,7 @@ TEST(AuditFragmentation, ExternalAlternatingPattern) {
         << "external fragmentation grows without reuse";
 }
 
-// ---- 31 API misuse ---------------------------------------------------------------
+// ---- API misuse ---------------------------------------------------------------
 TEST(AuditMisuse, ExtremeSizesAllRejected) {
     for (std::size_t s : {std::size_t(-1), std::size_t(-2), std::size_t(-17),
                           std::size_t(1) << 63, (std::size_t(1) << 48) + 1}) {
@@ -301,13 +301,16 @@ TEST(AuditMisuse, MisuseStormKeepsAllocatorHealthy) {
     [[maybe_unused]] int stack_i = 0;
     for (int i = 0; i < 500; ++i) {
 #if !FASTALLOC_DEBUG_ENABLED
-        fast_free(reinterpret_cast<void*>(0x10));     // null-page: predicate rejects, no read
+        fast_free(reinterpret_cast<void*>(0x10));     // null page: rejected, no read
         fast_free(reinterpret_cast<void*>(0x2000));   // null page, unaligned: same
-        // Note: pointers satisfying the plausibility predicate (16-aligned, >=64KB, <2^47)
-        // are inspected at p-16. If that memory is unmapped, hardware fault occurs.
-        // Stack pointers under ASan land in a redzone and are reported, so skip under ASan.
+        // A stack object lies outside the allocator's memory: rejected before
+        // its header would be read, mapped or not. Under ASan a frame whose
+        // variables' addresses are taken may live on a fake stack mapped next
+        // to the allocator's memory, inside its address range, and the header
+        // read that follows is what the sanitizer reports: probed where the
+        // stack is where the operating system put it.
 # if !defined(__SANITIZE_ADDRESS__)
-        fast_free(&stack_i);                          // aligned stack object
+        fast_free(&stack_i);                          // stack object
 # endif
         fast_free_sized(nullptr, 16);
         fast_free_sized(reinterpret_cast<void*>(0x40), 8);

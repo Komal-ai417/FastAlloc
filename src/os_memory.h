@@ -14,7 +14,12 @@ public:
     static void* AllocatePages(std::size_t size);
 
     /**
-     * @brief Frees memory pages back to the OS.
+     * @brief Returns memory pages to the OS.
+     *
+     * The resident memory of the span is gone after this call. A span that
+     * is unmapped keeps its first page mapped as a zero page for a while,
+     * see KeptHeaderPages().
+     *
      * @param ptr Pointer previously returned by AllocatePages.
      * @param size Size in bytes allocated.
      */
@@ -48,6 +53,17 @@ public:
      * exists (non-Linux).
      */
     static bool IsPoolBacked(void* ptr);
+
+    /**
+     * @brief Pages that stay readable after their span was returned to the OS.
+     *
+     * Freeing a pointer whose span is gone reads the block header in front of
+     * it; that page is therefore kept mapped (zero-filled, no resident
+     * memory) for the most recent KeptHeaderPageLimit() spans released.
+     * Test/diagnostic introspection; never more than KeptHeaderPageLimit().
+     */
+    static std::size_t KeptHeaderPages();
+    static std::size_t KeptHeaderPageLimit();
 };
 
 } // namespace FastAlloc

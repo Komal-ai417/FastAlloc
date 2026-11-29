@@ -6,6 +6,7 @@ out/
 bin/
 lib/
 obj/
+_build*/
 
 # IDE
 .vscode/

@@ -1,5 +1,6 @@
 #include <new>
 #include "os_memory.h"
+#include "fast_alloc_config.h"
 
 // ============================================================================
 // Platform model
@@ -21,11 +22,19 @@
 // {base, size, live}. Freeing a span decommits exactly its pages and drops
 // the region's live count; the whole reservation is MEM_RELEASE'd only when
 // its last live span goes away. This mirrors the Linux span pool semantics
-// (per-span MADV_DONTNEED, chunk released when exhausted).
+// (per-span MADV_DONTNEED inside a chunk that stays mapped).
 //
 // FASTALLOC_WINVA_EMULATION (test/diagnostic tool, Linux-only): runs the exact
 // reservation-registry code with mmap/mprotect/munmap simulating Windows
 // VirtualAlloc/VirtualFree semantics to detect invalid memory access.
+//
+// Header pages of released spans: a free or a realloc reads the block header
+// in front of the pointer before it decides anything. For a pointer into a
+// span that was already given back, that read would hit unmapped memory and
+// fault. The first page of every span released here therefore stays mapped
+// as a fresh zero page - no resident memory until it is read - for the most
+// recent OSMemory::KeptHeaderPageLimit() releases. A header of zeroes names
+// no slab, so such a pointer is rejected like any other that is not a block.
 // ============================================================================
 #if defined(FASTALLOC_WINVA_EMULATION) && !defined(_WIN32)
 #define FASTALLOC_WINVA 1
@@ -52,6 +61,7 @@
 #endif
 #include <map>
 #include <mutex>
+#include <new>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -64,6 +74,63 @@
 #include <thread>  // std::this_thread::yield
 
 namespace FastAlloc {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Header pages of released spans (see the platform model at the top).
+// ---------------------------------------------------------------------------
+constexpr std::size_t kKeptHeaderPageLimit = 1024;
+
+// Zero-initialized static storage: no constructor, safe before main() and
+// during static destruction.
+void* g_kept_header_pages[kKeptHeaderPageLimit];
+std::atomic<std::size_t> g_kept_header_page_next{0};
+std::atomic<std::size_t> g_kept_header_page_count{0};
+std::atomic_flag g_kept_header_page_lock = ATOMIC_FLAG_INIT;
+
+// A kept page is a mapping of its own by the time it is evicted.
+void ReleaseKeptHeaderPage(void* page) {
+#if defined(_WIN32)
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, OSMemory::GetPageSize());
+#endif
+}
+
+// 'page' is the first page of a span that has just been returned to the
+// operating system and has been mapped afresh as a zero page.
+void KeepHeaderPage(void* page) {
+    void* evicted = nullptr;
+    while (g_kept_header_page_lock.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    const std::size_t slot = g_kept_header_page_next.load(std::memory_order_relaxed);
+    evicted = g_kept_header_pages[slot];
+    g_kept_header_pages[slot] = page;
+    g_kept_header_page_next.store(slot + 1 == kKeptHeaderPageLimit ? 0 : slot + 1,
+                                  std::memory_order_relaxed);
+    if (!evicted) g_kept_header_page_count.fetch_add(1, std::memory_order_relaxed);
+    g_kept_header_page_lock.clear(std::memory_order_release);
+    if (evicted) ReleaseKeptHeaderPage(evicted);
+}
+
+#if !defined(_WIN32) && !FASTALLOC_WINVA
+// Returns a directly mapped span to the operating system. Everything past
+// the first page is unmapped; the first page itself never leaves this
+// process, so replacing it with a zero page cannot race with anyone.
+void ReturnSpanKeepingHeaderPage(void* ptr, std::size_t size) {
+    char* base = static_cast<char*>(ptr);
+    const std::size_t page = OSMemory::GetPageSize();
+    if (size > page) munmap(base + page, size - page);
+    if (mmap(base, page, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) {
+        KeepHeaderPage(base);
+    }
+}
+#endif
+
+} // namespace
 
 #if defined(_WIN32) || FASTALLOC_WINVA
 // ---------------------------------------------------------------------------
@@ -83,6 +150,12 @@ struct WinOps {
     static bool Release(void* base) {
         return VirtualFree(base, 0, MEM_RELEASE) != 0;
     }
+    // Maps a zero page at the base of a reservation that was just released.
+    // Returns false when another allocation has taken the address meanwhile.
+    static bool Recommit(void* base) {
+        return VirtualAlloc(base, OSMemory::GetPageSize(), MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE) == base;
+    }
 #else
     // Linux emulation of the Windows calls. Decommitted pages become
     // PROT_NONE: a later touch faults exactly like a decommitted Windows
@@ -99,6 +172,15 @@ struct WinOps {
         (void)base; // region munmap handled by the registry
         return true;
     }
+    static bool Recommit(void* base) {
+#ifdef MAP_FIXED_NOREPLACE
+        const int fixed = MAP_FIXED_NOREPLACE;
+#else
+        const int fixed = MAP_FIXED;
+#endif
+        return mmap(base, OSMemory::GetPageSize(), PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0) == base;
+    }
 #endif
 };
 
@@ -106,6 +188,33 @@ struct WinRegion {
     std::size_t size; // full reservation bytes
     std::size_t live; // bytes not yet decommitted/released
 };
+
+// The registry is used from inside the allocator's own page path, so it
+// must never take memory from the allocator: with the global operator new
+// replaced, memory obtained from FastAlloc while FastAlloc is waiting for
+// its pages would re-enter it on the same thread. Its nodes come from the C
+// library heap, which the replacement leaves alone.
+template <class T>
+struct CHeapAllocator {
+    using value_type = T;
+    CHeapAllocator() noexcept = default;
+    template <class U> CHeapAllocator(const CHeapAllocator<U>&) noexcept {}
+    T* allocate(std::size_t n) {
+        if (n > (static_cast<std::size_t>(-1)) / sizeof(T)) throw std::bad_alloc();
+        if (void* p = std::malloc(n * sizeof(T))) return static_cast<T*>(p);
+        throw std::bad_alloc();
+    }
+    void deallocate(T* p, std::size_t) noexcept { std::free(p); }
+};
+
+template <class T, class U>
+bool operator==(const CHeapAllocator<T>&, const CHeapAllocator<U>&) noexcept {
+    return true;
+}
+template <class T, class U>
+bool operator!=(const CHeapAllocator<T>&, const CHeapAllocator<U>&) noexcept {
+    return false;
+}
 
 class WinReservationRegistry {
 public:
@@ -181,7 +290,8 @@ public:
     }
 
 private:
-    using RegionMap = std::map<char*, WinRegion>;
+    using RegionMap = std::map<char*, WinRegion, std::less<char*>,
+                              CHeapAllocator<std::pair<char* const, WinRegion>>>;
 
     RegionMap::iterator FindRegion(char* ptr, std::size_t size) {
         // Last region whose base <= ptr, then containment check.
@@ -201,6 +311,11 @@ private:
         munmap(base, it->second.size);
 #endif
         regions_.erase(it);
+        // The first page comes back as a zero page so that a pointer into
+        // the span can still be judged (see the platform model). Another
+        // allocation may have taken the address in between; then the span
+        // is simply gone.
+        if (WinOps::Recommit(base)) KeepHeaderPage(base);
     }
 
     std::mutex mu_;
@@ -208,8 +323,12 @@ private:
 };
 
 WinReservationRegistry& WinRegistry() {
+    // Lives in static storage: obtaining the registry must not allocate
+    // either, for the reason given at CHeapAllocator. Never destroyed; the
+    // reservations it tracks are released one by one.
+    alignas(WinReservationRegistry) static unsigned char storage[sizeof(WinReservationRegistry)];
     static WinReservationRegistry* registry =
-        new WinReservationRegistry(); // NOLINT: intentional leak (exit order)
+        ::new (static_cast<void*>(storage)) WinReservationRegistry();
     return *registry;
 }
 
@@ -244,27 +363,25 @@ void WinVaInstallSegvHandler() {
 // ===========================================================================
 // Span pool (Linux): THP-friendly slab/span backing
 //
-// Every slab used to be its own 64 KB .. 2 MB mmap. A churn workload with a
-// ~50 MB live set therefore held 700+ separate tiny VMAs, which transparent
-// huge pages cannot collapse (khugepaged works per 2 MB-aligned region
-// inside a VMA) - so FastAlloc slab memory always faulted as 4 KB pages,
-// while jemalloc/mimalloc reserve multi-MB chunks and ride 2 MB huge pages.
-// Measured effect on the cache-thrash workload: ~40 ns/op of pure TLB and
-// locality overhead.
-//
-// Now all spans <= kMaxPooledSpan (2 MB) are carved bump-style from 4 MB
-// mlocked-free chunks. Consequences:
+// One mapping per slab would give a churn workload with a ~50 MB live set
+// hundreds of separate small VMAs, which transparent huge pages cannot
+// collapse (khugepaged works per 2 MB-aligned region inside a VMA), so slab
+// memory would fault as 4 KB pages while other allocators reserve multi-MB
+// chunks and ride 2 MB huge pages. All spans <= kMaxPooledSpan (2 MB) are
+// therefore carved bump-style from 4 MB chunks. Consequences:
 //   - a handful of VMAs instead of hundreds -> THP-eligible, tiny dTLB
 //     footprint for large working sets;
 //   - "freeing" a pooled span is madvise(MADV_DONTNEED) (drops the resident
 //     pages, keeps the mapping) - no munmap, so no VMA fragmentation;
 //   - spans > 2 MB (which bypass the page cache anyway) stay direct mmap.
 //
-// The pool never shrinks its address space (bounded by the workload's
-// high-water mark, capped at kMaxChunks chunks); the OS reclaims everything
-// at process exit. Free is provenance-aware: freeing a non-pooled pointer
-// (direct mmap, or a moved mremap region) still munmaps, so every existing
-// call site stays correct.
+// The pool is a one-shot budget, not a cache: a carved span keeps its place
+// in its chunk for the life of the process and the address space never
+// shrinks. It serves at most kMaxChunks chunks (256 MB) of spans in total;
+// once no chunk has room for a request, the caller falls back to direct
+// mmap. The OS reclaims everything at process exit. Free is
+// provenance-aware: freeing a non-pooled pointer (direct mmap, or a moved
+// mremap region) still munmaps, so every call site stays correct.
 //
 // Realloc interplay: in-place mremap growth/shrink of a POOLED span could
 // consume or punch holes in bump space the pool does not track, so
@@ -373,6 +490,8 @@ void* OSMemory::AllocatePages(std::size_t size) {
     // One fresh, tracked reservation per allocation.
     void* ptr = WinOps::Reserve(size);
     if (ptr) {
+        // Recorded before any pointer into the reservation exists.
+        NoteHeapMapping(ptr, size);
         WinRegistry().Add(ptr, size);
     }
     return ptr;
@@ -381,7 +500,10 @@ void* OSMemory::AllocatePages(std::size_t size) {
     // Small spans ride the chunk pool (THP + VMA count + no per-slab mmap);
     // oversized requests and pool exhaustion fall back to direct mmap.
     if (IsPooledSpanSize(size)) {
-        if (void* p = Pool().Carve(size)) return p;
+        if (void* p = Pool().Carve(size)) {
+            NoteHeapMapping(p, size);
+            return p;
+        }
     }
 #endif
     void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -389,6 +511,7 @@ void* OSMemory::AllocatePages(std::size_t size) {
         return nullptr;
     }
     // Fresh VA arrived from the kernel.
+    NoteHeapMapping(ptr, size);
     return ptr;
 #endif
 }
@@ -411,7 +534,7 @@ void OSMemory::FreePages(void* ptr, std::size_t size) {
         return;
     }
 #endif
-    munmap(ptr, size);
+    ReturnSpanKeepingHeaderPage(ptr, size);
 #endif
 }
 
@@ -443,5 +566,13 @@ std::size_t OSMemory::GetPageSize() {
     }();
     return page_size;
 }
+
+std::size_t OSMemory::KeptHeaderPages() {
+    return g_kept_header_page_count.load(std::memory_order_relaxed);
+}
+std::size_t OSMemory::KeptHeaderPageLimit() { return kKeptHeaderPageLimit; }
+
+std::size_t FastAllocTestKeptPages() { return OSMemory::KeptHeaderPages(); }
+std::size_t FastAllocTestKeptPageLimit() { return OSMemory::KeptHeaderPageLimit(); }
 
 } // namespace FastAlloc

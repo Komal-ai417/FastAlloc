@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
@@ -80,7 +81,8 @@ inline const char* fast_getenv(const char* name) {
 //   - Front canary (4 bytes inside FreeBlock padding) -> detects underflow
 //   - Rear red-zone (rest of block after user size)    -> detects overflow
 //   - Free poisoning (0xDD) + fresh pattern (0xCD)     -> detects UAF writes
-//   - Magic cookies on Slab & large headers            -> detects invalid free
+//   - Slab magic cookie                               -> detects invalid free
+//   - Large-header size checked against the registry   -> detects invalid free
 //   - Pointer registry (exact double-free / invalid-free / leak detection)
 //   - Runtime asserts on invariants
 // FASTALLOC_LOGGING enables the event logging subsystem (independent of
@@ -104,58 +106,88 @@ constexpr std::size_t PAGE_SIZE = 4096;   // Minimum/typical OS page size (fallb
                                           // Runtime page size is queried from OSMemory::GetPageSize().
 constexpr std::size_t MAX_SLAB_SIZE = 8192;   // Allocations above this size bypass TLS/Slabs
 constexpr std::size_t ALIGNMENT = 16;         // 16-byte alignment
+constexpr std::size_t USER_OFFSET = 16;       // Block header in front of the user data
+constexpr std::size_t MAX_ALIGNMENT = 4096;   // Largest alignment fast_aligned_alloc provides
 
-// Lowest address any valid user pointer or freelist node can hold.
-// Memory below 64 KB is reserved or unmapped across supported operating systems.
-constexpr std::uintptr_t kMinCanonicalUserPtr = 0x10000;
+// Effective maximum request size served by the slab path
+constexpr std::size_t MAX_SMALL_REQUEST = MAX_SLAB_SIZE - USER_OFFSET; // 8176
 
-// Upper canonical address bound for user-space pointers, detected once at
-// first use. A hard-coded 2^47 ceiling would reject every pointer an LA57
-// (5-level paging) host can return once the lower half of the address
-// space fills - the allocation exit gate would leak the block, fast_free
-// would drop the pointer, freelist walks would sever tails. On 4-level
-// x86-64 and
-// all other supported platforms the bound stays 2^47; the Windows user VA is
-// below 2^47 regardless. The WINVA emulation keeps the 2^47 contract its
-// reservations are built around.
-inline std::uintptr_t DetectMaxUserPtr() {
-#if defined(__x86_64__) && defined(__linux__) && !defined(FASTALLOC_WINVA_EMULATION)
-    // /proc/cpuinfo 'flags' line carries la57 on 5-level-capable CPUs.
-    if (std::FILE* f = std::fopen("/proc/cpuinfo", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof(line), f)) {
-            if (line[0] == 'f' && line[1] == 'l' && line[2] == 'a' &&
-                line[3] == 'g' && line[4] == 's' &&
-                (line[5] == '\t' || line[5] == ' ' || line[5] == ':')) {
-                const bool la57 = std::strstr(line, " la57") != nullptr;
-                std::fclose(f);
-                return la57 ? (1ull << 56) : (1ull << 47);
-            }
-        }
-        std::fclose(f);
+// Lowest address at which the operating system maps memory for a process.
+constexpr std::uintptr_t kLowestMappedAddress = 0x10000;
+
+// Highest address at which a program's own objects are found on the supported
+// platforms: each gives a process at most the low 128 TB of the address
+// space. Beyond it there is only garbage. Debug builds draw on it to tell a
+// foreign object from garbage (fast_alloc.cpp).
+constexpr std::uintptr_t kHighestUserObjectAddress = 1ull << 47;
+
+// Address range of the memory this allocator holds. [floor, ceiling) covers
+// every mapping the allocator has ever obtained from the operating system,
+// and nothing it hands out lies outside it. The range starts out empty and
+// only grows: OSMemory::AllocatePages and the moving mremap of a large
+// realloc extend it (NoteHeapMapping) before the new memory is used.
+//
+// The range follows what the operating system returned, not what the CPU
+// could address. Where the OS keeps its mappings below 2^47 they stay below
+// it on a host with 5-level paging as well, so the allocator needs no
+// knowledge of the host's address-space layout. Reading the range is two
+// relaxed loads, which suffices: a thread that holds a pointer into new
+// memory acquired it after the range was extended.
+struct HeapAddressRange {
+    std::atomic<std::uintptr_t> floor{~std::uintptr_t(0)};
+    std::atomic<std::uintptr_t> ceiling{0};
+};
+inline HeapAddressRange g_heap_address_range;
+
+// Records that [base, base + size) came from the operating system. Has to
+// run before any pointer into the range is handed out or validated.
+inline void NoteHeapMapping(const void* base, std::size_t size) {
+    const std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(base);
+    const std::uintptr_t end = begin + size;
+    std::uintptr_t seen = g_heap_address_range.floor.load(std::memory_order_relaxed);
+    while (begin < seen &&
+           !g_heap_address_range.floor.compare_exchange_weak(
+               seen, begin, std::memory_order_relaxed)) {
     }
-#endif
-    return 1ull << 47;  // 48-bit VA user-space bound
+    seen = g_heap_address_range.ceiling.load(std::memory_order_relaxed);
+    while (end > seen &&
+           !g_heap_address_range.ceiling.compare_exchange_weak(
+               seen, end, std::memory_order_relaxed)) {
+    }
 }
 
-inline std::uintptr_t MaxCanonicalUserPtr() {
-    static const std::uintptr_t kCeiling = DetectMaxUserPtr();
-    return kCeiling;
+inline std::uintptr_t HeapAddressFloor() {
+    return g_heap_address_range.floor.load(std::memory_order_relaxed);
 }
 
-// Validates whether a pointer is plausible for a FastAlloc allocation:
-//   - >= 64 KB (avoids null page and small-integer values)
-//   - < user VA ceiling (2^47, or 2^56 on LA57 hosts; runtime-detected)
-//   - 16-byte aligned (all FastAlloc blocks maintain 16-byte alignment)
+inline std::uintptr_t HeapAddressCeiling() {
+    return g_heap_address_range.ceiling.load(std::memory_order_relaxed);
+}
+
+// Validates whether an address lies in the memory this allocator holds:
+//   - inside the address range recorded above, which excludes the null page
+//     and small integers along with every other object of the program
+//   - 16-byte aligned (all FastAlloc blocks, slabs and spans maintain
+//     16-byte alignment)
+// Used for the addresses the allocator's own bookkeeping names (slabs,
+// blocks, free spans) and for user pointers on their way out. An address
+// that fails is not the allocator's, and nothing is read through it.
 inline bool IsPlausibleHeapPtr(const void* p) {
     const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(p);
-    return v >= kMinCanonicalUserPtr && v < MaxCanonicalUserPtr() &&
+    return v >= HeapAddressFloor() && v < HeapAddressCeiling() &&
            (v & (std::uintptr_t)0xF) == 0;
 }
 
-// Effective maximum request size served by the slab path
-constexpr std::size_t USER_OFFSET = 16;
-constexpr std::size_t MAX_SMALL_REQUEST = MAX_SLAB_SIZE - USER_OFFSET; // 8176
+// Validates whether a pointer can be a FastAlloc user pointer: it passes
+// IsPlausibleHeapPtr, and so does the address USER_OFFSET bytes in front of
+// it, where its block header lies. A mapping always begins with a header,
+// never with user data, so the first bytes of the allocator's lowest mapping
+// do not pass. Free and realloc decide by this before they read a header.
+inline bool IsPlausibleUserPtr(const void* p) {
+    const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(p);
+    return v >= HeapAddressFloor() + USER_OFFSET && v < HeapAddressCeiling() &&
+           (v & (std::uintptr_t)0xF) == 0;
+}
 
 // Number of size classes: 16, 32, ..., 8192 = 512 classes
 constexpr std::size_t NUM_SIZE_CLASSES = MAX_SLAB_SIZE / ALIGNMENT;
@@ -213,12 +245,17 @@ constexpr std::array<uint32_t, NUM_SIZE_CLASSES> ComputeCacheLimits() {
 }
 constexpr std::array<uint32_t, NUM_SIZE_CLASSES> CACHE_LIMITS = ComputeCacheLimits();
 
+// Marker carried by LargeAllocHeader::slab while a large block is live. It is
+// neither null nor 16-aligned, while every other value that slot can hold
+// (a cached span's link to the next entry, or null at the end of a list) is
+// one of the two. That is what lets free and realloc tell a live large block
+// from a span that has already been returned.
+constexpr std::uintptr_t kLargeLiveMagic = 0xFA578AFA578A0002ull;
+
 struct alignas(16) LargeAllocHeader {
-    // 'slab' does double duty:
-    //   release builds : always nullptr for large blocks
-    //   debug builds   : LARGE_MAGIC while the block is live, so that
-    //                    fast_free can validate provenance.
-    // When parked in the large free-cache the field aliases LargeFreeEntry::next.
+    // 'slab' holds kLargeLiveMagic for as long as the block is owned by the
+    // user. Once the span is returned the slot is reused for the link of the
+    // list the span is parked on (LargeFreeEntry::next / PageNode::next).
     void* slab;
     std::size_t alloc_size;
 };
@@ -248,7 +285,7 @@ inline std::size_t LargeSizeToClass(std::size_t size) {
 namespace debug {
     constexpr uint32_t FRONT_CANARY     = 0xC8C8C8C8u; // written at alloc, checked at free (underflow)
     constexpr uint64_t SLAB_MAGIC       = 0x5A8B0D5A8B0D0001ull; // validates slab provenance
-    constexpr uint64_t LARGE_MAGIC      = 0xFA578AFA578A0002ull; // validates large header
+    constexpr uint64_t LARGE_MAGIC      = kLargeLiveMagic; // validates large header
     constexpr unsigned char RED_ZONE    = 0xBB; // rear red-zone fill (overflow)
     constexpr unsigned char POISON_FREE = 0xDD; // freed-block fill (UAF write detection)
     constexpr unsigned char FRESH       = 0xCD; // never-touched block fill

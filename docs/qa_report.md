@@ -4,10 +4,10 @@
 
 ## 1. Test Plan Coverage
 
-The Google Test suite (`fast_alloc_tests`) spans **12 files** (80 cases run
-in a default Release build; 92 under `FASTALLOC_DEBUG` — debug adds the
-death-test/registry battery; enabling `FASTALLOC_OVERRIDE_NEW` adds 7 more
-from `test_override_new.cpp`). Of the debug run, 91 pass and 1 —
+The Google Test suite (`fast_alloc_tests`) spans **12 files** (88 cases run
+in a default Release build; 107 under `FASTALLOC_DEBUG` — debug adds the
+death-test/registry battery; enabling `FASTALLOC_OVERRIDE_NEW` adds 11 more
+from `test_override_new.cpp`). Of the debug run, 106 pass and 1 —
 `ApiTest.FreeWithCorruptLargeHeaderIsDroppedNotCached` — intentionally
 skips in debug builds because the debug registry fatals on forged pointers
 by design; it runs in release builds where the drop-not-cache path is
@@ -24,13 +24,13 @@ exercised.
 | `test_oom.cpp` | Memory exhaustion | deterministic OOM injection: clean `nullptr` returns, existing memory stays valid, allocator fully recovers, countdown semantics, TLS fast path unaffected |
 | `test_aligned.cpp` | Over-aligned allocations | alignments 32..4096, odd sizes, large aligned, realloc preserves alignment, invalid alignments rejected |
 | `test_stress.cpp` | Randomized soak | 5 pattern-verified churns (every byte of every block verified before free), multi-threaded soak, reverse and round-robin free orders |
-| `test_env_tunables.cpp` | Environment variables | `FASTALLOC_PAGE_CACHE_MB` overflow never disables the cache, small limits honoured (fresh-process fork/exec probes; POSIX-only, skip-stubs on Windows) |
+| `test_env_tunables.cpp` | Environment variables | the parse of `FASTALLOC_PAGE_CACHE_MB` in process on every platform (`PageCacheLimitTextTest`: accepted and rejected text, the byte product on a 32-bit `size_t`); every rejected value keeps the default retention and accepted values are honoured, each in a fresh process (`EnvTunablesTest`, POSIX-only, skips with a reason on Windows) |
 | `test_stats_balance.cpp` | Live-stats net-zero balance | aligned/plain/realloc batteries net `current_live_bytes`/`current_live_blocks` to zero; 8-thread cross-thread peak sanity (wrapped flush snapshots must never ratchet peaks) |
 | `test_override_new.cpp` | `new`/`delete` overrides (built when `FASTALLOC_OVERRIDE_NEW=ON`) | sized/unsized delete dispatch, array forms, exception paths, alignment forwarding |
 
 Assertions are never executed from worker threads: failures are recorded
 per-thread and verified on the main thread (Google Test assertions are not
-thread-safe — the original suite violated this).
+thread-safe).
 
 
 ### 1.1 Fork-safety limitation (documented, not a supported contract)
@@ -56,14 +56,18 @@ not a defect: no supported contract is violated.
 | Double-free / invalid-free detection | implemented | 3 death tests |
 | Free poisoning (0xDD) + fresh fill (0xCD) → UAF-write detection | implemented | `UseAfterFreeWriteIsDetectedOnReuse` |
 | Leak report (`fast_alloc_dump_leaks()`) | implemented | `DumpLeaksDoesNotCrash`, registry tests |
-| `Slab::Allocate/Deallocate` runtime invariants (the previously *claimed* asserts) | implemented | compile-time presence + all suites |
+| `Slab::Allocate/Deallocate` runtime invariants | implemented | compile-time presence + all suites |
 | Statistics (`fast_alloc_stats()`, TLS-batched, no hot-path atomics) | implemented | `StatsBasics`, `StatsReportPeak` |
 | Level-gated logging (`FASTALLOC_LOG_LEVEL` env / `fast_alloc_log_set_level`) | implemented | `LogLevelSetGet` |
 | Custom violation-handler hook for embedders | implemented | `ViolationHandlerHook` |
 
-Release builds compile all of the above out; the only release-mode additions
-to the hot path are one predictable branch (`ALIGN_MAGIC` discrimination) and
-thread-local counter increments flushed every 256 ops.
+Release builds compile all of the above out. What the release hot path keeps
+is a check that the pointer lies in the allocator's address range, one
+predictable branch that tells an over-aligned block from an ordinary one
+(`ALIGN_MAGIC`), the live/free state check on free, and thread-local counter
+increments flushed every 256 ops. Both state stamps are mixed with a value
+made once per process, so a freed block cannot be revived by writing a stamp
+guessed from the source.
 
 ## 3. Sanitizer & Tool Results
 
@@ -73,29 +77,30 @@ CI runs this battery on every push across Linux and Windows (see §4).
 
 | Configuration | Suite | Result | Wall time |
 | :--- | :--- | :--- | ---: |
-| Release (`-O3 -march=native` + LTO, `-Wall -Wextra -Werror`) | 80 tests | **PASS** — zero warnings | 5.5 s |
-| Debug (`-g -DFASTALLOC_DEBUG`) | 92 tests | **PASS** (91 run + 1 by-design skip; all detections verified) | 6.2 s |
-| AddressSanitizer + UBSan (release) | 80 tests | **PASS** — zero memory errors | 45.8 s |
-| ThreadSanitizer | 80 tests | **PASS — zero data races** across the cross-thread MPSC handoff, thread-exit flush, 8-thread contended churn and cross-thread peak-sanity tests | 65.4 s |
-| LeakSanitizer (release) | 80 tests | **PASS** — zero leaks | 2.9 s |
+| Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 88 tests | **PASS** — zero warnings | 5.5 s |
+| Debug (`-g -DFASTALLOC_DEBUG`) | 107 tests | **PASS** (106 run + 1 by-design skip; all detections verified) | 6.2 s |
+| AddressSanitizer + UBSan (release) | 88 tests | **PASS** — zero memory errors | 45.8 s |
+| ThreadSanitizer | 88 tests | **PASS — zero data races** across the cross-thread MPSC handoff, thread-exit flush, 8-thread contended churn and cross-thread peak-sanity tests | 65.4 s |
+| LeakSanitizer (release) | 88 tests | **PASS** — zero leaks | 2.9 s |
+| `FASTALLOC_OVERRIDE_NEW` (release) | 88 + 11 tests | **PASS** — override dispatch, sized and nothrow delete forms | — |
 | LeakSanitizer-equivalent (registry) | via debug suite | leak counts exact in debug mode | — |
 
 ### Windows/MinGW (UCRT64, GCC 16.2, CMake 4.3, 12-core host, Release)
 
-Run locally on 2026-10-15 via `python -m cmake` + MinGW Makefiles.
+Last local run via `python -m cmake` + MinGW Makefiles. MinGW is not exercised by CI, and these rows were not re-run for the current tree.
 
 | Suite | Tests | Result | Notes |
 | :--- | :--- | :--- | :--- |
-| `fast_alloc_tests` (main) | 80 compiled (2 POSIX-only runtime skips) | **1 platform-fail, rest pass** | `ApiTest.ReallocFailurePreservesOriginal` — OOM injection does not fire on Windows (VirtualAlloc doesn't obey the countdown in the same code path as `mmap`); platform-expected |
-| `fast_alloc_audit_tests` (54 cases in tree) | 49 ran (2026-10-15 local run) | **1 platform-fail, rest pass** | `AuditSlab.EmptySlabReturnedToOs` — RSS reporting via `/proc/self/status` is unavailable on Windows; RSS read returns 0; platform-expected |
+| `fast_alloc_tests` (main) | 88 in the tree (2 POSIX-only runtime skips) | **1 platform-fail, rest pass** | `ApiTest.ReallocFailurePreservesOriginal` — OOM injection does not fire on Windows (VirtualAlloc doesn't obey the countdown in the same code path as `mmap`); platform-expected |
+| `fast_alloc_audit_tests` (74 cases in tree) | last local run | **1 platform-fail, rest pass** | `AuditSlab.EmptySlabReturnedToOs` — RSS reporting via `/proc/self/status` is unavailable on Windows; RSS read returns 0; platform-expected |
 | `bench_suite` small-mixed T=1 | — | **41.2 M ops/s** (24.25 ns/op median) | Checksum OK |
 | `fast_alloc_bench` MallocFree 8B T=1 | — | **5.99 µs/iter** vs std 33.4 µs → **5.6× faster** | MinGW UCRT64, Release |
 | `fast_alloc_bench_memory` 4 threads | — | std 0.111 s / FastAlloc 0.347 s | VirtualAlloc reservation overhead dominates at T=4; expected on Windows |
 
-**MinGW compatibility fix** (`tests/audit/test_audit_differential.cpp`):
-MinGW exposes `_WIN32` but not `_MSC_VER`, so the `#else` branch (POSIX glibc path)
-was reached — and `std::aligned_alloc` is absent from MinGW's `<cstdlib>`. The
-differential test's reference stream now uses `_aligned_malloc`/`_aligned_free`/
+**MinGW compatibility** (`tests/audit/test_audit_differential.cpp`):
+MinGW exposes `_WIN32` but not `_MSC_VER`, and `std::aligned_alloc` is absent
+from MinGW's `<cstdlib>`. The
+differential test's reference stream uses `_aligned_malloc`/`_aligned_free`/
 `_aligned_realloc` on any `_WIN32` build, matching the MSVC block's strategy
 (all pointers from one family → single free lambda always correct).
 
@@ -111,31 +116,33 @@ DLL staged next to each executable, repeated up to 3x with `-V`):
 
 | Job | What it runs |
 | :--- | :--- |
-| build-test (7 jobs) | ubuntu/windows × release/debug + ubuntu-gcc-release, ubuntu-clang-release, ubuntu-clang-debug — full ctest suite (Linux entries also run the 11 audit-probe ctest entries) |
+| build-test (7 jobs) | ubuntu/windows × release/debug + ubuntu-gcc-release, ubuntu-clang-release, ubuntu-clang-debug — full ctest suite (Linux entries also run the 16 audit-probe ctest entries); ubuntu-clang-release additionally builds the library and the benchmarks with the tests off, the configure in which LTO is on |
 | windows-msvc-asan | full suite under MSVC ASan, `--repeat until-fail:3`, cdb post-mortem on failure |
 | sanitizer-{address-undefined, thread} | full suite under ASan+UBSan / TSan |
-| leak-sanitizer | full suite under LSan |
+| override-new-test | full suite with `FASTALLOC_OVERRIDE_NEW=ON`, plain and with the Windows-VA emulation define |
+| fuzzing | standalone fuzz campaigns (release and debug semantics) and a libFuzzer campaign |
+| leaks | cross-allocator `bench_suite` matrix under LeakSanitizer (a Debug build with `-DFASTALLOC_SANITIZE=leak`); not the gtest suite |
 | windows-va-emulation-{release,debug} | Linux emulation of the Windows virtual-address accounting paths |
-| benchmarks-{ubuntu, windows} (2 jobs) | every benchmark binary executed family-isolated: fast_alloc_bench (all), fast_alloc_bench_extended (all), fast_alloc_bench_memory (T×size sweep), bench_suite (11 workloads × std+fast × T{1,2,4}), checksum-gated, fast_alloc_bench_audit (percentiles/scaling/workloads) |
-| benchmark-matrix (pushes to main, manual) | cross-allocator glibc/jemalloc/FastAlloc matrix with `run_matrix.sh` + `analyze.py` |
+| benchmarks-{ubuntu, windows} (2 jobs) | every benchmark binary executed family-isolated: fast_alloc_bench (all), fast_alloc_bench_extended (all), fast_alloc_bench_memory (T×size sweep), bench_suite (11 workloads × std+fast × T{1,2,4}), checksum-gated, fast_alloc_bench_audit (percentiles/scaling/workloads); fails on a benchmark that fails twice, a checksum failure, or a `[fastalloc-invariant]`/`[bench-guard]`/`[bench-trap]` line in the captured output |
+| benchmark-matrix (pushes to main, manual) | cross-allocator glibc/jemalloc/mimalloc/FastAlloc matrix with `run_matrix.sh` + `analyze.py`; a failed cell or a corruption indicator fails the job |
 
-## 4b. Adversarial audit probes (scripts/, ctest-registered)
+## 4b. Standalone probes (scripts/, ctest-registered)
 
-A deep audit added standalone probe programs under `scripts/`. Each probe exits
-non-zero when its defect (or clean-target invariant) is violated, is built as its own CTest
-target (`fast_alloc_probe_<name>`) by the normal build, and runs in every POSIX CI job that
-invokes ctest (build-test Linux entries, sanitizers, leak-sanitizer, WINVA-emulation):
+Standalone probe programs under `scripts/` each exit non-zero when the invariant
+they check is violated. Each is built as its own CTest target
+(`fast_alloc_probe_<name>`) by the normal build, and runs in every POSIX CI job that
+invokes ctest (the Linux entries of build-test, sanitizers, Windows-VA emulation):
 
 | Probe | Verifies |
 | :--- | :--- |
-| `probe_realloc_overflow` | `fast_realloc(p, SIZE_MAX)` on a 1 MiB block must return `nullptr` (was: old pointer returned as success) |
+| `probe_realloc_overflow` | `fast_realloc(p, SIZE_MAX)` on a 1 MiB block must return `nullptr` |
 | `probe_boundary` | every `new_size` in `[SIZE_MAX-4110, SIZE_MAX]` fails cleanly; `SIZE_MAX-4111` and below already correct |
 | `probe_sibling_sizes` | Sibling guards: small-to-huge realloc, malloc/calloc/realloc(nullptr) overflow guards all return `nullptr` |
 | `probe_calloc` | `fast_malloc` guard-boundary sweep + `fast_calloc` exact-wrap rejection + zero-operand unique pointers |
 | `probe_aligned` | Over-aligned allocation + realloc of impossible sizes fail cleanly; control alignment preserved |
-| `probe_env_overflow` | `FASTALLOC_PAGE_CACHE_MB` wrap values (2^44, 2^48) must not disable the page cache (3 ctest entries: default + both wrap values) |
+| `probe_env_overflow` | `FASTALLOC_PAGE_CACHE_MB`: every rejected value (the wrap values 2^44 and 2^48, 2^44 + 1, one above the range, zero, garbage) keeps the default retention and the cache enabled (5 ctest entries: the default plus one per value) |
 | `probe_stats` | aligned/plain/realloc battery leaves `current_live_bytes`/`current_live_blocks` net zero |
-| `probe_stats4` | reproducer: the exact 100/9000/3000000 grow-shrink-free cycle (was: +1,499,136 bytes drift) |
+| `probe_stats4` | the 100/9000/3000000 grow-shrink-free cycle leaves `current_live_bytes`/`current_live_blocks` at zero |
 | `probe_remaining` | Clean-target battery: sized-free wrong hints, all 512 class boundaries, OOM rollback on cold classes, retention caps + purge, concurrent stats |
 | `probe_split_cap` | page-cache split-tail retention-cap enforcement: 512→16 page splits park tails only while the per-bin cap has room, else release them to the OS; `page_cache_total_bytes` never exceeds the global cap nor wraps (3 ctest entries: default + 4 MB + 256 MB `FASTALLOC_PAGE_CACHE_MB`) |
 
@@ -144,7 +151,7 @@ Reproduce locally (Linux):
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTALLOC_BUILD_TESTS=ON
 cmake --build build -j
-ctest --test-dir build -R "fast_alloc_probe" --output-on-failure   # 14 entries
+ctest --test-dir build -R "fast_alloc_probe" --output-on-failure   # 16 entries
 ```
 
 The probes are POSIX-only (fresh-process `setenv`/`fork`/`exec` semantics); on Windows the
@@ -219,7 +226,7 @@ FASTALLOC_PAGE_CACHE_MB=64 ctest --test-dir build-tsan --output-on-failure
 | 64 B | 13.96 µs | 5.34 µs | **2.6× faster** |
 | 512 B | 53.15 µs | 5.04 µs | **10.5× faster** |
 
-### Windows/MinGW UCRT64 (T=1, 1000 × MallocFree, measured 2026-10-15)
+### Windows/MinGW UCRT64 (T=1, 1000 × MallocFree, last local run)
 
 | Size | std::malloc | FastAlloc v2 | Ratio |
 | :--- | :--- | :--- | :--- |
@@ -234,7 +241,7 @@ FASTALLOC_PAGE_CACHE_MB=64 ctest --test-dir build-tsan --output-on-failure
 > Large-block throughput on Windows is expected to be lower; use the Linux
 > numbers for large-block comparisons.
 
-### Cross-allocator bench_suite (Windows/MinGW, small-mixed T=1, 2026-10-15)
+### Cross-allocator bench_suite (Windows/MinGW, small-mixed T=1, last local run)
 
 | Allocator | ns/op | Mops/s | p50 ns | p99 ns |
 | :--- | :--- | :--- | :--- | :--- |
@@ -253,10 +260,10 @@ your target before quoting figures (see
 [performance_report.md](performance_report.md) §"Session-to-session
 variance").
 
-## 7. History
+## 7. Scope of These Claims
 
-The original `qa_report.md` asserted asserts-in-slab, double-free tracking,
-ASan/MSan/LSan/Valgrind cleanliness and 92–100 % coverage while the code
-contained none of it. The current version implements all those features,
-verifies them with death tests and sanitizers, and limits every claim to what
-the repository can reproduce.
+Every statement in this report is limited to what the repository can reproduce
+with the commands in §5: case counts come from the suite binaries, sanitizer
+results from a clean run of the configuration named in the row, and benchmark
+numbers from the tool named next to them. A claim that cannot be reproduced
+that way does not belong here.

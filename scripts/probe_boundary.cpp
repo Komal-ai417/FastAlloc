@@ -1,49 +1,96 @@
-// Adversarial probe: how large can a "successful" realloc lie?
-// Confirmed: realloc(large, SIZE_MAX-4096) returns the old pointer.
-// Map the boundary: which new_size values get the false success?
-#include <cstdio>
+// Probe: a realloc to a size near SIZE_MAX is refused on both sides of the
+// two wrap points of the growth path.
+//
+// The growth path of a large block adds the header to the requested size
+// (wrap point one) and rounds the sum up to a page (wrap point two). A
+// wrapped value could be mistaken for a span the block already covers, so
+// that the old pointer is handed back as a success for an impossible size.
+// Every size in [SIZE_MAX - 4110, SIZE_MAX] and the first sizes below that
+// range must yield nullptr and ENOMEM, leave the block valid with its
+// contents intact, and leave the allocator usable; fast_malloc must refuse
+// the same sizes.
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include "fast_alloc.h"
 
 using namespace FastAlloc;
 
-int main() {
-    const size_t max = static_cast<size_t>(-1);
-    // probe: does the false success only happen when PageRoundUp wraps
-    // (new_size + 16 <= SIZE_MAX but +page rounds... no: PageRoundUp(n)
-    // = (n + page-1) & ~(page-1): for n > SIZE_MAX - 4095, n + 4095 wraps.
-    // Two wrap points: n+16 (LargeAllocHeader) and n+16+4095 (PageRoundUp).
-    // Case A: n in [SIZE_MAX-15, SIZE_MAX]: needed wraps to <= 4096.
-    // Case B: n in [SIZE_MAX-4095, SIZE_MAX-17]: n+16 ok, but (n+16)+4095
-    //         wraps -> needed = tiny -> needed <= alloc -> "same page
-    //         count" branch -> false success.
-    for (size_t n : { max - 16, max - 100, max - 4095, max - 4096, max - 4111, max - 4112 }) {
-        void* big = fast_malloc(1 << 20);
-        void* r = fast_realloc(big, n);
-        std::printf("realloc(1MiB, SIZE_MAX-%zu) -> %s\n", max - n, r ? "NON-NULL (LIE)" : "nullptr (correct)");
-        if (r) fast_free(r); else fast_free(big);
+namespace {
+
+constexpr std::size_t kOldSize = 1u << 20;
+
+unsigned char PatternAt(std::size_t i) {
+    return static_cast<unsigned char>(i * 31);
+}
+
+bool ContentsIntact(const unsigned char* p) {
+    for (std::size_t i = 0; i < kOldSize; ++i) {
+        if (p[i] != PatternAt(i)) return false;
     }
-    // find exact boundary between lie and correct: binary search style probes
-    // wrap point B: (n + 16 + 4095) mod 2^64 <= alloc (1MiB+16 rounded)
-    // n + 4111 wraps iff n > SIZE_MAX - 4111, i.e. n >= SIZE_MAX - 4110.
-    // needed after wrap = n + 4111 - 2^64 which for n = SIZE_MAX-4110 is 1
-    // ... 1MiB-ish for n = SIZE_MAX - 4110 + k. All < 1MiB+4096 -> lie.
-    // For n <= SIZE_MAX - 4111: no wrap; needed > 1MiB -> grow path ->
-    // mremap fails -> copy path -> fast_malloc(n): n + 16 no wrap ->
-    // PageRoundUp second wrap? n+16+4095 for n = SIZE_MAX-4111 = SIZE_MAX+80
-    // -> WRAPS TOO. So fast_malloc itself returns... has guard:
-    // alloc_size > max() - page + 1 check: alloc_size = n+16 = SIZE_MAX-4095;
-    // page = 4096; max-page+1 = SIZE_MAX-4095; NOT >, so passes guard;
-    // then (alloc_size + 4095) & ~4095 wraps to 0 -> alloc_size = 0 ->
-    // AllocateLargeCached(0)?? LargeSizeToClass(0)... size<=4096 -> cls 0.
-        // -> PageHeapAllocate(0) -> mmap(0)! Probe it:
-    void* big2 = fast_malloc(1 << 20);
-    void* r2 = fast_realloc(big2, max - 4111);
-    std::printf("realloc(1MiB, SIZE_MAX-4111) -> %p\n", r2);
-    if (r2) fast_free(r2); else fast_free(big2);
-    void* m = fast_malloc(max - 4095);
-    std::printf("fast_malloc(SIZE_MAX-4095) -> %p (guard check)\n", m);
-    if (m) fast_free(m);
-    return 0;
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    const std::size_t max = static_cast<std::size_t>(-1);
+    int failures = 0;
+    bool old_live = true;
+
+    unsigned char* p = static_cast<unsigned char*>(fast_malloc(kOldSize));
+    if (!p) { std::printf("SETUP-FAIL: cannot allocate 1MiB\n"); return 1; }
+    for (std::size_t i = 0; i < kOldSize; ++i) p[i] = PatternAt(i);
+
+    const std::size_t sizes[] = {
+        max, max - 1, max - 15, max - 16, max - 17, max - 100,
+        max - 4095, max - 4096, max - 4109, max - 4110,           // wrap point two
+        max - 4111, max - 4112, max - 5000, max - (1u << 20),    // below it
+    };
+    for (std::size_t n : sizes) {
+        errno = 0;
+        void* r = fast_realloc(p, n);
+        if (r != nullptr) {
+            std::printf("FAIL: realloc(1MiB, SIZE_MAX-%zu) returned %p\n", max - n, r);
+            ++failures;
+            if (r != p) fast_free(r);
+            old_live = false;
+            break;
+        }
+        if (errno != ENOMEM) {
+            std::printf("FAIL: realloc(1MiB, SIZE_MAX-%zu) failed with errno %d, not ENOMEM\n",
+                        max - n, errno);
+            ++failures;
+        }
+        if (!ContentsIntact(p)) {
+            std::printf("FAIL: realloc(1MiB, SIZE_MAX-%zu) altered the block\n", max - n);
+            ++failures;
+            break;
+        }
+    }
+
+    if (old_live) {
+        fast_free(p);
+    } else {
+        ++failures;  // the block's fate is unknown: never a clean result
+    }
+
+    for (std::size_t n : sizes) {
+        errno = 0;
+        void* m = fast_malloc(n);
+        if (m) {
+            std::printf("FAIL: fast_malloc(SIZE_MAX-%zu) returned %p\n", max - n, m);
+            ++failures;
+            fast_free(m);
+        }
+    }
+
+    // The allocator still serves an ordinary request.
+    void* after = fast_malloc(1000);
+    if (!after) { std::printf("FAIL: fast_malloc(1000) failed afterwards\n"); ++failures; }
+    fast_free(after);
+
+    std::printf(failures ? "PROBE-FAILED failures=%d\n" : "PROBE-DONE\n", failures);
+    return failures ? 2 : 0;
 }

@@ -144,6 +144,7 @@ enum class Violation : int {
     BadLargeMagic = 7,      // large header does not validate
     RegistryInconsistency = 8,
     InternalInvariant = 9,
+    BadBlockHeader = 10,     // block header names a slab that does not own the block
 };
 
 struct ViolationInfo {

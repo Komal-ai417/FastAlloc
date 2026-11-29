@@ -52,18 +52,25 @@ public:
         return next_arena_.fetch_add(1, std::memory_order_relaxed) % NUM_ARENAS;
     }
 
-    // Fetch a block from a specific size class
+    // Number of arenas a slab can belong to; a slab's header carries its
+    // index into this range.
+    static constexpr std::size_t NUM_ARENAS = 16;
+
+    // Fetch a block from a specific size class. No call site: thread caches
+    // refill through AllocateBatch.
     void* AllocateBlock(std::size_t class_index, uint32_t arena_index);
 
     // Fetch a batch of blocks to re-fill thread cache
     FreeBlock* AllocateBatch(std::size_t class_index, std::size_t target_count, std::size_t& actual_count, uint32_t arena_index);
 
-    // Return a block directly to its slab
+    // Return a block directly to its slab. Declared without a definition:
+    // blocks go back through DeallocateBatchClass or DeferBinToPending.
     void DeallocateBlock(Slab* slab, void* ptr);
 
     // Return a batched linked list of blocks back to their respective slabs.
     // Safe for mixed size classes: blocks are routed by their own slab's
-    // class index.
+    // class index. No call site: the thread cache uses the single-class
+    // variant.
     void DeallocateBatch(FreeBlock* head);
 
     // Single-class variant used by the TLS overflow flush: every block in
@@ -89,8 +96,11 @@ public:
     // destruction-order conflicts with late TLS callbacks and lock-holding exits.
     bool IsShuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
 
-    // Drop every cached page span back to the OS. Thread-safe; acquires each
-    // bin lock in turn. Returns the number of bytes released.
+    // Return every span of the global page cache to the OS, after the
+    // pending queues are drained into their slabs so that slabs emptied
+    // this way are released too. Thread-safe; takes each class lock and
+    // each bin lock in turn. Returns the number of bytes released from the
+    // page cache.
     std::size_t PurgePageCache();
 
     // Reports (stderr) every arena slab-list head, pending queue head, and
@@ -108,7 +118,6 @@ private:
     GlobalHeap(const GlobalHeap&) = delete;
     GlobalHeap& operator=(const GlobalHeap&) = delete;
 
-    static constexpr std::size_t NUM_ARENAS = 16;
     std::atomic<uint32_t> next_arena_;
     std::atomic<bool> shutting_down_{false};
 

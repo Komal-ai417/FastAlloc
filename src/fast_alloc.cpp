@@ -37,20 +37,23 @@ inline std::size_t EffectivePageSize() {
     return OSMemory::GetPageSize();
 }
 
-// Logs diagnostic information once if an out-of-range size class index is encountered.
+// One-shot report for a release-build free or realloc whose header does not
+// describe a live small block: the slab slot holds no slab address, the class
+// index is out of range, or the block has already been returned. The pointer
+// is left alone and allocator state is untouched.
 #if !FASTALLOC_DEBUG_ENABLED
-inline void ReportCorruptClassIndex(void* ptr, std::uint32_t class_index) {
-#if defined(__GNUC__) || defined(__clang__)
-    if (__builtin_expect(class_index < NUM_SIZE_CLASSES, 1)) return;
-#endif
+inline void ReportNotALiveSmallBlock(const char* where, void* ptr,
+                                     const char* reason, const void* slab_field,
+                                     std::uint32_t class_index) {
     // Atomic one-shot reporting to avoid duplicate logs across threads.
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
-                     "[fastalloc-invariant] corrupt block header at %p: "
-                     "class_index=%u >= %zu; block dropped (leaked), allocator "
-                     "state protected\n",
-                     ptr, class_index, NUM_SIZE_CLASSES);
+                     "[fastalloc-invariant] %s of %p rejected: %s "
+                     "(slab=%#zx, class_index=%u). The pointer is left alone, "
+                     "allocator state is untouched.\n",
+                     where, ptr, reason,
+                     reinterpret_cast<std::uintptr_t>(slab_field), class_index);
         std::fflush(stderr);
     }
 }
@@ -76,14 +79,31 @@ inline void ReportCorruptLargeHeader(void* ptr, std::size_t alloc_size) {
     }
 }
 
-// Logs diagnostic information once when an invalid pointer is passed to free.
-inline void ReportNonCanonicalFree(void* ptr) {
+// Logs diagnostic information once when the stash in front of an
+// over-aligned block fails validation.
+inline void ReportCorruptAlignedStash(void* ptr, const char* field,
+                                      std::size_t value) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[fastalloc-invariant] over-aligned block at %p: stash "
+                     "field '%s' = %#zx is inconsistent with the block. "
+                     "Pointer dropped (leaked), allocator state protected.\n",
+                     ptr, field, value);
+        std::fflush(stderr);
+    }
+}
+
+// Logs diagnostic information once when the free or realloc of a pointer
+// outside the allocator's memory is dropped.
+inline void ReportOutsideAllocatorMemory(void* ptr) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] free of non-plausible pointer %p "
-                     "(fails <64KB / <2^47 / 16-aligned; never a FastAlloc "
-                     "block). Pointer dropped, allocator state protected.\n",
+                     "(outside the address range of the allocator's memory, "
+                     "or not 16-byte aligned; never a FastAlloc block). "
+                     "Pointer dropped, allocator state protected.\n",
                      ptr);
         std::fflush(stderr);
     }
@@ -100,6 +120,14 @@ inline void ReportWildReturnValue(void* ptr) {
                      ptr);
         std::fflush(stderr);
     }
+}
+
+// POSIX asks of malloc that a failed allocation reports ENOMEM. A request
+// that cannot be represented is refused the same way: no block exists for it
+// either. A successful allocation leaves errno alone.
+[[nodiscard]] inline void* ReportAllocationFailure() {
+    errno = ENOMEM;
+    return nullptr;
 }
 
 // Overflow-safe page rounding for request sizing. Returns false when
@@ -230,10 +258,12 @@ AllocRecord DebugOnFreeSmall(void* user, FreeBlock* block) {
         FatalDebug(Violation::DoubleFree, user, 0,
                    "fast_free: pointer is not live (double free or invalid free)");
     }
-    if (block->slab == nullptr ||
-        block->slab->magic != debug::SLAB_MAGIC) {
-        FatalDebug(Violation::BadSlabMagic, user, 0,
-                   "fast_free: slab header failed magic validation");
+    // The slab the header names has to own the block; the header sits right
+    // before the user area and can be overwritten by the program.
+    if (const char* problem = BlockSlabProblem(block, GlobalHeap::NUM_ARENAS)) {
+        FatalDebug(NamesNoSlab(block) ? Violation::BadSlabMagic
+                                      : Violation::BadBlockHeader,
+                   user, 0, problem);
     }
     if (!debug_check::FrontCanaryOk(&block->canary)) {
         FatalDebug(Violation::FrontCanaryBroken, user, rec.size,
@@ -287,6 +317,39 @@ AllocRecord DebugOnFreeLarge(void* user, LargeAllocHeader* header) {
 }
 #endif // FASTALLOC_DEBUG_ENABLED
 
+// Entry guard of the free and realloc paths for a pointer that cannot be a
+// user pointer (IsPlausibleUserPtr). Such a pointer was never a block, so
+// nothing is read through it. Debug builds do not let every one of them
+// pass unnoticed: an aligned address in the range where the program's own
+// objects live is a stack or static object, an address at the edge of the
+// allocator's memory, or garbage among them, and is reported like any other
+// foreign pointer. The null page, misaligned values and addresses beyond
+// that range are dropped in every build.
+inline bool RejectOutsideAllocatorMemory(const char* where, void* ptr) {
+    if (FAST_LIKELY(IsPlausibleUserPtr(ptr))) {
+        return false;
+    }
+#if FASTALLOC_DEBUG_ENABLED
+    const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(ptr);
+    if (v >= kLowestMappedAddress && v < kHighestUserObjectAddress &&
+        (v & (std::uintptr_t)0xF) == 0) {
+        // Readable while the violation handler runs; the handler does not return.
+        char site[256];
+        std::snprintf(site, sizeof(site),
+                      "%s: %p is outside the memory this allocator handed "
+                      "out (a stack or static object of the program, an "
+                      "address at the edge of its memory, or garbage); "
+                      "it was never a FastAlloc block",
+                      where, ptr);
+        FatalDebug(Violation::InvalidFree, ptr, 0, site);
+    }
+#else
+    (void)where;
+#endif
+    ReportOutsideAllocatorMemory(ptr);
+    return true;
+}
+
 } // namespace
 
 // ===========================================================================
@@ -298,12 +361,12 @@ void* fast_malloc(std::size_t size) {
 
     if (FAST_UNLIKELY(size > MaxSmallRequest())) {
         std::size_t alloc_size = size + sizeof(LargeAllocHeader);
-        if (FAST_UNLIKELY(alloc_size < size)) return nullptr; // overflow
+        if (FAST_UNLIKELY(alloc_size < size)) return ReportAllocationFailure();
 
         std::size_t page_size = EffectivePageSize();
         if (FAST_UNLIKELY(alloc_size >
                           (std::numeric_limits<std::size_t>::max)() - page_size + 1)) {
-            return nullptr;
+            return ReportAllocationFailure();
         }
         alloc_size = (alloc_size + page_size - 1) & ~(page_size - 1);
 
@@ -311,10 +374,16 @@ void* fast_malloc(std::size_t size) {
         TLSCache& tls = TLSCache::GetFast();
         void* cached_mem = tls.AllocateLargeCached(alloc_size);
         if (cached_mem) {
-            // Exit gate: verify pointer plausibility before returning.
-            if (FAST_UNLIKELY(!IsPlausibleHeapPtr(cached_mem))) {
+            // Exit gate: the memory comes from OSMemory::AllocatePages or a
+            // moving mremap, both of which record its address range.
+            if (FAST_UNLIKELY(!IsPlausibleUserPtr(cached_mem))) {
+#if FASTALLOC_DEBUG_ENABLED
+                FatalDebug(Violation::InternalInvariant, cached_mem, 0,
+                           "fast_malloc: a large block lies outside the recorded "
+                           "range of the allocator's memory");
+#endif
                 ReportWildReturnValue(cached_mem);
-                return nullptr;
+                return ReportAllocationFailure();
             }
             // Count the span's usable bytes so alloc and free statistics balance.
             LargeAllocHeader* h = reinterpret_cast<LargeAllocHeader*>(
@@ -332,19 +401,25 @@ void* fast_malloc(std::size_t size) {
 #endif
             return cached_mem;
         }
-        return nullptr; // OOM
+        return ReportAllocationFailure();
     }
 
     std::size_t class_index = RequestToClass(size);
     TLSCache& tls = TLSCache::GetFast();
     FreeBlock* block = static_cast<FreeBlock*>(tls.AllocateBlock(class_index));
-    if (FAST_UNLIKELY(!block)) return nullptr;
+    if (FAST_UNLIKELY(!block)) return ReportAllocationFailure();
 
     void* user = reinterpret_cast<char*>(block) + USER_OFFSET;
-    // Exit gate: ensure pointer passes plausibility check before returning.
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(user))) {
+    // Exit gate: every slab lies in memory obtained through
+    // OSMemory::AllocatePages, which records its address range.
+    if (FAST_UNLIKELY(!IsPlausibleUserPtr(user))) {
+#if FASTALLOC_DEBUG_ENABLED
+        FatalDebug(Violation::InternalInvariant, user, 0,
+                   "fast_malloc: a small block lies outside the recorded range "
+                   "of the allocator's memory");
+#endif
         ReportWildReturnValue(user);
-        return nullptr;
+        return ReportAllocationFailure();
     }
 #if FASTALLOC_DEBUG_ENABLED
     DebugOnAllocSmall(user, size, class_index);
@@ -364,32 +439,34 @@ void* fast_malloc(std::size_t size) {
 void fast_free(void* ptr) {
     if (!ptr) return;
 
-    // Verify pointer plausibility before reading header.
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(ptr))) {
-        ReportNonCanonicalFree(ptr);
+    // A pointer outside the allocator's memory was never a block: dropped
+    // before its header is read.
+    if (FAST_UNLIKELY(RejectOutsideAllocatorMemory("fast_free", ptr))) {
         return;
     }
 
     FreeBlock* block = reinterpret_cast<FreeBlock*>(static_cast<char*>(ptr) - USER_OFFSET);
     void* slab_field = block->slab;
 
-    if (FAST_UNLIKELY(slab_field == nullptr)) {
-        // Large block (release discrimination).
+    // A large block is live only while its header carries the liveness marker.
+    // Once the span has been returned that slot holds the link of whichever
+    // list the span is parked on (null, or a 16-aligned entry address), so a
+    // returned span never reads as live from here on.
+    if (FAST_UNLIKELY(reinterpret_cast<std::uintptr_t>(slab_field) == kLargeLiveMagic)) {
         LargeAllocHeader* header = reinterpret_cast<LargeAllocHeader*>(
             static_cast<char*>(ptr) - sizeof(LargeAllocHeader));
         std::size_t alloc_size = header->alloc_size;
 #if FASTALLOC_DEBUG_ENABLED
         DebugOnFreeLarge(ptr, header);
         alloc_size = header->alloc_size; // header validated; size trustworthy
-        TLSCache::GetFast().CountLargeFree(alloc_size - sizeof(LargeAllocHeader));
 #else
         // Validate large header span size before caching or returning.
         if (FAST_UNLIKELY(!LargeHeaderSizePlausible(alloc_size))) {
             ReportCorruptLargeHeader(ptr, alloc_size);
             return;
         }
-        TLSCache::GetFast().CountLargeFree(alloc_size - sizeof(LargeAllocHeader));
 #endif
+        TLSCache::GetFast().CountLargeFree(alloc_size - sizeof(LargeAllocHeader));
 #if FASTALLOC_LOGGING_ENABLED
         LogEvent(LogLevel::Trace, "free-large", "ptr=%p span=%zu", ptr, alloc_size);
 #endif
@@ -397,19 +474,6 @@ void fast_free(void* ptr) {
         TLSCache::GetFast().DeallocateLargeCached(header, alloc_size);
         return;
     }
-
-#if FASTALLOC_DEBUG_ENABLED
-    if (FAST_UNLIKELY(reinterpret_cast<std::uintptr_t>(slab_field) == debug::LARGE_MAGIC)) {
-        // Large block (debug discrimination: header carries the magic).
-        LargeAllocHeader* header = reinterpret_cast<LargeAllocHeader*>(
-            static_cast<char*>(ptr) - sizeof(LargeAllocHeader));
-        std::size_t alloc_size = header->alloc_size;
-        DebugOnFreeLarge(ptr, header);
-        TLSCache::GetFast().CountLargeFree(alloc_size - sizeof(LargeAllocHeader));
-        TLSCache::GetFast().DeallocateLargeCached(header, header->alloc_size);
-        return;
-    }
-#endif
 
     if (FAST_UNLIKELY(reinterpret_cast<std::uintptr_t>(slab_field) == ALIGN_MAGIC)) {
         // Over-aligned block: recover the raw pointer from the stash and
@@ -422,16 +486,20 @@ void fast_free(void* ptr) {
         std::size_t alignment = *reinterpret_cast<std::size_t*>(
             static_cast<char*>(ptr) - 32);
         void* raw = *reinterpret_cast<void**>(static_cast<char*>(ptr) - 24);
-        bool stash_ok = alignment >= ALIGNMENT && alignment <= 4096 &&
+        const char* bad_field = "alignment";
+        bool stash_ok = alignment >= ALIGNMENT && alignment <= MAX_ALIGNMENT &&
                         (alignment & (alignment - 1)) == 0;
         if (FAST_LIKELY(stash_ok)) {
+            bad_field = "raw";
             char* expect = reinterpret_cast<char*>(
                 (reinterpret_cast<std::uintptr_t>(raw) + 32 + alignment - 1) &
                 ~(alignment - 1));
             stash_ok = expect == static_cast<char*>(ptr);
         }
         if (FAST_UNLIKELY(!stash_ok)) {
-            ReportCorruptLargeHeader(ptr, alignment);
+            ReportCorruptAlignedStash(ptr, bad_field, bad_field[0] == 'a'
+                                       ? alignment
+                                       : reinterpret_cast<std::uintptr_t>(raw));
             return;  // drop (leak) rather than free a forged raw
         }
 #if FASTALLOC_DEBUG_ENABLED
@@ -450,20 +518,30 @@ void fast_free(void* ptr) {
         return;
     }
 
-    // Small block.
+    // Small block. Its header names a slab and a size class; a header that
+    // names neither belongs to a span that was already returned, or to
+    // memory the allocator never issued.
 #if FASTALLOC_DEBUG_ENABLED
     AllocRecord rec = DebugOnFreeSmall(ptr, block);
-    TLSCache::GetFast().CountSmallFree(rec.size);
-    TLSCache::GetFast().DeallocateBlock(rec.class_or_large, block);
+    if (TLSCache::GetFast().DeallocateBlock(rec.class_or_large, block)) {
+        TLSCache::GetFast().CountSmallFree(rec.size);
+    }
 #else
-    // Validate class index bounds before indexing into thread-local bins.
-    if (FAST_UNLIKELY(block->class_index >= NUM_SIZE_CLASSES)) {
-        ReportCorruptClassIndex(ptr, block->class_index);
+    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(slab_field) ||
+                      block->class_index >= NUM_SIZE_CLASSES)) {
+        ReportNotALiveSmallBlock(
+            "fast_free", ptr,
+            IsPlausibleHeapPtr(slab_field) ? "class_index is out of range"
+                                           : "the header names no slab",
+            slab_field, block->class_index);
         return;
     }
+    // The free is accounted for only if the cache takes the block.
+    const std::size_t freed_bytes = UsableSize(block->class_index);
     TLSCache& tls = TLSCache::GetFast();
-    tls.CountSmallFree(UsableSize(block->class_index));
-    tls.DeallocateBlock(block->class_index, block);
+    if (tls.DeallocateBlock(block->class_index, block)) {
+        tls.CountSmallFree(freed_bytes);
+    }
 #endif
 #if FASTALLOC_LOGGING_ENABLED
     LogEvent(LogLevel::Trace, "free-small", "ptr=%p", ptr);
@@ -473,9 +551,9 @@ void fast_free(void* ptr) {
 void fast_free_sized(void* ptr, std::size_t size) {
     if (!ptr) return;
 
-    // Check pointer plausibility before reading block header.
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(ptr))) {
-        ReportNonCanonicalFree(ptr);
+    // A pointer outside the allocator's memory was never a block: dropped
+    // before its header is read.
+    if (FAST_UNLIKELY(RejectOutsideAllocatorMemory("fast_free_sized", ptr))) {
         return;
     }
 
@@ -486,40 +564,44 @@ void fast_free_sized(void* ptr, std::size_t size) {
 
     FreeBlock* block = reinterpret_cast<FreeBlock*>(static_cast<char*>(ptr) - USER_OFFSET);
 
-    // If the header suggests this is not actually a plain small block
-    // (mismatched size hint, aligned block or large span), fall back to the
-    // fully general path instead of corrupting the cache.
+    // If the header shows this is not a plain small block (a large span, an
+    // over-aligned block, a span that was already returned, memory the
+    // allocator never issued, or a mismatched size hint), fall back to the
+    // fully general path, which decides what to do with it.
     void* slab_field = block->slab;
-    if (FAST_UNLIKELY(slab_field == nullptr ||
-                      reinterpret_cast<std::uintptr_t>(slab_field) == ALIGN_MAGIC)) {
+    if (FAST_UNLIKELY(reinterpret_cast<std::uintptr_t>(slab_field) == kLargeLiveMagic ||
+                      reinterpret_cast<std::uintptr_t>(slab_field) == ALIGN_MAGIC ||
+                      !IsPlausibleHeapPtr(slab_field))) {
         fast_free(ptr);
         return;
     }
 #if FASTALLOC_DEBUG_ENABLED
-    if (reinterpret_cast<std::uintptr_t>(slab_field) == debug::LARGE_MAGIC) {
-        fast_free(ptr);
-        return;
-    }
     // Registry is the source of truth for the class; also cross-checks the hint.
     fast_free(ptr);
     return;
 #endif
 
-    // Release fast path: the size hint avoids loading the header's class_index.
+    // Release fast path. The hint selects the size class of the bin to use;
+    // the header's class_index is still read and must agree with it, or the
+    // block goes through the general path.
     std::size_t class_index = RequestToClass(size);
     // Verify the caller's size hint against the block header; if mismatched, fallback to standard free.
     if (FAST_UNLIKELY(static_cast<std::size_t>(block->class_index) != class_index)) {
         fast_free(ptr);
         return;
     }
-    // Maintain deallocation statistics for sized deallocation.
+    // Maintain deallocation statistics, and only for a free the cache takes.
+    const std::size_t freed_bytes = UsableSize(class_index);
     TLSCache& tls = TLSCache::GetFast();
-    tls.CountSmallFree(UsableSize(class_index));
-    tls.DeallocateBlock(class_index, block);
+    if (tls.DeallocateBlock(class_index, block)) {
+        tls.CountSmallFree(freed_bytes);
+    }
 }
 
 void* fast_calloc(std::size_t num, std::size_t size) {
-    if (num != 0 && size > (static_cast<std::size_t>(-1) / num)) return nullptr;
+    if (num != 0 && size > (static_cast<std::size_t>(-1) / num)) {
+        return ReportAllocationFailure();
+    }
     std::size_t total = num * size;
     void* ptr = fast_malloc(total);
     if (ptr && total > 0) {
@@ -557,12 +639,28 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
         return fast_malloc(new_size);
     }
 
-    // Reject non-plausible pointers before reading block header.
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(ptr))) {
-        ReportNonCanonicalFree(ptr);
+    // A pointer outside the allocator's memory was never a block: rejected
+    // before its header is read.
+    if (FAST_UNLIKELY(RejectOutsideAllocatorMemory("fast_realloc", ptr))) {
         errno = EINVAL;
         return nullptr;
     }
+
+#if FASTALLOC_DEBUG_ENABLED
+    // realloc resizes only a block its caller still owns. A pointer that is
+    // not in the registry was already returned, or was never issued, and is
+    // rejected exactly like a second free. The record is put straight back:
+    // the paths below update it and the final free erases it.
+    {
+        AllocRecord live{};
+        if (!AllocRegistry::GetInstance().Erase(ptr, &live)) {
+            FatalDebug(Violation::DoubleFree, ptr, 0,
+                       "fast_realloc: pointer is not live (double free or use "
+                       "after free)");
+        }
+        AllocRegistry::GetInstance().Insert(live, nullptr);
+    }
+#endif
 
     FreeBlock* block = reinterpret_cast<FreeBlock*>(static_cast<char*>(ptr) - USER_OFFSET);
     void* slab_field = block->slab;
@@ -577,9 +675,7 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
         //      (raw_size = size + alignment + 32 must not have overflowed)
         //      AND at most the raw block's real capacity (old_size + 32 <=
         //      usable(raw)) so a forged size cannot make the grow-copy read
-        //      past the span. NOTE: this replaces a former 'old_size > 1 GiB'
-        //      cap that misread every legitimate aligned block above 1 GiB
-        //      as header corruption.
+        //      past the span.
         //   3. raw: round-trips - round_up(raw + 32, alignment) == ptr - so
         //      a forged raw cannot aim the recursive fast_free at an
         //      unrelated block.
@@ -588,12 +684,13 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
         void* raw = *reinterpret_cast<void**>(static_cast<char*>(ptr) - 24);
         std::size_t old_size = *reinterpret_cast<std::size_t*>(
             static_cast<char*>(ptr) - 8);
-        bool stash_ok = alignment >= ALIGNMENT && alignment <= 4096 &&
-                        (alignment & (alignment - 1)) == 0 &&
-                        old_size <=
-                            (std::numeric_limits<std::size_t>::max)() -
-                                alignment - 32;
+        // Names the field under validation, so a failure is reported
+        // against the field that caused it.
+        const char* bad_field = "alignment";
+        bool stash_ok = alignment >= ALIGNMENT && alignment <= MAX_ALIGNMENT &&
+                        (alignment & (alignment - 1)) == 0;
         if (FAST_LIKELY(stash_ok)) {
+            bad_field = "raw";
             // A round-trip-passing raw always lies inside this allocation's
             // own span, so reading the raw block's header below is safe.
             char* expect = reinterpret_cast<char*>(
@@ -602,38 +699,57 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
             stash_ok = expect == static_cast<char*>(ptr);
         }
         if (FAST_LIKELY(stash_ok)) {
+            bad_field = "size";
+            stash_ok = old_size <=
+                       (std::numeric_limits<std::size_t>::max)() -
+                           alignment - 32;
+        }
+        if (FAST_LIKELY(stash_ok)) {
             // Capacity cross-check against the raw block's true size.
-            // NOTE: large blocks are discriminated by a nullptr
-            // 'slab' field in release but by debug::LARGE_MAGIC in DEBUG
-            // builds - without the magic check, every legitimately-large
-            // aligned block failed this cross-check under FASTALLOC_DEBUG.
             FreeBlock* raw_block = reinterpret_cast<FreeBlock*>(
                 static_cast<char*>(raw) - USER_OFFSET);
             void* raw_slab = raw_block->slab;
-            bool raw_is_large = (raw_slab == nullptr);
-#if FASTALLOC_DEBUG_ENABLED
-            if (reinterpret_cast<std::uintptr_t>(raw_slab) == debug::LARGE_MAGIC) {
-                raw_is_large = true;
-            }
-#endif
+            const bool raw_is_large =
+                reinterpret_cast<std::uintptr_t>(raw_slab) == kLargeLiveMagic;
             if (raw_is_large) {
                 LargeAllocHeader* raw_header = reinterpret_cast<LargeAllocHeader*>(
                     static_cast<char*>(raw) - sizeof(LargeAllocHeader));
                 if (FAST_UNLIKELY(!LargeHeaderSizePlausible(raw_header->alloc_size))) {
-                    stash_ok = false;  // forged raw: not a real block start
+                    bad_field = "raw";   // not a real block start
+                    stash_ok = false;
                 } else {
                     stash_ok = old_size + 32 <=
                                raw_header->alloc_size - sizeof(LargeAllocHeader);
                 }
-            } else if (FAST_UNLIKELY(static_cast<std::size_t>(
-                           raw_block->class_index) >= NUM_SIZE_CLASSES)) {
-                stash_ok = false;      // forged raw: not a real block start
+            } else if (FAST_UNLIKELY(!IsPlausibleHeapPtr(raw_slab) ||
+                           static_cast<std::size_t>(
+                               raw_block->class_index) >= NUM_SIZE_CLASSES)) {
+                bad_field = "raw";       // not a real block start
+                stash_ok = false;
             } else {
+#if !FASTALLOC_DEBUG_ENABLED
+                // The raw block goes back on a free list together with the
+                // aligned pointer, and the record in front of the aligned
+                // pointer outlives that free: liveness is decided by the raw
+                // block's stamp, never by the record.
+                if (FAST_UNLIKELY(raw_block->canary != BlockLiveStamp())) {
+                    ReportNotALiveSmallBlock(
+                        "fast_realloc", raw, "the block was already freed",
+                        raw_slab, raw_block->class_index);
+                    errno = EINVAL;
+                    return nullptr;
+                }
+#endif
                 stash_ok = old_size + 32 <= UsableSize(raw_block->class_index);
             }
         }
         if (FAST_UNLIKELY(!stash_ok)) {
-            ReportCorruptLargeHeader(ptr, old_size);
+            const std::size_t bad_value =
+                bad_field[0] == 'a' ? alignment
+                                    : (bad_field[0] == 'r'
+                                           ? reinterpret_cast<std::uintptr_t>(raw)
+                                           : old_size);
+            ReportCorruptAlignedStash(ptr, bad_field, bad_value);
             errno = EINVAL;
             return nullptr;
         }
@@ -673,16 +789,18 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
             return ptr;
         }
         void* new_ptr = fast_aligned_alloc(alignment, new_size);
-        if (FAST_UNLIKELY(!new_ptr)) return nullptr;
+        // The alignment was validated above, so this is a failure to get
+        // memory; realloc reports it itself, not through the inner call.
+        if (FAST_UNLIKELY(!new_ptr)) return ReportAllocationFailure();
         std::memcpy(new_ptr, ptr, old_size < new_size ? old_size : new_size);
         fast_free(ptr);
         return new_ptr;
     }
 
-    bool is_large = (slab_field == nullptr);
-#if FASTALLOC_DEBUG_ENABLED
-    if (reinterpret_cast<std::uintptr_t>(slab_field) == debug::LARGE_MAGIC) is_large = true;
-#endif
+    // A large block is live only while its header carries the liveness
+    // marker; a returned span carries a list link in the same slot.
+    const bool is_large =
+        reinterpret_cast<std::uintptr_t>(slab_field) == kLargeLiveMagic;
 
     std::size_t old_size = 0;
     if (is_large) {
@@ -712,11 +830,36 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
             info.caller = FAST_RETURN_ADDRESS();
             ReportViolation(info);
 #else
-            ReportCorruptClassIndex(ptr, block->class_index);
+            ReportNotALiveSmallBlock("fast_realloc", ptr,
+                                     "class_index is out of range", slab_field,
+                                     block->class_index);
             errno = EINVAL;
             return nullptr;
 #endif
         }
+#if !FASTALLOC_DEBUG_ENABLED
+        // The header must also name a slab: a small block always does, while
+        // a returned span or foreign memory does not.
+        if (FAST_UNLIKELY(!IsPlausibleHeapPtr(slab_field))) {
+            ReportNotALiveSmallBlock("fast_realloc", ptr,
+                                     "the header names no slab", slab_field,
+                                     block->class_index);
+            errno = EINVAL;
+            return nullptr;
+        }
+        // A block on a free list is not live: returning it stamps the block,
+        // handing it out stamps it back. Resizing a returned block would hand
+        // a dangling pointer back (shrink) or copy out of memory the
+        // allocator holds (grow), so it is rejected like any other non-live
+        // pointer.
+        if (FAST_UNLIKELY(block->canary != BlockLiveStamp())) {
+            ReportNotALiveSmallBlock("fast_realloc", ptr,
+                                     "the block was already freed", slab_field,
+                                     block->class_index);
+            errno = EINVAL;
+            return nullptr;
+        }
+#endif
         old_size = UsableSize(block->class_index);
     }
 
@@ -863,8 +1006,12 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
                 void* grown = mremap(reinterpret_cast<char*>(header), old_span,
                                      needed, MREMAP_MAYMOVE);
                 if (grown != MAP_FAILED) {
+                    // The span is at a new address: recorded before anything
+                    // is read or written through it.
+                    NoteHeapMapping(grown, needed);
                     LargeAllocHeader* new_header = static_cast<LargeAllocHeader*>(grown);
                     void* new_ptr = reinterpret_cast<char*>(new_header) + sizeof(LargeAllocHeader);
+                    new_header->slab = reinterpret_cast<void*>(kLargeLiveMagic);
                     new_header->alloc_size = needed;
                     // Keep live-bytes in step with the span (fast_free
                     // counts the GROWN span; the original malloc counted the
@@ -915,22 +1062,23 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
 
     // ---- Generic path: allocate, copy, free --------------------------------
     void* new_ptr = fast_malloc(new_size);
-    if (new_ptr) {
+    // The old block stays live and unchanged; ENOMEM is what a failed
+    // resize reports.
+    if (FAST_UNLIKELY(!new_ptr)) return ReportAllocationFailure();
 #if FASTALLOC_DEBUG_ENABLED
-        // Copy only the user's active bytes.
-        std::size_t copy_bytes = old_size;
-        AllocRecord rec{};
-        if (AllocRegistry::GetInstance().Erase(ptr, &rec)) {
-            copy_bytes = rec.size;
-            // Re-insert: fast_free below expects the record to be live.
-            AllocRegistry::GetInstance().Insert(rec, nullptr);
-        }
-        std::memcpy(new_ptr, ptr, (copy_bytes < new_size) ? copy_bytes : new_size);
-#else
-        std::memcpy(new_ptr, ptr, (old_size < new_size) ? old_size : new_size);
-#endif
-        fast_free(ptr);
+    // Copy only the user's active bytes.
+    std::size_t copy_bytes = old_size;
+    AllocRecord rec{};
+    if (AllocRegistry::GetInstance().Erase(ptr, &rec)) {
+        copy_bytes = rec.size;
+        // Re-insert: fast_free below expects the record to be live.
+        AllocRegistry::GetInstance().Insert(rec, nullptr);
     }
+    std::memcpy(new_ptr, ptr, (copy_bytes < new_size) ? copy_bytes : new_size);
+#else
+    std::memcpy(new_ptr, ptr, (old_size < new_size) ? old_size : new_size);
+#endif
+    fast_free(ptr);
     return new_ptr;
 }
 
@@ -940,10 +1088,17 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
 void* fast_aligned_alloc(std::size_t alignment, std::size_t size) {
     if (size == 0) size = 1; // zero-size policy: unique pointer
 
-    // Validate: power of two, sane range.
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;
+    // Validate: power of two, sane range. An alignment the allocator does
+    // not support reports EINVAL, like the C11 aligned allocation functions.
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
     if (alignment < ALIGNMENT) alignment = ALIGNMENT;   // natural minimum
-    if (alignment > 4096) return nullptr;               // supported maximum
+    if (alignment > MAX_ALIGNMENT) {
+        errno = EINVAL;
+        return nullptr;
+    }
 
     if (alignment <= ALIGNMENT) {
         return fast_malloc(size); // already 16-byte aligned
@@ -952,10 +1107,10 @@ void* fast_aligned_alloc(std::size_t alignment, std::size_t size) {
     // Over-allocate so the stash (32 bytes) plus alignment slack fits inside
     // the raw block's user region.
     std::size_t raw_size = size + alignment + 32;
-    if (FAST_UNLIKELY(raw_size < size)) return nullptr; // overflow
+    if (FAST_UNLIKELY(raw_size < size)) return ReportAllocationFailure();
 
     void* raw = fast_malloc(raw_size);
-    if (FAST_UNLIKELY(!raw)) return nullptr;
+    if (FAST_UNLIKELY(!raw)) return ReportAllocationFailure();
 
     char* aligned = reinterpret_cast<char*>(
         (reinterpret_cast<std::uintptr_t>(raw) + 32 + alignment - 1) & ~(alignment - 1));
@@ -973,7 +1128,8 @@ void* fast_aligned_alloc(std::size_t alignment, std::size_t size) {
         if (AllocRegistry::GetInstance().Erase(raw, &rec)) {
             rec.ptr = aligned;
             rec.size = size;
-            rec.usable = rec.usable; // raw usable; aligned checks ride on raw
+            // 'usable' stays the raw block's: the aligned free and realloc
+            // paths locate the rear red zone from the raw base.
             AllocRegistry::GetInstance().Insert(rec, nullptr);
         }
     }
@@ -1064,6 +1220,12 @@ void* NewRetryMalloc(std::size_t size) {
 }
 
 void* NewRetryAlignedMalloc(std::size_t alignment, std::size_t size) {
+    // An alignment the allocator does not provide is not a shortage of
+    // memory: no handler can make it available, so it is refused at once.
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        alignment > FastAlloc::MAX_ALIGNMENT) {
+        return nullptr;
+    }
     if (void* p = FastAlloc::fast_aligned_alloc(alignment, size)) return p;
     for (;;) {
         std::new_handler h = std::get_new_handler();
@@ -1149,6 +1311,16 @@ void operator delete(void* ptr, std::size_t size,
 void operator delete[](void* ptr, std::size_t size,
                        std::align_val_t) noexcept {
     FastAlloc::fast_free_sized(ptr, size);
+}
+// The forms the compiler calls to release the memory when the constructor of
+// a nothrow aligned new throws.
+void operator delete(void* ptr, std::align_val_t,
+                     const std::nothrow_t&) noexcept {
+    FastAlloc::fast_free(ptr);
+}
+void operator delete[](void* ptr, std::align_val_t,
+                       const std::nothrow_t&) noexcept {
+    FastAlloc::fast_free(ptr);
 }
 #endif
 #endif

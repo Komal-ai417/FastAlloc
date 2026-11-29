@@ -6,7 +6,8 @@
 //     mixtures, constant live-set churn, ramp up/down, cache thrash)
 //   * BEM-style fixed-operation-count timing (deterministic, comparable)
 //   * one allocator per process (RSS/ru_maxrss are never cross-contaminated)
-//   * warmup phase before every measured rep; N reps; analyzer takes medians
+//   * one untimed warm-up repetition (--warmup N sets their number) before
+//     the measured repetitions; N reps; analyzer takes medians
 //   * latency percentiles via batch-of-64 timing (clock cost ~0.3 ns/op)
 //   * every block is tagged on alloc and verified on free: results double as
 //     a correctness smoke test and prevent dead-code elimination
@@ -29,7 +30,7 @@
 //
 // USAGE:
 //   bench_suite --alloc std|fast --label NAME --workload NAME [--threads N]
-//                [--ops N] [--reps R] [--seed S] [--json FILE]
+//                [--ops N] [--reps R] [--warmup N] [--seed S] [--json FILE]
 //
 // Cross-allocator comparison is achieved by launching this SAME binary:
 //   glibc     : --alloc std                      (no preload)
@@ -99,6 +100,7 @@ struct Config {
     int         threads    = 1;
     uint64_t    ops        = 0;        // 0 = workload default
     int         reps       = 3;
+    int         warmup     = 1;      // untimed repetitions before the measured ones
     uint64_t    seed       = 0x9E3779B97F4A7C15ull;
     std::string json_file  = "";       // append JSON lines here
 };
@@ -974,8 +976,8 @@ static std::string detect_preloaded() {
     }
     // mimalloc: real signature is `int mi_version(void)` returning the
     // version as major*100 + minor*10 + patch (e.g. 217 == 2.1.7). Calling it
-    // through any other prototype turns the integer into a bogus pointer
-    // (this was a real crash: the int 217 == 0xD9 was strlen'd by libc).
+    // through a prototype that returns a pointer hands that integer to a
+    // string routine as an address.
     {
         using ver_fn = int (*)();
         auto fn = reinterpret_cast<ver_fn>(dlsym(RTLD_DEFAULT, "mi_version"));
@@ -1091,7 +1093,7 @@ int main(int argc, char** argv) {
         else if (a == "--reps")     { const char* v = next(); if (v) g_cfg.reps = std::atoi(v); }
         else if (a == "--seed")     { const char* v = next(); if (v) g_cfg.seed = std::strtoull(v, nullptr, 10); }
         else if (a == "--json")     { const char* v = next(); if (v) g_cfg.json_file = v; }
-        else if (a == "--warmup")   { const char* v = next(); if (v) /* ratio kept for compat */ (void)v; }
+        else if (a == "--warmup")   { const char* v = next(); if (v) g_cfg.warmup = std::atoi(v); }
         else if (a == "--list")     { for (const auto& w : kWorkloads) std::printf("%s\n", w.name); return 0; }
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); print_usage(); return 2; }
@@ -1108,7 +1110,7 @@ int main(int argc, char** argv) {
     uint64_t ops = g_cfg.ops ? g_cfg.ops : def->default_ops;
     bool is_overhead = g_cfg.workload == "overhead";
     int reps = is_overhead ? 1 : g_cfg.reps;
-    int warmup_reps = is_overhead ? 0 : 1;
+    int warmup_reps = is_overhead ? 0 : (g_cfg.warmup > 0 ? g_cfg.warmup : 0);
 
     std::printf("=== bench_suite | %s | %s | threads=%d ops=%llu reps=%d(warmup=%d) ===\n",
                 g_cfg.label.c_str(), g_cfg.workload.c_str(), g_cfg.threads,
@@ -1119,12 +1121,15 @@ int main(int argc, char** argv) {
     bool all_ok = true;
 
     // ---- churn family carries a persistent live set across reps ----
+    // It is built once, before the first repetition, timed or not, and
+    // torn down after the last one.
     ChurnCtx churn_ctx;
     if (g_cfg.workload == "churn" || g_cfg.workload == "cache-thrash") {
         churn_ctx.W = (g_cfg.workload == "churn") ? 100'000 : 65'536;
         churn_ctx.dist = (g_cfg.workload == "churn") ? DIST_REALISTIC : DIST_THRASH;
         churn_ctx.slots.assign(churn_ctx.W, nullptr);
         churn_ctx.sizes.assign(churn_ctx.W, 0);
+        churn_fill(churn_ctx, g_cfg.threads);
     }
 
     for (int rep = -warmup_reps; rep < reps; ++rep) {
@@ -1143,8 +1148,8 @@ int main(int argc, char** argv) {
             r = run_pairs(dist, g_cfg.threads, rep_ops, latency, latency ? &pr : nullptr);
         }
         else if (g_cfg.workload == "ramp")           r = run_ramp(g_cfg.threads, rep_ops, 100'000);
-        else if (g_cfg.workload == "churn")          { if (!timed) churn_fill(churn_ctx, g_cfg.threads); r = run_churn(churn_ctx, g_cfg.threads, rep_ops, k); }
-        else if (g_cfg.workload == "cache-thrash")   { if (!timed) churn_fill(churn_ctx, g_cfg.threads); r = run_churn(churn_ctx, g_cfg.threads, rep_ops, k); }
+        else if (g_cfg.workload == "churn")          r = run_churn(churn_ctx, g_cfg.threads, rep_ops, k);
+        else if (g_cfg.workload == "cache-thrash")   r = run_churn(churn_ctx, g_cfg.threads, rep_ops, k);
         else if (g_cfg.workload == "cross-thread")   r = run_cross_thread(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "thread-churn")   r = run_thread_churn(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "large")          r = run_large(g_cfg.threads, rep_ops);

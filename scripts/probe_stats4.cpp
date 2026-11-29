@@ -1,11 +1,11 @@
-// Adversarial probe: pin down the realloc-churn live-bytes imbalance.
-// D1 showed +3002352 on grow (a net LIVE +1 block - expected: between
-// snapshots p is live at grown size, that is CORRECT accounting since we
-// report DURING the churn). D3 -3002352 frees it back. So D-series was a
-// measurement artifact (snapshot while live).
-// C: realloc churn (100, 9000, 3000000) - +1499136 net across all three
-// despite ending with everything freed. 1499136 = 1454.25 KiB...
-// = 3002352 (grow to 3100005) ... hmm not equal. Isolate per-size:
+// Probe: a block that is grown and then shrunk leaves no trace in the live
+// counters once it has been returned.
+//
+// For a small, a large and a very large request: allocate, grow by realloc,
+// shrink by realloc, free. Nothing is live between one such cycle and the
+// next, so the live block and byte counts read the same before and after
+// each cycle: the bytes added by the growth are removed by the shrink and
+// the free to the byte.
 #include <cstdio>
 #include <initializer_list>
 #include "fast_alloc.h"

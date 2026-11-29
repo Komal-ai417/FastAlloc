@@ -2,13 +2,13 @@
 #include "tls_cache.h"
 #include "os_memory.h"
 #include "debug_aid.h"
+#include "page_cache_limit.h"
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <tuple>
 #include <thread>
 #include <cstdlib>
-#include <cerrno>
 #include <new>
 
 namespace FastAlloc {
@@ -31,30 +31,12 @@ constexpr std::size_t MAX_CACHED_PAGES = 512; // up to 2MB spans
 constexpr std::size_t PAGE_CACHE_PER_BIN_BYTES = 2 * 1024 * 1024;
 
 std::size_t PageCacheTotalLimit() {
-    static const std::size_t limit = []() {
-        const char* env = fast_getenv("FASTALLOC_PAGE_CACHE_MB");
-        std::size_t mb = 64; // documented default
-        if (env && *env) {
-            // strtoull, not atol: atol has undefined behavior on overflow
-            // and is 32-bit wide on Windows LLP64, where any value above
-            // 2 GB wraps negative and is rejected by a v > 0 guard.
-            // strtoull reports overflow via errno instead. Accepted
-            // values: fully-parsed integers in (0, kMaxSaneMb]. 0,
-            // trailing garbage, and overflow all fall back to the
-            // documented 64 MB default ("0 disables the cache" is NOT the
-            // contract - see docs/api_reference.md).
-            char* end = nullptr;
-            errno = 0;
-            unsigned long long v = std::strtoull(env, &end, 10);
-            constexpr unsigned long long kMaxSaneMb =
-                (1ull << 40) / (1024 * 1024); // 1 TB of retention
-            if (end && *end == '\0' && errno == 0 && v > 0 &&
-                v <= kMaxSaneMb) {
-                mb = static_cast<std::size_t>(v);
-            }
-        }
-        return mb * 1024 * 1024;
-    }();
+    // "0 disables the cache" is NOT the contract (docs/api_reference.md):
+    // the documented default of 64 MB applies to every value that is not
+    // accepted.
+    static const std::size_t limit =
+        detail::PageCacheLimitBytes<std::size_t>(
+            fast_getenv("FASTALLOC_PAGE_CACHE_MB"), std::size_t(64));
     return limit;
 }
 
@@ -129,11 +111,9 @@ void AcquireBinLock(std::atomic_flag& lock) {
 std::size_t BinRetentionCount(std::size_t span_pages) {
     std::size_t span_size = span_pages * OSMemory::GetPageSize();
     std::size_t by_size = PAGE_CACHE_PER_BIN_BYTES / span_size;
-    // The floor must be 1, not 2: any span larger than half the per-bin
-    // budget (e.g. the 2 MB spans that fill bin[MAX_CACHED_PAGES]) would
-    // otherwise park up to 4 MB - double the documented "2 MB per bin".
-    // A floor of 1 keeps every bin inside its budget; the 64-entry ceiling
-    // is unchanged.
+    // The floor is 1 so that a span larger than half the per-bin budget (the
+    // 2 MB spans of bin[MAX_CACHED_PAGES]) never parks two of them, which
+    // would be 4 MB against the 2 MB budget. The ceiling is 64 entries.
     std::size_t cap = by_size < 1 ? 1 : (by_size > 64 ? 64 : by_size);
     return cap;
 }
@@ -181,12 +161,11 @@ void* PageHeapAllocate(std::size_t size) {
             bin.lock.clear(std::memory_order_release);
         }
 
-        // 2) Best-fit split: a freed span of the WRONG size used to be
-        //    unusable (page_cache_hits == 0 under mixed-size workloads,
-        //    constant mmap/munmap cycling). Now take the smallest cached
-        //    span >= the request, use its head, and park the tail pages in
-        //    the exact-size bin for the next caller. Lock order is always
-        //    high bin -> low bin, so concurrent splits cannot deadlock.
+        // 2) Best-fit split: no span of the requested size is cached while
+        //    a larger one is. Take the smallest cached span >= the request,
+        //    use its head, and park the tail pages in the exact-size bin
+        //    for the next caller. Lock order is always high bin -> low bin,
+        //    so concurrent splits cannot deadlock.
         std::size_t p = FirstNonEmptyAbove(pages);
         while (p != 0) {
             auto& bin = page_bins_[p];
@@ -206,11 +185,11 @@ void* PageHeapAllocate(std::size_t size) {
                 std::size_t rem_pages = p - pages;
                 if (rem_pages > 0) {
                     // Split tail: park it in the exact-size bin ONLY if the
-                    // per-bin retention cap has room (AGENTS.md 2.4: the 2 MB
-                    // per-bin cap must hold for every insertion, including
-                    // internal moves - a parked tail counts against the bin
-                    // exactly like a fresh free). Cap full -> the tail leaves
-                    // the cache and is returned to the OS below.
+                    // per-bin cap has room. The cap holds for every
+                    // insertion, an internal move included: a parked tail
+                    // counts against the bin exactly like a freshly freed
+                    // span. Cap full -> the tail leaves the cache and is
+                    // returned to the OS below.
                     // Lock order is strictly high bin -> low bin
                     // (rem_pages < p), so concurrent splits cannot deadlock.
                     auto& rbin = page_bins_[rem_pages];
@@ -384,7 +363,7 @@ bool GlobalHeap::ShouldFailAllocationForTest() {
 }
 
 // ---------------------------------------------------------------------------
-// Test hooks (declared in tests/fast_alloc_test_hooks.h). External linkage,
+// Test hooks (declared in tests/test_hooks.h). External linkage,
 // defined here next to the state they touch. Zero cost when unused.
 // ---------------------------------------------------------------------------
 void FastAllocTestSetOOMCountdown(int n) {
@@ -461,8 +440,9 @@ namespace {
 
 // Freelist link validation: validates a link before dereferencing.
 // Freelist links reside in the user area of free blocks (FreeBlock::next).
-// A link that fails the plausibility check (<64KB / <2^47 / 16-aligned)
-// is treated as the end of the list and dropped to prevent corrupt traversals.
+// A link that fails the plausibility check (inside the allocator's address
+// range, 16-aligned) is treated as the end of the list and dropped to
+// prevent corrupt traversals.
 inline bool WalkLinkPlausible(FreeBlock* node, const char* where,
                                std::size_t class_index) {
     if (node == nullptr) return true; // list end: fine
@@ -472,19 +452,35 @@ inline bool WalkLinkPlausible(FreeBlock* node, const char* where,
     return false;
 }
 
-// Slab pointer validation: validates that the block's slab pointer is a
-// plausible heap address and references a valid arena index within bounds.
-inline bool BlockSlabUsable(FreeBlock* node, const char* where,
-                            std::size_t class_index) {
-    constexpr uint32_t kArenaCount = 16; // == GlobalHeap::NUM_ARENAS
-    Slab* slab = node->slab;
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(slab) ||
-                      slab->arena_index >= kArenaCount)) {
-        ReportWildFreelistLink(where, class_index,
-                               reinterpret_cast<std::uintptr_t>(slab));
-        return false;
+// Slab pointer validation: a block is returned through the slab its header
+// names, so that header has to describe the block as one of its own
+// (BlockSlabProblem). Outside debug builds a block that fails is dropped,
+// with a report; debug builds stop with a violation.
+inline bool BlockSlabUsable(const FreeBlock* node, const char* where) {
+    const char* problem = BlockSlabProblem(node, GlobalHeap::NUM_ARENAS);
+    if (FAST_LIKELY(problem == nullptr)) {
+        return true;
     }
-    return true;
+#if FASTALLOC_DEBUG_ENABLED
+    // Readable while the violation handler runs; the handler does not return.
+    char site[160];
+    std::snprintf(site, sizeof(site),
+                  "%s: block %p names %p as its slab, but %s", where,
+                  static_cast<const void*>(node),
+                  static_cast<const void*>(node->slab), problem);
+    ViolationInfo info{};
+    info.kind = NamesNoSlab(node) ? Violation::BadSlabMagic
+                                  : Violation::BadBlockHeader;
+    info.ptr = const_cast<FreeBlock*>(node);
+    info.size = 0;
+    info.where = site;
+    info.caller = FAST_RETURN_ADDRESS();
+    info.has_record = 0;
+    ReportViolation(info);
+#else
+    ReportForeignSlab(where, node, node->slab, problem);
+#endif
+    return false;
 }
 
 } // namespace
@@ -493,12 +489,11 @@ void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t clas
     if (!pending) return;
     Arena& arena = arenas_[arena_index];
     while (pending) {
-        // Validate node and slab metadata before dereferencing to prevent
-        // corrupted links from reaching slab operations.
+        // A link that cannot be read ends the list here: nothing behind it
+        // is reachable. A block whose header cannot be trusted is dropped on
+        // its own; the blocks behind it are not implicated.
         if (FAST_UNLIKELY(!WalkLinkPlausible(pending, "ProcessPendingList",
-                                             class_index) ||
-                          !BlockSlabUsable(pending, "ProcessPendingList(slab)",
-                                           class_index))) {
+                                             class_index))) {
             return;
         }
         FreeBlock* next = pending->next;
@@ -506,19 +501,11 @@ void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t clas
                                              class_index))) {
             next = nullptr;
         }
-        Slab* slab = pending->slab;
-
-#if FASTALLOC_DEBUG_ENABLED
-        if (FAST_UNLIKELY(slab == nullptr ||
-                          slab->magic != debug::SLAB_MAGIC)) {
-            ViolationInfo info{};
-            info.kind = Violation::BadSlabMagic;
-            info.ptr = pending;
-            info.where = "DrainPendingReturns: pending block has corrupt slab";
-            info.caller = FAST_RETURN_ADDRESS();
-            ReportViolation(info);
+        if (FAST_UNLIKELY(!BlockSlabUsable(pending, "ProcessPendingList(slab)"))) {
+            pending = next;
+            continue;
         }
-#endif
+        Slab* slab = pending->slab;
 
         bool was_full = slab->IsFull();
         slab->Deallocate(pending);
@@ -772,12 +759,21 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
         // ------------------------------------------------------------------
         // 3) Slab extraction: warm freelist blocks first (returned by the
         // drain above), virgin carving only as the last resort.
+        //
+        // Partial slabs are tried in turn: one whose free list could not be
+        // trusted yields nothing (see Slab::Allocate) and must not turn this
+        // refill into a failure while other slabs, or virgin memory, are
+        // available. A slab that stays at the head of the list without
+        // yielding ends the pass: trying it again cannot end differently.
         // ------------------------------------------------------------------
         if (!result) {
-            Slab* slab = arena.partial_slabs_[class_index];
-            if (slab) {
+            while (!result) {
+                Slab* slab = arena.partial_slabs_[class_index];
+                if (!slab) break;
                 result = ExtractBlocksFromSlab(slab, class_index, target_count, actual_count, arena_index);
-            } else {
+                if (!result && arena.partial_slabs_[class_index] == slab) break;
+            }
+            if (!result) {
                 Slab* new_slab = AllocateNewSlab(class_index, arena_index);
                 if (new_slab) {
                     PushSlab(arena.partial_slabs_[class_index], new_slab);
@@ -794,8 +790,8 @@ void GlobalHeap::DeallocateBlock(Slab* slab, void* ptr) {
     (void)slab;
     FreeBlock* block = static_cast<FreeBlock*>(ptr);
     // Validate block address and slab metadata before modifying block fields.
-    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(block) || !BlockSlabUsable(
-            block, "GlobalHeap::DeallocateBlock(slab)", block->class_index))) {
+    if (FAST_UNLIKELY(!IsPlausibleHeapPtr(block) ||
+                      !BlockSlabUsable(block, "GlobalHeap::DeallocateBlock(slab)"))) {
         return;
     }
     block->next = nullptr;
@@ -815,14 +811,19 @@ void GlobalHeap::DeallocateBlock(Slab* slab, void* ptr) {
 void GlobalHeap::SplitListByArena(FreeBlock* head, FreeBlock** heads, FreeBlock** tails) {
     for (uint32_t i = 0; i < NUM_ARENAS; ++i) { heads[i] = nullptr; tails[i] = nullptr; }
     while (head) {
-        // Stop at the first invalid link and drop blocks with invalid slab metadata.
-        if (FAST_UNLIKELY(!WalkLinkPlausible(head, "SplitListByArena", 0) ||
-                          !BlockSlabUsable(head, "SplitListByArena(slab)", 0))) {
+        // A link that cannot be read ends the list here: nothing behind it
+        // is reachable. A block whose header cannot be trusted is dropped on
+        // its own; the blocks behind it are not implicated.
+        if (FAST_UNLIKELY(!WalkLinkPlausible(head, "SplitListByArena", 0))) {
             return;
         }
         FreeBlock* next = head->next;
         if (FAST_UNLIKELY(!WalkLinkPlausible(next, "SplitListByArena(next)", 0))) {
             next = nullptr;
+        }
+        if (FAST_UNLIKELY(!BlockSlabUsable(head, "SplitListByArena(slab)"))) {
+            head = next;
+            continue;
         }
         uint32_t arena_index = head->slab->arena_index;
         if (!heads[arena_index]) {
@@ -900,18 +901,21 @@ void GlobalHeap::ProcessBatchLocked(uint32_t arena_index, std::size_t class_inde
     Arena& arena = arenas_[arena_index];
     FreeBlock* curr = list;
     while (curr) {
-        // Validate the node and its slab metadata before dereferencing;
-        // a wild node or unusable slab ends the batch here.
+        // A link that cannot be read ends the list here: nothing behind it
+        // is reachable. A block whose header cannot be trusted is dropped on
+        // its own; the blocks behind it are not implicated.
         if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "ProcessBatchLocked",
-                                             class_index) ||
-                          !BlockSlabUsable(curr, "ProcessBatchLocked(slab)",
-                                           class_index))) {
+                                             class_index))) {
             return;
         }
         FreeBlock* next = curr->next;
         if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessBatchLocked(next)",
                                              class_index))) {
             next = nullptr;
+        }
+        if (FAST_UNLIKELY(!BlockSlabUsable(curr, "ProcessBatchLocked(slab)"))) {
+            curr = next;
+            continue;
         }
         Slab* slab = curr->slab;
         bool was_full = slab->IsFull();
@@ -943,7 +947,7 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
     while (head) {
         // Validate node and slab metadata before dereferencing head->slab->arena_index.
         if (FAST_UNLIKELY(!WalkLinkPlausible(head, "DeallocateBatch", 0) ||
-                          !BlockSlabUsable(head, "DeallocateBatch(slab)", 0))) {
+                          !BlockSlabUsable(head, "DeallocateBatch(slab)"))) {
             return;
         }
         FreeBlock* next = head->next;
@@ -978,7 +982,7 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
         while (curr) {
             // Validate link and slab metadata before indexing class tables.
             if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "DeallocateBatch(class)", 0) ||
-                              !BlockSlabUsable(curr, "DeallocateBatch(class slab)", 0))) {
+                              !BlockSlabUsable(curr, "DeallocateBatch(class slab)"))) {
                 curr = nullptr;
                 break;
             }
@@ -1061,10 +1065,9 @@ std::size_t GlobalHeap::PurgePageCache() {
     // Step 1: drain every pending-return queue first. Deferred (lock-free)
     // hand-offs park freed blocks without doing slab work; if nobody ever
     // refills those classes again the blocks - and the slabs they came
-    // from, which cannot empty while the blocks are "out" - stay resident
-    // forever. Draining here returns them to the slabs so step 2 can free
-    // the emptied spans. This is what fast_alloc_purge() promises: "drop
-    // every cached span back to the OS".
+    // from, which cannot empty while the blocks are "out" - stay resident.
+    // Draining here returns them to the slabs, so the slabs it empties
+    // reach the page cache and step 2 releases them.
     for (uint32_t a = 0; a < NUM_ARENAS; ++a) {
         Arena& arena = arenas_[a];
         for (std::size_t c = 0; c < NUM_SIZE_CLASSES; ++c) {
@@ -1072,7 +1075,9 @@ std::size_t GlobalHeap::PurgePageCache() {
             DrainPendingReturns(a, c);
         }
     }
-    // Step 2: drop every cached span back to the OS.
+    // Step 2: return every span of the global page cache to the OS. Blocks
+    // and large spans parked in thread caches are not touched; that is
+    // fast_alloc_purge_thread_cache(), for the calling thread only.
     return PurgePageCacheLocked();
 }
 

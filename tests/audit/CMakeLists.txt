@@ -1,5 +1,5 @@
-# FastAlloc audit suite — 54 gtest cases in 5 files: functional boundaries,
-# property-based, differential vs glibc, concurrency, slab/OOM/fragmentation.
+# FastAlloc audit suite: functional boundaries, property-based, differential
+# vs glibc, concurrency, slab/OOM/fragmentation.
 add_executable(fast_alloc_audit_tests
     test_audit_functional.cpp
     test_audit_property.cpp
@@ -17,7 +17,7 @@ include(CTest)
 # FASTALLOC_DEBUG. Its heavy property/concurrency tiers are calibrated for
 # release semantics; under the debug registry they run orders of magnitude
 # slower with no added assurance (debug semantics are already covered by the
-# validate suite's 11 debug-only cases and the debug-semantics fuzz campaign).
+# validate suite's debug-only cases and the debug-semantics fuzz campaign).
 # Gating also keeps `ctest` in a debug build from reporting the audit entry
 # as "Not Run" when only fast_alloc_tests was built (target-scoped builds).
 # The binary itself still builds in all configurations if you want to run it

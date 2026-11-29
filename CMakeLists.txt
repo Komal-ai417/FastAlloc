@@ -30,8 +30,6 @@ endif()
 # Sanitizers
 # ---------------------------------------------------------------------------
 if(FASTALLOC_SANITIZE AND NOT MSVC)
-    # LTO is incompatible with sanitizers in many toolchains; disable it.
-    set(FASTALLOC_SANITIZE_LTO OFF)
     add_compile_options(-fsanitize=${FASTALLOC_SANITIZE} -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=${FASTALLOC_SANITIZE})
 elseif(FASTALLOC_SANITIZE AND MSVC)
@@ -158,20 +156,57 @@ if(FASTALLOC_BUILD_TESTS)
     include(CTest)
     add_test(NAME fast_alloc_validate_tests COMMAND fast_alloc_tests)
 
-    # Audit test suite (54 gtest cases: functional, property, differential,
-    # concurrency, slab/OOM/fragmentation). Requires GTest, so it lives inside
-    # the FASTALLOC_BUILD_TESTS block.
+    # Audit test suite (functional, property, differential, concurrency and
+    # slab/OOM/fragmentation cases). Requires GTest, so it lives inside the
+    # FASTALLOC_BUILD_TESTS block.
     add_subdirectory(tests/audit)
 
+    # What the library asks the operating system for (tests/test_file_access.cpp):
+    # the library's sources are linked with --wrap on the file entry calls, so
+    # the tests can count the files the library opens and answer any request
+    # for /proc/cpuinfo with a text of their own (what a host reports about
+    # its paging capability must not change where a wild pointer is judged).
+    # That needs a GNU-style linker, so the target exists on Linux only; it
+    # links the sources directly, and the options of the moment (debug
+    # instrumentation, the Windows VA emulation, sanitizers, the new/delete
+    # override) apply to it unchanged.
+    set(FASTALLOC_LINK_WRAPPED_TEST_TARGETS "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
+        add_executable(fast_alloc_file_access_tests
+            tests/test_file_access.cpp
+            src/fast_alloc.cpp
+            src/slab.cpp
+            src/tls_cache.cpp
+            src/global_heap.cpp
+            src/os_memory.cpp
+            src/debug_aid.cpp
+        )
+        target_compile_options(fast_alloc_file_access_tests PRIVATE ${WARNING_FLAGS})
+        target_include_directories(fast_alloc_file_access_tests PRIVATE include src)
+        target_link_libraries(fast_alloc_file_access_tests
+            PRIVATE GTest::gtest Threads::Threads)
+        target_link_options(fast_alloc_file_access_tests PRIVATE
+            "LINKER:--wrap=fopen,--wrap=open,--wrap=openat")
+        fastalloc_stage_asan_runtime(fast_alloc_file_access_tests)
+        add_test(NAME fast_alloc_file_access_tests COMMAND fast_alloc_file_access_tests)
+        list(APPEND FASTALLOC_LINK_WRAPPED_TEST_TARGETS fast_alloc_file_access_tests)
+    endif()
+
     # ---------------------------------------------------------------------------
-    # Adversarial audit probe programs (scripts/): standalone test harnesses
-    # and verification sweeps (realloc overflow, env-var wrap, stats drift,
-    # plus clean-target batteries).
-    # Each probe exits non-zero on test failure, registered as its own ctest
-    # entry and run in every CI job that invokes ctest with tests enabled.
-    # POSIX-only: the fresh-process env probes use setenv/fork/exec semantics;
-    # the equivalent Windows coverage lives in the gtest suite
-    # (tests/test_env_tunables.cpp skips with a justified reason there).
+    # Probe programs (scripts/): standalone executables, one narrow question
+    # each, that end with exit code 0 when the answer is as contracted and
+    # 2 when it is not. Each is registered as its own ctest entry, so every
+    # CI job that runs ctest executes them; a few run more than once, with
+    # command-line arguments that change the conditions under test.
+    # They cover what a unit test inside one process cannot: sizes at the
+    # edge of what an allocation can represent, statistics that balance
+    # under threads, and page-cache limits read from the environment in a
+    # fresh process.
+    # POSIX only (the environment probes set the variable with setenv and
+    # read it back in a fresh process). On Windows none of them is built or
+    # registered, and the two environment tests of the gtest suite report a
+    # justified skip there; the page cache itself is exercised on every
+    # platform by LargeAllocTest.PageCachePurgeReleasesMemory.
     # ---------------------------------------------------------------------------
     set(FASTALLOC_PROBE_SOURCES
         scripts/probe_realloc_overflow.cpp
@@ -194,18 +229,26 @@ if(FASTALLOC_BUILD_TESTS)
             target_compile_options("${probe_target}" PRIVATE ${WARNING_FLAGS})
             target_link_libraries("${probe_target}" PRIVATE fast_alloc Threads::Threads)
             if(probe_name STREQUAL "probe_env_overflow")
-                # Default-arg control run plus wrap values that test the
-                # retention cap — the probe re-setenvs itself, so each value
-                # needs its own fresh process.
+                # FASTALLOC_PAGE_CACHE_MB is read once per process, so each
+                # value needs its own: the control run without the variable,
+                # then four values the parser must reject: 2^44 and 2^48,
+                # whose byte products wrap to zero; 2^44 + 1, whose byte
+                # product wraps to a small number; and one above the accepted
+                # range.
                 add_test(NAME "${probe_target}" COMMAND "${probe_target}")
                 add_test(NAME "${probe_target}_wrap2p44"
                          COMMAND "${probe_target}" "17592186044416")
+                add_test(NAME "${probe_target}_wrap2p44p1"
+                         COMMAND "${probe_target}" "17592186044417")
                 add_test(NAME "${probe_target}_wrap2p48"
                          COMMAND "${probe_target}" "281474976710656")
+                add_test(NAME "${probe_target}_above2p40"
+                         COMMAND "${probe_target}" "1099511627777")
             elseif(probe_name STREQUAL "probe_split_cap")
-                # Retention-cap enforcement under splits; also runs with a
-                # small (4 MB) and large (256 MB) FASTALLOC_PAGE_CACHE_MB so
-                # both admission directions are exercised in fresh processes.
+                # The limit is read once per process. 4 MB is small enough
+                # for the probe's splits to reach it; 256 MB is never
+                # reached and shows that a large accepted value leaves the
+                # cache and the purge working.
                 add_test(NAME "${probe_target}" COMMAND "${probe_target}")
                 add_test(NAME "${probe_target}_mb4"
                          COMMAND "${probe_target}" "4")
@@ -218,13 +261,14 @@ if(FASTALLOC_BUILD_TESTS)
         endforeach()
     endif()
 
-    # Umbrella for every binary ctest may invoke (both gtest suites plus all
-    # probes). CI jobs that build explicit targets instead of `all` MUST build
-    # this: ctest runs every registered test, and a registered test whose
-    # binary was not built shows up as "Not Run" and fails the job (exactly
-    # what bit the va-emulation job when it listed only the two suites).
+    # Umbrella for every binary ctest may invoke (the gtest suites, the probes
+    # and, on Linux, the file-access tests). CI jobs that build explicit
+    # targets instead of `all` MUST build this: ctest runs every registered
+    # test, and a registered test whose binary was not built shows up as
+    # "Not Run" and fails the job.
     add_custom_target(fast_alloc_test_binaries
         DEPENDS fast_alloc_tests fast_alloc_audit_tests ${FASTALLOC_PROBE_TARGETS}
+                ${FASTALLOC_LINK_WRAPPED_TEST_TARGETS}
         COMMENT "Building every ctest-invoked binary"
     )
 
@@ -330,17 +374,19 @@ endif()
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT lto_supported)
+# LTO is incompatible with sanitizers in many toolchains. The library and the
+# benchmark binaries get it; the test binaries do not, so that the
+# instrumented paths stay easy to debug. The benchmark binaries are listed
+# one by one and the list has to be complete: a library built this way is
+# stored as intermediate code, which a link without LTO cannot always read
+# (Clang rejects the archive).
 if(lto_supported AND NOT FASTALLOC_SANITIZE)
     set_property(TARGET fast_alloc PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    if(FASTALLOC_BUILD_TESTS)
-        # Death tests (fork) + LTO is fine, but keep tests non-LTO for
-        # maximum debuggability of the instrumented paths.
-        # set_property(TARGET fast_alloc_tests PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    endif()
     if(FASTALLOC_BUILD_BENCHMARKS)
         set_property(TARGET fast_alloc_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET fast_alloc_bench_extended PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET fast_alloc_bench_memory PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET bench_suite PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        set_property(TARGET fast_alloc_bench_audit PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     endif()
 endif()

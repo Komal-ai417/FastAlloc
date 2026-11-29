@@ -1,9 +1,13 @@
-// Adversarial probe: stats balance across aligned free path (T8).
-// fast_aligned_alloc stores raw in stash; fast_free recurses to
-// fast_free(raw) which counts UsableSize(class) free bytes. The ALLOC
-// was counted by fast_malloc(raw_size) as UsableSize(class of raw_size).
-// Same class -> balanced. Probe: alloc/free stats equality across many
-// aligned allocations + verify current_live_bytes returns to baseline.
+// Probe: what the allocator reports about live memory is the truth before
+// and after a mixed battery.
+//
+// Every allocation and every free counts the same quantity, the usable size
+// of its block, on both sides, whatever entry point was used: an
+// over-aligned block is returned through the raw block it was carved from,
+// a large block through its header, a reallocated block once at its old
+// size and once at its new one. After aligned, plain and reallocated blocks
+// have all been returned, the live block and byte counts are back at their
+// starting values.
 #include <cstdio>
 #include <cstdint>
 #include <initializer_list>
@@ -17,7 +21,7 @@ int main() {
     for (int i = 0; i < 64; ++i) warm[i] = fast_malloc(1000);
     for (int i = 0; i < 64; ++i) fast_free(warm[i]);
 
-    FastAllocStats a = fast_alloc_stats();
+    const FastAllocStats a = fast_alloc_stats();
 
     // Aligned allocations across all alignments and sizes.
     for (size_t align = 32; align <= 4096; align <<= 1) {
@@ -40,26 +44,21 @@ int main() {
         fast_free(p);
     }
 
-    FastAllocStats b = fast_alloc_stats();
+    const FastAllocStats b = fast_alloc_stats();
     std::printf("small_allocs delta=%zu small_frees delta=%zu\n",
                 b.small_allocs - a.small_allocs, b.small_frees - a.small_frees);
     std::printf("large_allocs delta=%zu large_frees delta=%zu\n",
                 b.large_allocs - a.large_allocs, b.large_frees - a.large_frees);
     std::printf("live_blocks before=%zu after=%zu\n",
                 a.current_live_blocks, b.current_live_blocks);
-    if (b.current_live_blocks != a.current_live_blocks) {
-        std::printf("IMBALANCE: live blocks leaked %zu\n",
-                    b.current_live_blocks - a.current_live_blocks);
-    }
     if (b.current_live_blocks != a.current_live_blocks ||
         b.current_live_bytes != a.current_live_bytes) {
-        std::printf("IMBALANCE: live bytes delta=%lld blocks delta=%lld\n",
-                static_cast<long long>(b.current_live_bytes) -
-                static_cast<long long>(a.current_live_bytes),
-                static_cast<long long>(b.current_live_blocks) -
-                static_cast<long long>(a.current_live_blocks));
-        std::printf("PROBE-FAILED\n");
-        return 2;  // Non-zero return indicates test failure
+        std::printf("PROBE-FAILED: live bytes delta=%lld blocks delta=%lld\n",
+                    static_cast<long long>(b.current_live_bytes) -
+                        static_cast<long long>(a.current_live_bytes),
+                    static_cast<long long>(b.current_live_blocks) -
+                        static_cast<long long>(a.current_live_blocks));
+        return 2;
     }
     std::printf("PROBE-DONE\n");
     return 0;

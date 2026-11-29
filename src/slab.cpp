@@ -2,10 +2,86 @@
 #include "fast_alloc_config.h"
 #include "debug_aid.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 
 namespace FastAlloc {
+
+#if !FASTALLOC_DEBUG_ENABLED
+std::atomic<uint32_t> state_stamp_key{0};
+
+namespace {
+
+// Spreads the few bits that differ between two processes over the whole word.
+uint64_t Mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+}  // namespace
+
+uint32_t MakeStateStampKey() {
+    // Nothing here is secret on its own: the clock, the placement of the
+    // data segment and of the stack and the address of the key itself can
+    // all be read by someone who can read memory. Taken together they deny a
+    // blind writer a value it could compute; the low bit is set so the key
+    // is never the value that means "not made yet".
+    int on_stack = 0;
+    uint64_t bits = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    bits = Mix(bits ^ reinterpret_cast<uintptr_t>(&state_stamp_key));
+    bits = Mix(bits ^ reinterpret_cast<uintptr_t>(&on_stack));
+    return static_cast<uint32_t>(bits >> 32) | 1u;
+}
+#endif
+
+void Slab::GiveUpFreeList(const char* reason) {
+    const void* node = free_list;
+    // Blocks not carved yet remain this slab's to hand out; the dropped
+    // list does not.
+    const std::size_t uncarved =
+        total_blocks > next_new ? total_blocks - next_new : 0;
+    const std::size_t dropped =
+        free_blocks > uncarved ? free_blocks - uncarved : 0;
+    free_list = nullptr;
+    free_blocks = uncarved;
+    ReportCorruptSlabFreeList(this, node, reason, dropped);
+}
+
+void ReportCorruptSlabFreeList(const Slab* slab, const void* node,
+                               const char* reason, std::size_t dropped) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[fastalloc-invariant] slab %p (class=%u, arena=%u): the "
+                     "head of its free list, %p, is not a free block of the "
+                     "slab (%s). The rest of that list is dropped; its %zu "
+                     "block(s) stay unused for the life of the slab, which "
+                     "keeps serving the blocks it still owns. Allocator state "
+                     "is protected.\n",
+                     static_cast<const void*>(slab), slab->class_idx,
+                     slab->arena_index, node, reason, dropped);
+        std::fflush(stderr);
+    }
+}
+
+void ReportForeignSlab(const char* where, const void* block, const void* slab,
+                       const char* reason) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[fastalloc-invariant] %s: the header of block %p names "
+                     "%p as its slab, but %s. The block is dropped and never "
+                     "handed out again. Allocator state is protected.\n",
+                     where, block, slab, reason);
+        std::fflush(stderr);
+    }
+}
 
 #if FASTALLOC_DEBUG_ENABLED
 void Slab::assert_fast(bool cond, const char* msg) {
@@ -48,9 +124,7 @@ Slab* Slab::Create(void* memory, std::size_t memory_size, std::size_t block_size
     slab->memory_size = memory_size;
     slab->arena_index = arena_index;
     slab->class_idx = static_cast<uint32_t>(SizeToClassIndex(block_size));
-#if FASTALLOC_DEBUG_ENABLED
     slab->magic = debug::SLAB_MAGIC;
-#endif
 
     // Determine the offset for user blocks perfectly aligned
     std::size_t offset = (sizeof(Slab) + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
