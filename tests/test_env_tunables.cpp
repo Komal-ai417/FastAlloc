@@ -9,14 +9,32 @@
 //   2. the running allocator (EnvTunablesTest): the limit is a
 //      function-local static captured at the FIRST page-cache interaction,
 //      so each value is probed in a fresh process (fork alone inherits the
-//      captured static; the child re-execs this binary). POSIX-only
-//      mechanism: fork/execv/readlink. On Windows these cases SKIP with a
-//      stated reason.
+//      captured static; the child re-execs this binary on POSIX, or spawns
+//      a fresh child process via CreateProcessA on Windows).
 // ============================================================================
 #include <gtest/gtest.h>
 #include "fast_alloc.h"
 #include "page_cache_limit.h"
 #include "test_hooks.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#if defined(_WIN32)
+#  if !defined(NOMINMAX)
+#    define NOMINMAX
+#  endif
+#  if !defined(WIN32_LEAN_AND_MEAN)
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 
 using namespace FastAlloc;
 
@@ -72,47 +90,34 @@ TEST(PageCacheLimitTextTest, ByteProductFitsTheNarrowSizeType) {
     EXPECT_EQ(detail::MaxSaneMb<std::uint64_t>(), 1048576ull);
 }
 
-#if !defined(_WIN32)
-
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <sys/wait.h>
-#include <unistd.h>
-
-// Helper mode: churn large spans of three sizes, more of each than the
-// thread cache and the page-cache bin of that size keep together, and give
-// all of them back. Under no limit three bins park 2 MB each, 6 MB in all.
-//
-// The parent states what the page cache may retain, in MB:
-//   FA_PROBE_MAX_MB  the upper bound (absent: the documented default, 64)
-//   FA_PROBE_MIN_MB  the lower bound (absent: none)
-// Exit 0 = the retained bytes lie within the bounds;
-//      2 = nothing is retained (the cache is disabled);
-//      3 = allocation failed;
-//      4 = more is retained than the upper bound allows;
-//      5 = less is retained than the lower bound requires.
 static int PageCacheProbeMain() {
+#if defined(_WIN32)
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const std::size_t page = static_cast<std::size_t>(si.dwPageSize);
+    if (page == 0) std::_Exit(3);
+#else
     const long page_l = sysconf(_SC_PAGESIZE);
-    if (page_l <= 0) _exit(3);
+    if (page_l <= 0) std::_Exit(3);
     const std::size_t page = static_cast<std::size_t>(page_l);
+#endif
     const std::size_t kPerBinBytes = 2u * 1024 * 1024;
     for (std::size_t pages : {16u, 32u, 64u}) {
         const std::size_t span = pages * page;
         const std::size_t count = 2 * (kPerBinBytes / span) + 4;
         void** hold = static_cast<void**>(std::malloc(count * sizeof(void*)));
-        if (!hold) _exit(3);
+        if (!hold) std::_Exit(3);
         for (std::size_t i = 0; i < count; ++i) {
             hold[i] = fast_malloc(span - 16);
-            if (!hold[i]) _exit(3);
+            if (!hold[i]) std::_Exit(3);
         }
         for (std::size_t i = 0; i < count; ++i) fast_free(hold[i]);
         std::free(hold);
     }
     const std::size_t cached = FastAllocTestPageCacheBytes();
 
-    const char* max_env = getenv("FA_PROBE_MAX_MB");
-    const char* min_env = getenv("FA_PROBE_MIN_MB");
+    const char* max_env = std::getenv("FA_PROBE_MAX_MB");
+    const char* min_env = std::getenv("FA_PROBE_MIN_MB");
     const std::size_t kMB = 1024 * 1024;
     const std::size_t max_bytes =
         (max_env ? static_cast<std::size_t>(std::strtoull(max_env, nullptr, 10)) : 64u) * kMB;
@@ -121,21 +126,22 @@ static int PageCacheProbeMain() {
 
     std::fprintf(stderr, "[fa-probe] cached=%zu allowed=%zu..%zu\n",
                  cached, min_bytes, max_bytes);
-    if (cached == 0) _exit(2);
-    if (cached > max_bytes) _exit(4);
-    if (cached < min_bytes) _exit(5);
-    _exit(0);
+    std::fflush(stderr);
+    if (cached == 0) std::_Exit(2);
+    if (cached > max_bytes) std::_Exit(4);
+    if (cached < min_bytes) std::_Exit(5);
+    std::_Exit(0);
 }
 
-// Pre-main dispatch: the parent fork+execs this same binary with
+// Pre-main dispatch: the parent spawns this same binary with
 // FA_PROBE_HELPER_MODE=1; this static initializer runs the probe and
-// _exit()s before gtest_main's main() starts. (The suite links
+// _Exit()s before gtest_main's main() starts. (The suite links
 // gtest_main, so argv interception is not available; the allocator's
 // lazy singletons are safe to use from a static initializer.)
 static const bool fa_probe_dispatch = [] {
-    const char* mode = getenv("FA_PROBE_HELPER_MODE");
+    const char* mode = std::getenv("FA_PROBE_HELPER_MODE");
     if (mode && mode[0] == '1') {
-        PageCacheProbeMain();  // noreturn (_exit)
+        PageCacheProbeMain();  // noreturn (std::_Exit)
     }
     return true;
 }();
@@ -156,6 +162,75 @@ const char* DescribeProbeExit(int rc) {
     }
 }
 
+#if defined(_WIN32)
+
+class ScopedWinEnvVar {
+public:
+    ScopedWinEnvVar(const char* name, const char* value) : name_(name) {
+        char buf[512];
+        const DWORD len = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+        if (len > 0 && len < sizeof(buf)) {
+            had_prev_ = true;
+            prev_.assign(buf, len);
+        } else if (len >= sizeof(buf)) {
+            std::string large(len, '\0');
+            const DWORD len2 = GetEnvironmentVariableA(name, &large[0], len);
+            if (len2 > 0 && len2 < len) {
+                had_prev_ = true;
+                prev_.assign(large.data(), len2);
+            }
+        }
+        SetEnvironmentVariableA(name, value);
+    }
+    ~ScopedWinEnvVar() {
+        SetEnvironmentVariableA(name_, had_prev_ ? prev_.c_str() : nullptr);
+    }
+    ScopedWinEnvVar(const ScopedWinEnvVar&) = delete;
+    ScopedWinEnvVar& operator=(const ScopedWinEnvVar&) = delete;
+private:
+    const char* name_;
+    bool had_prev_ = false;
+    std::string prev_;
+};
+
+int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
+    char exe_path[4096];
+    const DWORD n = GetModuleFileNameA(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path)));
+    if (n == 0 || n >= sizeof(exe_path)) return -1;
+
+    char cmd_line[4104];
+    std::snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", exe_path);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = FALSE;
+    {
+        // CreateProcessA copies the parent's PEB environment synchronously, so
+        // the RAII guards restore the parent's environment as soon as it returns.
+        ScopedWinEnvVar g_mode("FA_PROBE_HELPER_MODE", "1");
+        ScopedWinEnvVar g_val("FASTALLOC_PAGE_CACHE_MB", value);
+        ScopedWinEnvVar g_max("FA_PROBE_MAX_MB", max_mb);
+        ScopedWinEnvVar g_min("FA_PROBE_MIN_MB", min_mb);
+        ok = CreateProcessA(exe_path, cmd_line, nullptr, nullptr, TRUE, 0,
+                            nullptr, nullptr, &si, &pi);
+    }
+    if (!ok) return -1;
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = static_cast<DWORD>(-1);
+    if (wait_rc == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
+            exit_code = static_cast<DWORD>(-1);
+        }
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return static_cast<int>(exit_code);
+}
+
+#else  // !_WIN32
+
 // Runs this same binary in helper mode under a FASTALLOC_PAGE_CACHE_MB
 // setting (nullptr: the variable is unset) and the retention bounds the
 // parent expects; returns the child exit code (or -1).
@@ -174,12 +249,14 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
         if (max_mb) setenv("FA_PROBE_MAX_MB", max_mb, 1);
         if (min_mb) setenv("FA_PROBE_MIN_MB", min_mb, 1);
         execv(argv0, argv);
-        _exit(127);
+        std::_Exit(127);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+#endif  // _WIN32
 
 // Three bins park 6 MB when no limit cuts them short. A value that is not
 // accepted falls back to the documented 64 MB default, which lets all of
@@ -243,18 +320,3 @@ TEST(EnvTunablesTest, PageCacheMbAcceptedValuesAreTheLimit) {
                          << DescribeProbeExit(rc);
     }
 }
-
-#else  // _WIN32
-
-// The setting is read once per process, so each value has to be checked in
-// a fresh process. That needs fork/exec; the page cache itself is exercised
-// on every platform by LargeAllocTest.PageCachePurgeReleasesMemory.
-TEST(EnvTunablesTest, PageCacheMbRejectedValuesFallBackToTheDefault) {
-    GTEST_SKIP() << "each value needs a fresh process (fork/exec): POSIX-only";
-}
-
-TEST(EnvTunablesTest, PageCacheMbAcceptedValuesAreTheLimit) {
-    GTEST_SKIP() << "see PageCacheMbRejectedValuesFallBackToTheDefault";
-}
-
-#endif  // !_WIN32
