@@ -234,17 +234,11 @@ jobs:
                         -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
                         -property installationPath
           Write-Host "VS installation: $vsRoot"
-          $dll = Get-ChildItem -Path "$vsRoot\VC\Tools\MSVC" -Recurse `
-                        -Filter clang_rt.asan_dynamic-x86_64.dll `
-                        -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FullName -match 'Hostx64\\x64' } |
-                 Select-Object -First 1
-          if ($dll) {
-            Copy-Item $dll.FullName build\Release -Force
-            Write-Host "staged ASan runtime: $($dll.FullName)"
-          } else {
-            Write-Host "WARN: clang_rt.asan_dynamic-x86_64.dll not found under $vsRoot\VC\Tools\MSVC"
+          $dll = 'build\Release\clang_rt.asan_dynamic-x86_64.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw "CMake did not stage the MSVC ASan runtime at $dll"
           }
+          Write-Host "Using CMake-staged ASan runtime: $((Get-Item -LiteralPath $dll).VersionInfo.FileVersion)"
           $llvm = Join-Path $vsRoot 'VC\Tools\Llvm\x64\bin'
           if (Test-Path (Join-Path $llvm 'llvm-symbolizer.exe')) {
             Add-Content $env:GITHUB_ENV "PATH=$llvm;$env:PATH"
