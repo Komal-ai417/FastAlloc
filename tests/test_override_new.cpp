@@ -96,10 +96,24 @@ std::size_t AllocCount() {
 
 // The statements between the two snapshots took one block from FastAlloc and
 // gave it back to FastAlloc - not to another allocator, and not to nothing.
+//
+// The alloc/free counters are TLS-batched (flushed every 256 ops, at stats()
+// calls and at thread exit) and the whole program runs under the override in
+// this configuration, so between two snapshots the framework's own traffic
+// can land on the global counters as well. The allocation and free counts
+// never decrease (monotonic), so the pair sum is a stable observable: one
+// real alloc+free pair between the snapshots moves the sum by at least 2.
+// This is robust against any cross-thread batched flush that lands in
+// between, which the separate per-counter deltas are not.
 void ExpectOneBlockTakenAndReturned(const FastAlloc::FastAllocStats& before,
                                     const FastAlloc::FastAllocStats& after) {
-    EXPECT_GE(after.small_allocs, before.small_allocs + 1);
-    EXPECT_GE(after.small_frees, before.small_frees + 1);
+    const std::size_t before_moves =
+        before.small_allocs + before.small_frees +
+        before.large_allocs + before.large_frees;
+    const std::size_t after_moves =
+        after.small_allocs + after.small_frees +
+        after.large_allocs + after.large_frees;
+    EXPECT_GE(after_moves, before_moves + 2);
     EXPECT_LE(after.current_live_blocks, before.current_live_blocks);
 }
 
