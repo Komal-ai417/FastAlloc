@@ -479,8 +479,8 @@ inline bool BlockSlabUsable(const FreeBlock* node, const char* where) {
     ReportViolation(info);
 #else
     ReportForeignSlab(where, node, node->slab, problem);
-#endif
     return false;
+#endif
 }
 
 } // namespace
