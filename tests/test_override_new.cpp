@@ -40,6 +40,10 @@ struct alignas(32) WideElem {
 // the new-expression. For a nothrow aligned new those are the nothrow
 // aligned delete forms. The destructor is non-trivial, so arrays of this
 // type carry an element count in front of the elements.
+// An allocation whose result is never used can be removed by the optimizer
+// together with its delete. A volatile store of the pointer keeps it real.
+void* volatile Published = nullptr;
+
 struct ConstructionAborted { int index; };
 
 struct alignas(64) Tracked {
@@ -62,7 +66,10 @@ const int Tracked::kThrowsAt;
 
 Tracked::Tracked() {
     const int value = next_value++;
-    if (value == kThrowsAt) throw ConstructionAborted{value};
+    if (value == kThrowsAt) {
+        Published = this;
+        throw ConstructionAborted{value};
+    }
     std::memset(payload, static_cast<unsigned char>(0x40 + value), sizeof(payload));
     ++live;
 }
@@ -77,10 +84,6 @@ void CountingNewHandler() { ++NewHandlerCalls; }
 void GivingUpNewHandler() {
     if (++NewHandlerCalls >= 3) throw std::bad_alloc();
 }
-
-// An allocation whose result is never used can be removed by the optimizer
-// together with its delete. A volatile store of the pointer keeps it real.
-void* volatile Published = nullptr;
 
 // FastAllocStats is flushed when fast_alloc_stats() is called, so a
 // before/after delta of alloc counters on this thread is meaningful.

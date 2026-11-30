@@ -257,7 +257,32 @@ jobs:
         # --repeat until-fail:3 requires three consecutive green runs of the
         # suite so a transient/image-drift failure is not waved through as
         # green, while a deterministic failure still stops at the first one.
-        run: ctest --test-dir build --build-config Release --output-on-failure -V --repeat until-fail:3 --timeout 1800
+        shell: pwsh
+        run: |
+          $watch = Start-Job {
+            $cdb = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
+            if (-not (Test-Path $cdb)) { return }
+            while ($true) {
+              $test = Get-Process -Name fast_alloc_tests -ErrorAction SilentlyContinue |
+                      Where-Object { $_.StartTime -lt (Get-Date).AddMinutes(-25) } |
+                      Select-Object -First 1
+              if ($test) {
+                Write-Output "Validation process $($test.Id) exceeded 25 minutes"
+                & $cdb -pv -p $test.Id -c '~* kb; q'
+                return
+              }
+              Start-Sleep -Seconds 15
+            }
+          }
+          try {
+            ctest --test-dir build --build-config Release --output-on-failure -V --repeat until-fail:3 --timeout 1800
+            $status = $LASTEXITCODE
+          } finally {
+            Stop-Job $watch
+            Receive-Job $watch -ErrorAction Continue
+            Remove-Job $watch
+          }
+          exit $status
         env:
           # allocator_may_return_null=1: the tests probe libc's "overflow
           # fails cleanly" contract; the sanitizer runtime has to behave
@@ -306,7 +331,7 @@ jobs:
           $exe = Join-Path $PWD "build\Release\fast_alloc_tests.exe"
           $p = Start-Process -FilePath $cdb -PassThru -NoNewWindow `
                 -RedirectStandardOutput $out `
-                -ArgumentList '-g','-G','-lines','-c','g; .lastevent; k 50; q', "$exe"
+                -ArgumentList "-G -lines -c `"g; .lastevent; k 50; q`" `"$exe`""
           # WaitForExit(ms) returns $true iff the process exited on its own.
           if (-not $p.WaitForExit(900000)) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
