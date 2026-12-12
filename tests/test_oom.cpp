@@ -213,3 +213,21 @@ TEST(OomTest, ReallocFailureReportsErrnoAndKeepsTheBlock) {
     fast_free(grown);
     fast_free(aligned);
 }
+
+// calloc of a large block takes the same slow path as malloc: the armed
+// countdown is spent on it once, and a later calloc is served again and
+// hands out zeroed memory.
+TEST(OomTest, CallocReturnsNullUnderOom) {
+    PurgeAll();
+    FastAllocTestSetOOMCountdown(1);
+    EXPECT_EQ(fast_calloc(64 * 1024, 16), nullptr);
+    EXPECT_EQ(FastAllocTestGetOOMCountdown(), 0);
+    FastAllocTestSetOOMCountdown(0);
+
+    unsigned char* q = static_cast<unsigned char*>(fast_calloc(64 * 1024, 16));
+    ASSERT_NE(q, nullptr);
+    for (std::size_t i = 0; i < 64 * 1024 * 16; ++i) {
+        ASSERT_EQ(q[i], 0) << "calloc handed out dirty memory at " << i;
+    }
+    fast_free(q);
+}

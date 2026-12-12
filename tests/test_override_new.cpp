@@ -21,8 +21,18 @@
 #ifdef FAST_ALLOC_OVERRIDE_NEW
 
 #include <new>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -386,6 +396,216 @@ TEST(OverrideNew, StringAndChurnUnderOverride) {
     for (int i = 0; i < 1000; ++i) {
         ASSERT_EQ(words[i], "fastalloc-override-" + std::to_string(i));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The standard library at work on top of the replacement: growth and
+// shrinking, node-based containers, buffers that cross threads, and blocks
+// of every size from empty to several megabytes.
+// ---------------------------------------------------------------------------
+
+TEST(OverrideNew, VecGrowthAndDataIntegrity) {
+    // A vector that grows one element at a time from a small capacity takes
+    // a bigger block at every step, moves the elements over and gives the
+    // old block back. Shrinking hands the surplus back as well.
+    std::vector<std::uint64_t> v;
+    v.reserve(16);
+    for (std::uint64_t i = 0; i < 100000; ++i) v.push_back(i);
+    ASSERT_EQ(v.size(), 100000u);
+    for (std::size_t i = 0; i < v.size(); ++i) ASSERT_EQ(v[i], i) << "element " << i;
+
+    v.resize(50000);
+    v.shrink_to_fit();
+    ASSERT_EQ(v.size(), 50000u);
+    for (std::size_t i = 0; i < v.size(); ++i) ASSERT_EQ(v[i], i) << "element " << i;
+}
+
+TEST(OverrideNew, HashmapAndCollections) {
+    // Node-based containers: every element is a block of its own, the hash
+    // table is another one and the nodes of the ordered map a third kind.
+    std::unordered_map<std::uint64_t, std::vector<unsigned char>> table;
+    for (std::uint64_t i = 0; i < 1000; ++i) {
+        table[i].assign(static_cast<std::size_t>(i % 300),
+                        static_cast<unsigned char>(i & 0xFF));
+    }
+    ASSERT_EQ(table.size(), 1000u);
+    for (const auto& entry : table) {
+        ASSERT_EQ(entry.second.size(), entry.first % 300) << "key " << entry.first;
+        for (unsigned char byte : entry.second) {
+            ASSERT_EQ(byte, static_cast<unsigned char>(entry.first & 0xFF))
+                << "key " << entry.first;
+        }
+    }
+
+    std::map<std::uint64_t, std::uint64_t> sorted;
+    for (std::uint64_t i = 0; i < 1000; ++i) {
+        sorted.emplace(i, i * 0x9E3779B97F4A7C15ull);
+    }
+    ASSERT_EQ(sorted.size(), 1000u);
+    std::uint64_t key = 0;
+    for (const auto& entry : sorted) {
+        ASSERT_EQ(entry.first, key);
+        ASSERT_EQ(entry.second, key * 0x9E3779B97F4A7C15ull);
+        ++key;
+    }
+
+    // A deque hands out blocks of a fixed size: enough pushes to fill many
+    // of them, with every third element taken out at the front again.
+    std::deque<std::uint64_t> queue;
+    for (std::uint64_t i = 0; i < 10000; ++i) {
+        queue.push_back(i);
+        if (i % 3 == 0) queue.pop_front();
+    }
+    ASSERT_EQ(queue.size(), 6666u);
+    std::uint64_t expected = 3334;
+    for (std::uint64_t value : queue) {
+        ASSERT_EQ(value, expected++);
+    }
+}
+
+TEST(OverrideNew, ChannelsAndThreads) {
+    // Four producer threads build buffers from a shared pattern and put them
+    // on a queue; the main thread takes them all off again. The buffer of
+    // every message was allocated in another thread, and it is freed on this
+    // one; the queue and its nodes are blocks of the replacement as well.
+    const std::vector<unsigned char> pattern(128, 0x11);
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 2000;
+
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<std::vector<unsigned char>> queue;
+    std::atomic<int> producers_done{0};
+
+    auto producer = [&] {
+        for (int i = 0; i < kPerProducer; ++i) {
+            std::vector<unsigned char> message;
+            message.reserve(static_cast<std::size_t>(i % 512));
+            message.insert(message.end(), pattern.begin(), pattern.end());
+            message.push_back(static_cast<unsigned char>(i));
+            {
+                std::lock_guard<std::mutex> lock(m);
+                queue.push_back(std::move(message));
+            }
+            cv.notify_one();
+        }
+        producers_done.fetch_add(1, std::memory_order_release);
+        cv.notify_all();
+    };
+
+    std::vector<std::thread> producers;
+    for (int t = 0; t < kProducers; ++t) producers.emplace_back(producer);
+
+    std::size_t received = 0;
+    for (;;) {
+        std::vector<unsigned char> message;
+        {
+            std::unique_lock<std::mutex> lock(m);
+            cv.wait(lock, [&] {
+                return !queue.empty() ||
+                       producers_done.load(std::memory_order_acquire) == kProducers;
+            });
+            if (queue.empty()) break;
+            message = std::move(queue.back());
+            queue.pop_back();
+        }
+        ++received;
+        ASSERT_EQ(message.size(), 129u);
+        for (std::size_t k = 0; k < 128; ++k) {
+            ASSERT_EQ(message[k], 0x11) << "message " << received << " byte " << k;
+        }
+    }
+    for (std::thread& t : producers) t.join();
+
+    EXPECT_EQ(received, static_cast<std::size_t>(kProducers) * kPerProducer);
+    EXPECT_TRUE(queue.empty());
+}
+
+TEST(OverrideNew, ZeroSizedAndOddSizes) {
+    // An empty array, the smallest requests there are, and a string short
+    // enough to be kept inside the string object itself.
+    // The allocation function is called directly: a new-expression of zero
+    // elements is something the compiler is allowed to take away.
+    void* empty = ::operator new[](0);
+    ASSERT_NE(empty, nullptr);
+    ::operator delete[](empty);
+
+    for (std::size_t n : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{7},
+                          std::size_t{15}, std::size_t{16}, std::size_t{17}, std::size_t{33}}) {
+        char* p = new char[n];
+        ASSERT_NE(p, nullptr) << "n=" << n;
+        std::memset(p, static_cast<int>(n), n);
+        for (std::size_t i = 0; i < n; ++i) ASSERT_EQ(p[i], static_cast<char>(n));
+        delete[] p;
+    }
+
+    std::string hello = "hello";
+    EXPECT_EQ(hello, "hello");
+    std::vector<char> one(1, 'x');
+    ASSERT_EQ(one.size(), 1u);
+    EXPECT_EQ(one[0], 'x');
+}
+
+TEST(OverrideNew, LeakAndReclaim) {
+    // An array that outlives the scope it was taken in, and is given back by
+    // hand later: nothing may reuse it while it is still unreferenced.
+    std::uint64_t* leaked = nullptr;
+    {
+        std::uint64_t* p = new std::uint64_t[4096];
+        ASSERT_NE(p, nullptr);
+        for (std::size_t i = 0; i < 4096; ++i) p[i] = 0xAB;
+        leaked = p;
+    }
+    // Blocks of the same size come and go in between.
+    for (int round = 0; round < 8; ++round) {
+        std::vector<std::uint64_t> churn(4096, 0xCD);
+        for (std::uint64_t value : churn) ASSERT_EQ(value, 0xCDu);
+    }
+    for (std::size_t i = 0; i < 4096; ++i) ASSERT_EQ(leaked[i], 0xABu) << "element " << i;
+    delete[] leaked;
+
+    auto* again = new std::uint64_t(42);
+    ASSERT_NE(again, nullptr);
+    EXPECT_EQ(*again, 42u);
+    delete again;
+}
+
+TEST(OverrideNew, LargeAllocationsViaStd) {
+    // A vector of several megabytes is one large span, and growing it moves
+    // that span.
+    constexpr std::size_t kEightMiB = 8u * 1024 * 1024;
+    std::vector<unsigned char> big(kEightMiB, 0);
+    ASSERT_EQ(big.size(), kEightMiB);
+    big[0] = 1;
+    big[kEightMiB - 1] = 2;
+
+    big.insert(big.end(), 1024, 3);
+    ASSERT_EQ(big.size(), kEightMiB + 1024);
+    EXPECT_EQ(big[0], 1);
+    EXPECT_EQ(big[kEightMiB - 1], 2);
+    EXPECT_EQ(big[kEightMiB], 3);
+    EXPECT_EQ(big.back(), 3);
+}
+
+TEST(OverrideNew, StdlibSmokeAfterEverything) {
+    // The pieces of the standard library a program leans on all the time,
+    // once the churn above is over: a mutex, the clock and a path.
+    std::mutex m;
+    {
+        std::lock_guard<std::mutex> lock(m);
+    }
+
+    const auto now = std::chrono::system_clock::now();
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+        now.time_since_epoch()).count();
+    const std::string stamped = std::to_string(seconds);
+    EXPECT_FALSE(stamped.empty());
+    EXPECT_EQ(stamped.find_first_not_of("0123456789"), std::string::npos);
+
+    std::error_code ec;
+    const std::string temporary = std::filesystem::temp_directory_path(ec).string();
+    EXPECT_FALSE(ec) << ec.message();
+    EXPECT_FALSE(temporary.empty());
 }
 
 #endif // FAST_ALLOC_OVERRIDE_NEW

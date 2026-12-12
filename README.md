@@ -10,7 +10,7 @@
 
 <br>
 
-**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 88 cases in Release and 107 under `FASTALLOC_DEBUG` (plus 11 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, and a one-command cross-allocator benchmark verdict tool.
+**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 122 cases in Release and 143 under `FASTALLOC_DEBUG` (plus 18 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, and a one-command cross-allocator benchmark verdict tool.
 
 ---
 
@@ -227,14 +227,14 @@ This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) 
 
 | Configuration | Tests | Status |
 | :--- | :--- | :--- |
-| Linux Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 88 | all pass, zero warnings |
-| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 107 (incl. death tests; 1 debug-only skip by design) | all pass |
-| Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 88 + 11 override cases | all pass |
-| Linux AddressSanitizer + UBSan | 88 | zero memory errors |
-| Linux ThreadSanitizer | 88 | **zero data races** |
-| Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 88 | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
+| Linux Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 122 | all pass, zero warnings |
+| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 143 (incl. death tests; 5 debug-only skips by design) | all pass |
+| Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 122 + 18 override cases | all pass |
+| Linux AddressSanitizer + UBSan | 122 | zero memory errors |
+| Linux ThreadSanitizer | 122 (1 skipped: open race report in `ConcurrencyTest.ReallocFromMultipleThreads`, see `docs/qa_report.md` §3) | **zero data races** in the rest of the suite |
+| Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 122 | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
 | Linux audit probes (`scripts/`, 16 ctest entries; filter with `ctest -R fast_alloc_probe`) | 16 | all pass (run by every POSIX ctest job: the Linux rows of build-test, sanitizers, Windows-VA emulation) |
-| Windows/MSVC Release and MSVC ASan | 88 (2 POSIX-only runtime skips) | run by CI on every push (`windows-latest`); see `docs/qa_report.md` §4 |
+| Windows/MSVC Release and MSVC ASan | 122 expected (2 POSIX-only runtime skips) | run by CI on every push (`windows-latest`); not run locally for the current tree, see `docs/qa_report.md` §4 |
 | Windows/MinGW UCRT64 Release | not exercised by CI | last local run: `ApiTest.ReallocFailurePreservesOriginal` fails (OOM injection path differs — VirtualAlloc); the rest pass |
 | Windows/MinGW UCRT64 audit suite | not exercised by CI | last local run: `AuditSlab.EmptySlabReturnedToOs` fails (`/proc/self/status` unavailable on Windows) |
 | Benchmark checksums (132 suite cells + 92 gbench configs) | — | zero failures |

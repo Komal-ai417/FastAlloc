@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include "fast_alloc.h"
 #include "fast_alloc_config.h"
+#include "test_slab_helpers.h"
 
 #include <cstring>
 #include <cstdint>
@@ -123,4 +124,60 @@ TEST(AlignedTest, MixedAlignedAndRegular) {
     void* e = fast_malloc(100);
     ASSERT_NE(e, nullptr);
     fast_free(e);
+}
+
+TEST(AlignedTest, ReallocGrowAcrossClassesPreservesAlignmentAndData) {
+    // A small over-aligned block grown into a large one. The raw block that
+    // carries the aligned address cannot hold the new size, so the block has
+    // to move: the copy must carry the live bytes over and the new block
+    // must still honour the requested alignment.
+    constexpr std::size_t kAlign = 512;
+    unsigned char* p = static_cast<unsigned char*>(fast_aligned_alloc(kAlign, 64));
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % kAlign, 0u);
+    for (std::size_t i = 0; i < 64; ++i) p[i] = static_cast<unsigned char>(0x40 + i);
+
+    p = static_cast<unsigned char*>(fast_realloc(p, 1u << 20));
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % kAlign, 0u)
+        << "the moved block lost its alignment";
+    for (std::size_t i = 0; i < 64; ++i) {
+        ASSERT_EQ(p[i], static_cast<unsigned char>(0x40 + i)) << "byte " << i;
+    }
+
+    // The whole new image is ordinary usable memory.
+    std::memset(p, 0x5A, 1u << 20);
+    EXPECT_EQ(p[0], 0x5A);
+    EXPECT_EQ(p[(1u << 20) - 1], 0x5A);
+    fast_free(p);
+}
+
+TEST(AlignedTest, AlignedAllocStatsMove) {
+    // Three over-aligned blocks of 100 bytes. Each is one small allocation
+    // (of the raw block that carries the aligned address) and one small
+    // free. The bookkeeping lives on the C library heap, so the allocator
+    // sees exactly these three allocations and nothing else.
+    fastalloc_test::OwnedBlocks blocks;
+    const FastAllocStats before = fast_alloc_stats();
+    for (std::size_t alignment : {32u, 64u, 4096u}) {
+        void* p = fast_aligned_alloc(alignment, 100);
+        ASSERT_NE(p, nullptr) << "alignment " << alignment;
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % alignment, 0u);
+        std::memset(p, 0x31, 100);
+        blocks.push_back(p);
+    }
+    const FastAllocStats mid = fast_alloc_stats();
+    EXPECT_EQ(mid.small_allocs - before.small_allocs, std::size_t{3});
+    EXPECT_EQ(mid.large_allocs, before.large_allocs);
+    EXPECT_EQ(mid.small_frees, before.small_frees);
+
+    for (void* p : blocks) {
+        ASSERT_EQ(static_cast<unsigned char*>(p)[99], 0x31);
+        fast_free(p);
+    }
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.small_allocs, mid.small_allocs);
+    EXPECT_EQ(after.small_frees - before.small_frees, std::size_t{3});
+    EXPECT_EQ(after.large_frees, before.large_frees);
+    EXPECT_EQ(after.current_live_blocks, before.current_live_blocks);
 }

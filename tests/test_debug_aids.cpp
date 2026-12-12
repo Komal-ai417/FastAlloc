@@ -72,6 +72,16 @@ TEST(DebugAidsDeathTest, InvalidFreeStackPointerIsDetected) {
     }, "not live|stack-buffer|FATAL");
 }
 
+// The same address check stands in front of realloc: a stack object is not a
+// block, whatever size is asked for.
+TEST(DebugAidsDeathTest, InvalidReallocStackPointerIsDetected) {
+    EXPECT_DEATH({
+        alignas(16) int stack_var = 0;
+        void* r = fast_realloc(&stack_var, 128);
+        (void)r;
+    }, "INVALID FREE|not live|stack-buffer|FATAL");
+}
+
 // The lowest address a mapping can have, mapped nowhere in practice: aligned,
 // and inside the range where the program's objects live, so it is told apart
 // from garbage only by the memory the allocator holds.
@@ -265,6 +275,37 @@ TEST(DebugAidsTest, LeakRegistryTracksLiveBlocks) {
     EXPECT_EQ(after.current_live_bytes, before.current_live_bytes);
 }
 
+// The registry itself, read directly: a small block and a large span are
+// both entered at the size that was asked for, and both leave again when
+// they are returned. In a debug build the live counters of fast_alloc_stats()
+// are these numbers.
+TEST(DebugAidsTest, RegistryTracksSmallAndLargeBlocks) {
+    AllocRegistry& registry = AllocRegistry::GetInstance();
+    const std::size_t count0 = registry.live_count();
+    const std::size_t bytes0 = registry.live_bytes();
+    EXPECT_EQ(fast_alloc_stats().current_live_blocks, count0);
+    EXPECT_EQ(fast_alloc_stats().current_live_bytes, bytes0);
+
+    void* small = fast_malloc(100);
+    ASSERT_NE(small, nullptr);
+    EXPECT_EQ(registry.live_count(), count0 + 1);
+    EXPECT_EQ(registry.live_bytes(), bytes0 + 100);
+
+    void* large = fast_malloc(64 * 1024);
+    ASSERT_NE(large, nullptr);
+    EXPECT_EQ(registry.live_count(), count0 + 2);
+    EXPECT_EQ(registry.live_bytes(), bytes0 + 100 + 64 * 1024);
+    EXPECT_EQ(fast_alloc_stats().current_live_bytes, bytes0 + 100 + 64 * 1024);
+
+    fast_free(small);
+    EXPECT_EQ(registry.live_count(), count0 + 1);
+    EXPECT_EQ(registry.live_bytes(), bytes0 + 64 * 1024);
+
+    fast_free(large);
+    EXPECT_EQ(registry.live_count(), count0);
+    EXPECT_EQ(registry.live_bytes(), bytes0);
+}
+
 TEST(DebugAidsTest, StatsReportPeak) {
     void* a = fast_malloc(1024);
     ASSERT_NE(a, nullptr);
@@ -338,6 +379,39 @@ TEST(DebugAidsTest, DumpLeaksDoesNotCrash) {
     fast_free(p);
     fast_alloc_dump_leaks(); // clean
     SUCCEED();
+}
+
+// The release-mode companion of the corrupt-header death tests. Without the
+// registry a header that names no slab cannot be sorted out with certainty,
+// so the block is dropped: nothing is freed through it and nothing is
+// counted, the block stays leaked and the allocator keeps serving.
+TEST(DebugAidsTest, CorruptedBlockIsDroppedAndAllocatorSurvives) {
+#if FASTALLOC_DEBUG_ENABLED
+    GTEST_SKIP() << "a debug build reports the destroyed header and stops (see the death tests)";
+#else
+    const FastAllocStats before = fast_alloc_stats();
+    unsigned char* p = static_cast<unsigned char*>(fast_malloc(64));
+    ASSERT_NE(p, nullptr);
+    std::memset(p, 0x5A, 64);
+
+    // The header's slab pointer sits 16 bytes in front of the user area.
+    void* const no_slab = reinterpret_cast<void*>(0x123456789ABCDEF0ull);
+    std::memcpy(p - USER_OFFSET, &no_slab, sizeof(no_slab));
+    fast_free(p);
+
+    // Nothing was returned: the block is still counted as live.
+    EXPECT_EQ(fast_alloc_stats().current_live_blocks, before.current_live_blocks + 1);
+
+    // The allocator stays serviceable, and the block it hands out now is not
+    // the one whose header was destroyed.
+    unsigned char* q = static_cast<unsigned char*>(fast_malloc(64));
+    ASSERT_NE(q, nullptr);
+    EXPECT_NE(q, p);
+    std::memset(q, 0x5A, 64);
+    EXPECT_EQ(q[63], 0x5A);
+    fast_free(q);
+    EXPECT_EQ(fast_alloc_stats().current_live_blocks, before.current_live_blocks + 1);
+#endif
 }
 
 // Regression guard: the aligned in-place shrink must update BOTH the stash
