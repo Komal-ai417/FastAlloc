@@ -406,7 +406,6 @@ TEST(ConcurrencyTest, ThreadLifecycleStorm) {
     // cache from the pool and gives it back, and the thread-exit flush of
     // one thread runs while the others are still allocating and freeing.
     constexpr int kThreads = 64;
-    constexpr int kBlocksPerThread = 64;
     FailureLog failures;
     std::atomic<int> null_allocs{0};
 
@@ -417,6 +416,7 @@ TEST(ConcurrencyTest, ThreadLifecycleStorm) {
         // a captured constexpr object as a runtime value, which would turn
         // the array below into one of variable length (error C2131).
         threads.emplace_back([&failures, &null_allocs, t] {
+            constexpr int kBlocksPerThread = 64;
             void* ptrs[kBlocksPerThread];
             int live = 0;
             for (int i = 0; i < kBlocksPerThread; ++i) {
@@ -459,8 +459,6 @@ TEST(ConcurrencyTest, ContendedSameClassChurn) {
     // them: the slabs of the class are shared out between the threads while
     // they are being filled.
     constexpr int kThreads = 8;
-    constexpr int kBlocksPerThread = 5000;
-    constexpr std::size_t kSize = 48;
     FailureLog failures;
     std::atomic<bool> go{false};
 
@@ -468,6 +466,8 @@ TEST(ConcurrencyTest, ContendedSameClassChurn) {
     threads.reserve(kThreads);
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&failures, &go, t] {
+            constexpr int kBlocksPerThread = 5000;
+            constexpr std::size_t kSize = 48;
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             std::vector<void*> live;
             live.reserve(kBlocksPerThread);
