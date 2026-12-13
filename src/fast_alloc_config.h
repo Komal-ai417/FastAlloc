@@ -99,6 +99,20 @@ inline const char* fast_getenv(const char* name) {
 #define FASTALLOC_LOGGING_ENABLED 0
 #endif
 
+// ThreadSanitizer detection. GCC defines __SANITIZE_THREAD__ when
+// -fsanitize=thread is active; clang needs __has_feature(thread_sanitizer).
+// MSVC has no ThreadSanitizer, so the macro stays 0 there.
+#if defined(__SANITIZE_THREAD__)
+#define FASTALLOC_THREAD_SANITIZER 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define FASTALLOC_THREAD_SANITIZER 1
+#endif
+#endif
+#if !defined(FASTALLOC_THREAD_SANITIZER)
+#define FASTALLOC_THREAD_SANITIZER 0
+#endif
+
 namespace FastAlloc {
 
 // Configuration constants for the allocator

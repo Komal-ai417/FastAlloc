@@ -173,6 +173,14 @@ Large-block realloc shrinks in place (`mremap` on Linux, `MEM_DECOMMIT`
 on Windows) and grows in place when adjacent VA allows (`MREMAP_MAYMOVE`),
 instead of always copy+remap.
 
+Builds under ThreadSanitizer take another route for growth: the span is
+moved to a fresh mapping with `mmap`, `mremap(MREMAP_DONTUNMAP)` and `munmap`
+and then extended in place, and the tail of a shrunk block is released with
+`munmap`. ThreadSanitizer observes `mmap` and `munmap`, but not `mremap`, so
+pages that change hands through `mremap` alone would be reported as a data
+race between two owners that never held them at the same time (see
+`qa_report.md` §3).
+
 ## 6. Cross-Platform & Correctness Hardening (v2.0.0)
 
 - `_WIN32_WINNT >= 0x0600` is pinned before any `windows.h` include (FLS APIs).

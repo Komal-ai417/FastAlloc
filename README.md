@@ -231,10 +231,10 @@ This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) 
 | Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 143 (incl. death tests; 5 debug-only skips by design) | all pass |
 | Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 122 + 18 override cases | all pass |
 | Linux AddressSanitizer + UBSan | 122 | zero memory errors |
-| Linux ThreadSanitizer | 122 (1 skipped: open race report in `ConcurrencyTest.ReallocFromMultipleThreads`, see `docs/qa_report.md` §3) | **zero data races** in the rest of the suite |
+| Linux ThreadSanitizer | 123 | **zero data races**; large realloc moves the span to a fresh mapping in these builds instead of growing it with `mremap`, see `docs/qa_report.md` §3 |
 | Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 122 | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
 | Linux audit probes (`scripts/`, 16 ctest entries; filter with `ctest -R fast_alloc_probe`) | 16 | all pass (run by every POSIX ctest job: the Linux rows of build-test, sanitizers, Windows-VA emulation) |
-| Windows/MSVC Release and MSVC ASan | 122 expected (2 POSIX-only runtime skips) | run by CI on every push (`windows-latest`); not run locally for the current tree, see `docs/qa_report.md` §4 |
+| Windows/MSVC Release and MSVC ASan | 122 expected | run by CI on every push (`windows-latest`); not run locally for the current tree, see `docs/qa_report.md` §4 |
 | Windows/MinGW UCRT64 Release | not exercised by CI | last local run: `ApiTest.ReallocFailurePreservesOriginal` fails (OOM injection path differs — VirtualAlloc); the rest pass |
 | Windows/MinGW UCRT64 audit suite | not exercised by CI | last local run: `AuditSlab.EmptySlabReturnedToOs` fails (`/proc/self/status` unavailable on Windows) |
 | Benchmark checksums (132 suite cells + 92 gbench configs) | — | zero failures |

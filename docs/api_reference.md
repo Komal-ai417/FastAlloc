@@ -50,7 +50,9 @@ overflow. Zero-size operands yield a unique non-null pointer.
 - `ptr == nullptr` → behaves as `fast_malloc`.
 - `new_size == 0` → frees `ptr`, returns `nullptr` (C11 semantics).
 - Growth within page slack or the same size class keeps the pointer.
-- Large growth first attempts `mremap` (Linux) in place before copying.
+- Large growth first attempts `mremap` (Linux) in place before copying; in a
+  build under ThreadSanitizer the span is moved to a fresh mapping instead,
+  which keeps the contents without copying (see `docs/qa_report.md` §3).
 - Large shrink of ≥ 1 page releases tail pages **in place** (same pointer).
 - Data is always preserved up to `min(old, new)` bytes.
 - If `ptr` is not a live FastAlloc block (never allocated, or already

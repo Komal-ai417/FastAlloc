@@ -15,6 +15,9 @@
 
 #if !defined(_WIN32)
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 namespace FastAlloc {
@@ -143,6 +146,109 @@ inline bool PageRoundUpChecked(std::size_t n, std::size_t header,
     out = (n + header + page - 1) & ~(page - 1);
     return true;
 }
+
+// Defined when a large span can be moved to a new address without copying it
+// in a way ThreadSanitizer can follow (see MoveSpanForThreadSanitizer).
+#if FASTALLOC_THREAD_SANITIZER && defined(__linux__) && !defined(FASTALLOC_WINVA_EMULATION) && \
+    defined(MREMAP_DONTUNMAP) && defined(SYS_process_vm_readv) && defined(SYS_process_vm_writev)
+#define FASTALLOC_TSAN_PAGE_MOVE 1
+#else
+#define FASTALLOC_TSAN_PAGE_MOVE 0
+#endif
+
+#if FASTALLOC_TSAN_PAGE_MOVE
+// Copies one word between 'word' and the address 'address' of this process
+// through the kernel. An unmapped address is reported as false instead of a
+// crash, and the sanitizer does not learn of the access, so no record of it
+// stays behind in its bookkeeping.
+[[nodiscard]] inline bool CopyWordThroughKernel(unsigned long long& word, void* address,
+                                                bool write) {
+    ::iovec local{&word, sizeof(word)};
+    ::iovec remote{address, sizeof(word)};
+    const long copied = syscall(write ? SYS_process_vm_writev : SYS_process_vm_readv, getpid(),
+                                &local, 1UL, &remote, 1UL, 0UL);
+    return copied == static_cast<long>(sizeof(word));
+}
+
+// Value that tells one mapping of the allocator apart from anything another
+// thread may map at the same addresses.
+[[nodiscard]] inline unsigned long long NextSpanMarker(const void* address) {
+    static std::atomic<unsigned long long> counter{0};
+    const unsigned long long value =
+        reinterpret_cast<std::uintptr_t>(address) ^
+        (counter.fetch_add(0x9E3779B97F4A7C15ull, std::memory_order_relaxed) + 0x2545F4914F6CDD1Dull);
+    return value ? value : 1;
+}
+
+// Moves a large span to a new address without copying its bytes, in a way
+// ThreadSanitizer can follow. It observes mmap and munmap, but not mremap: a
+// range that the kernel maps or releases inside mremap keeps the records of
+// whoever used these addresses before, and the sanitizer later reports them
+// as data races. Every range the span passes through here is therefore one
+// this function mapped itself, whose bookkeeping starts clean.
+//
+//  1. The destination is mapped at the full new size. The part beyond the old
+//     size is released again at once.
+//  2. mremap(MREMAP_DONTUNMAP | MREMAP_FIXED) moves the old pages onto the
+//     start of the destination. The kernel refuses to change the size in this
+//     mode, so exactly the old size is moved. The old range stays mapped, so
+//     the kernel cannot hand its addresses to another thread yet. It is
+//     released with munmap, which also clears its bookkeeping.
+//  3. The mapping is extended in place over the part released in step 1. That
+//     part was never used by anyone else unless another thread's mapping
+//     landed there in the meantime, in which case the move starts over from
+//     the new address.
+//
+// On entry 'base' is the address of the span and 'span' its size; on return
+// 'base' is the address the span has then. Returns true when the span covers
+// 'new_span' bytes at that address. Returns false when the caller has to copy
+// the block; the span then still has 'span' bytes, possibly at a new address.
+[[nodiscard]] bool MoveSpanForThreadSanitizer(void*& base, std::size_t span,
+                                             std::size_t new_span) {
+    unsigned char* current = static_cast<unsigned char*>(base);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        void* mapped = mmap(nullptr, new_span, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) {
+            break;
+        }
+        unsigned char* target = static_cast<unsigned char*>(mapped);
+        // Recorded before anything is read or written through it.
+        NoteHeapMapping(target, new_span);
+        // A marker at the start of the destination tells after a refusal
+        // whether that start is still this thread's mapping (see below).
+        unsigned long long marker = NextSpanMarker(target);
+        const bool marked = CopyWordThroughKernel(marker, target, true);
+        munmap(target + span, new_span - span);
+        void* moved = mremap(current, span, span,
+                             MREMAP_MAYMOVE | MREMAP_DONTUNMAP | MREMAP_FIXED, target);
+        if (moved != target) {
+            // The kernel releases the start of the destination before it
+            // checks whether the old range can be moved. Once released,
+            // another thread may receive these addresses, so they are never
+            // released again here unless the marker shows that the start is
+            // still this thread's mapping: a refusal that changed nothing,
+            // such as one for a process that is close to the kernel's limit
+            // on the number of mappings.
+            unsigned long long seen = 0;
+            if (marked && CopyWordThroughKernel(seen, target, false) && seen == marker) {
+                munmap(target, span);
+            }
+            break;
+        }
+        // The old range is still mapped, with empty pages.
+        munmap(current, span);
+        void* grown = mremap(target, span, new_span, 0);
+        if (grown != MAP_FAILED) {
+            base = target;
+            return true;
+        }
+        current = target;
+    }
+    base = current;
+    return false;
+}
+#endif
 
 #if FASTALLOC_DEBUG_ENABLED
 // --------------------------------------------------------------------------
@@ -932,11 +1038,19 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
             char* base = reinterpret_cast<char*>(header);
 #if defined(__linux__) && !defined(FASTALLOC_WINVA_EMULATION)
             if (OSMemory::IsPoolBacked(base)) { debug_keep(); return ptr; } // pooled: keep span
-            // mremap shrink: releases the tail pages, never moves the base.
+            // Shrink in place: releases the tail pages, never moves the base.
             std::size_t released = header->alloc_size - needed;
+#if FASTALLOC_THREAD_SANITIZER
+            // ThreadSanitizer does not observe mremap (see the growth path
+            // below), so the tail is not released with an mremap shrink.
+            // Unmapping it releases the same pages through a call it does
+            // observe.
+            if (munmap(base + needed, released) != 0) { debug_keep(); return ptr; } // keep the old span
+#else
             void* shrunk = mremap(base, header->alloc_size, needed, 0);
             if (shrunk == MAP_FAILED) { debug_keep(); return ptr; } // keep the old span
             // shrunk == base for non-MAYMOVE calls.
+#endif
             header->alloc_size = needed;
             stats::CountOsFree(released);
             // Keep live-bytes in step with the span (fast_free will
@@ -986,6 +1100,20 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
             return nullptr;
         }
         if (needed > header->alloc_size) {
+            // ThreadSanitizer watches mmap and munmap, but not mremap. A
+            // moving mremap releases the old range and maps the new one
+            // behind its back: the old range keeps the records of its user,
+            // and when another thread's mapping later lands on those pages
+            // the sanitizer reports them as a data race. Its builds therefore
+            // first let the kernel extend the mapping in place, which moves no
+            // pages. Where that is not possible the span is moved to a fresh
+            // mapping and the old range is released with munmap (see
+            // MoveSpanForThreadSanitizer), which the sanitizer does observe.
+            // Only if the kernel cannot move the span is the block copied
+            // below. Copying is the last choice in these builds: the
+            // sanitizer writes two bytes of bookkeeping for every byte the
+            // program writes, so a copied block costs about three times its
+            // size in memory.
 #if defined(__linux__) && !defined(FASTALLOC_WINVA_EMULATION)
             // Capture BEFORE mremap: on success 'header' may be unmapped
             // (MREMAP_MAYMOVE) or alias the new header. The capture lives
@@ -1003,8 +1131,33 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
                 // a re-read of header->alloc_size: a successful MAYMOVE
                 // unmaps the old range, so the old header is gone once the
                 // call returns and must not be read again.
+                // ThreadSanitizer builds pass no MREMAP_MAYMOVE (see above).
+                constexpr int grow_flags = FASTALLOC_THREAD_SANITIZER ? 0 : MREMAP_MAYMOVE;
                 void* grown = mremap(reinterpret_cast<char*>(header), old_span,
-                                     needed, MREMAP_MAYMOVE);
+                                     needed, grow_flags);
+#if FASTALLOC_TSAN_PAGE_MOVE
+                // The mapping could not be extended: move the pages instead
+                // of copying them.
+                if (grown == MAP_FAILED) {
+                    void* span_base = header;
+                    if (MoveSpanForThreadSanitizer(span_base, old_span, needed)) {
+                        grown = span_base;
+                    } else if (span_base != header) {
+                        // The span was moved but could not be extended. The
+                        // generic path below copies the block from the
+                        // address it has now.
+#if FASTALLOC_DEBUG_ENABLED
+                        AllocRecord rec{};
+                        if (AllocRegistry::GetInstance().Erase(ptr, &rec)) {
+                            rec.ptr = static_cast<char*>(span_base) + sizeof(LargeAllocHeader);
+                            AllocRegistry::GetInstance().Insert(rec, nullptr);
+                        }
+#endif
+                        header = static_cast<LargeAllocHeader*>(span_base);
+                        ptr = static_cast<char*>(span_base) + sizeof(LargeAllocHeader);
+                    }
+                }
+#endif
                 if (grown != MAP_FAILED) {
                     // The span is at a new address: recorded before anything
                     // is read or written through it.

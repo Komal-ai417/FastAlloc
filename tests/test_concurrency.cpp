@@ -27,6 +27,11 @@
 #include <cstring>
 #include <functional>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 using namespace FastAlloc;
 
 namespace {
@@ -261,6 +266,111 @@ TEST(ConcurrencyTest, CrossThreadRealloc) {
     EXPECT_TRUE(failures.errors.empty());
 }
 
+#if !defined(_WIN32)
+TEST(ConcurrencyTest, ReallocOfSplitMappingWhileOthersAllocate) {
+    // A large block whose mapping the program has split, here with mprotect
+    // on one page in the middle, can be neither extended nor moved by the
+    // kernel. fast_realloc then has to copy it. The copy is checked while
+    // other threads keep mapping and releasing memory, because the
+    // addresses the kernel hands out for a move it refuses afterwards may
+    // be given to another thread at once. The block is larger than the
+    // span pool, so that the realloc reaches the mapping operations.
+    //
+    // The page keeps its read and write permission and gains the execute
+    // permission: that is enough to split the mapping, and the block stays
+    // usable when the allocator hands its span out again later.
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    {
+        unsigned char* probe = static_cast<unsigned char*>(fast_malloc(4 * page));
+        const bool can_split = probe != nullptr &&
+            mprotect(reinterpret_cast<unsigned char*>(
+                         (reinterpret_cast<std::uintptr_t>(probe) + 2 * page) & ~(page - 1)),
+                     page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+        if (probe) fast_free(probe);
+        if (!can_split) GTEST_SKIP() << "mprotect cannot change a single page here";
+    }
+    const std::size_t pages = 600;
+    const std::size_t split = (pages / 2) * page;
+    const int rounds = 30;
+
+    FailureLog failures;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> others;
+    for (int t = 0; t < 6; ++t) {
+        others.emplace_back([&failures, &stop, page, t] {
+            std::mt19937 rng(static_cast<unsigned>(t + 1));
+            while (!stop.load(std::memory_order_relaxed)) {
+                // Larger than the span pool: every one of these blocks is a
+                // new mapping and every release returns addresses.
+                const std::size_t bytes = page * (513 + rng() % 600);
+                unsigned char* p = static_cast<unsigned char*>(fast_malloc(bytes));
+                if (!p) {
+                    failures.Fail("allocation failed next to a growing block");
+                    return;
+                }
+                for (std::size_t off = 0; off + sizeof(unsigned long) <= bytes; off += page)
+                    *reinterpret_cast<unsigned long*>(p + off) = off + 1;
+                for (std::size_t off = 0; off + sizeof(unsigned long) <= bytes; off += page) {
+                    if (*reinterpret_cast<const unsigned long*>(p + off) != off + 1) {
+                        failures.Fail("a block changed while it was live");
+                        fast_free(p);
+                        return;
+                    }
+                }
+                fast_free(p);
+            }
+        });
+    }
+
+    // mprotect needs a page-aligned address; the block itself starts 16
+    // bytes after one (its header comes first).
+    const auto split_page = [page, split](unsigned char* block) {
+        return reinterpret_cast<unsigned char*>(
+            (reinterpret_cast<std::uintptr_t>(block) + split) & ~(page - 1));
+    };
+    // Every round asks for more than the round before, so that no span
+    // released earlier can serve the request: each block is a new mapping.
+    int bad_words = 0;
+    for (int round = 0; round < rounds; ++round) {
+        const unsigned long tag = 0x9E3779B9ul * static_cast<unsigned long>(round + 1);
+        const std::size_t bytes = (pages + 32 * static_cast<std::size_t>(round)) * page - 64;
+        unsigned char* p = static_cast<unsigned char*>(fast_malloc(bytes));
+        if (!p) {
+            failures.Fail("allocation of the growing block failed");
+            break;
+        }
+        for (std::size_t off = 0; off + sizeof(unsigned long) <= bytes; off += page)
+            *reinterpret_cast<unsigned long*>(p + off) =
+                static_cast<unsigned long>(off) * 2654435761ul ^ tag;
+        if (mprotect(split_page(p), page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            failures.Fail("mprotect failed");
+            fast_free(p);
+            break;
+        }
+        unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, bytes + 40 * page));
+        if (!q) {
+            failures.Fail("realloc of the block with a split mapping failed");
+            fast_free(p);
+            break;
+        }
+        for (std::size_t off = 0; off + sizeof(unsigned long) <= bytes; off += page) {
+            if (*reinterpret_cast<const unsigned long*>(q + off) !=
+                (static_cast<unsigned long>(off) * 2654435761ul ^ tag)) {
+                ++bad_words;
+            }
+        }
+        fast_free(q);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    for (std::thread& th : others) th.join();
+
+    EXPECT_TRUE(failures.errors.empty())
+        << (failures.errors.empty() ? std::string() : failures.errors.front());
+    EXPECT_EQ(bad_words, 0);
+}
+#endif
+
 TEST(ConcurrencyTest, PendingQueuePushesAreCounted) {
     // The MPSC push path must actually be exercised by cross-thread frees:
     // pending_queue_pushes must grow when consumers free producer blocks.
@@ -303,7 +413,10 @@ TEST(ConcurrencyTest, ThreadLifecycleStorm) {
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     for (int t = 0; t < kThreads; ++t) {
-        threads.emplace_back([&, t] {
+        // The two constants are named without a default capture: MSVC treats
+        // a captured constexpr object as a runtime value, which would turn
+        // the array below into one of variable length (error C2131).
+        threads.emplace_back([&failures, &null_allocs, t] {
             void* ptrs[kBlocksPerThread];
             int live = 0;
             for (int i = 0; i < kBlocksPerThread; ++i) {
@@ -354,7 +467,7 @@ TEST(ConcurrencyTest, ContendedSameClassChurn) {
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     for (int t = 0; t < kThreads; ++t) {
-        threads.emplace_back([&, t] {
+        threads.emplace_back([&failures, &go, t] {
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             std::vector<void*> live;
             live.reserve(kBlocksPerThread);
@@ -462,15 +575,6 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
     // the bytes written at every size have to come along.
     FailureLog failures;
     constexpr std::size_t kCap = 1024 * 1024;
-#if FASTALLOC_TEST_TSAN
-    // One full-suite TSan run reported a race between the header write of a
-    // fresh large span by one thread and the fill of another thread's own
-    // block at the same address; 40 isolated reruns did not reproduce it.
-    // The report is unresolved (see docs/qa_report.md), so the test skips
-    // under TSan instead of failing the sanitizer job intermittently. It
-    // runs in every other configuration.
-    GTEST_SKIP() << "open ThreadSanitizer report in this test (docs/qa_report.md)";
-#endif
 
     auto worker = [&](int t) {
         auto fill = [t](unsigned char* p, std::size_t from, std::size_t to) {

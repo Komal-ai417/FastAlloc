@@ -28,7 +28,7 @@ release builds where the drop-not-cache path is exercised.
 | `test_oom.cpp` | Memory exhaustion | deterministic OOM injection: clean `nullptr` returns, existing memory stays valid, allocator fully recovers, countdown semantics, TLS fast path unaffected; `fast_calloc` of a large block under an armed countdown returns `nullptr` and a later calloc hands out zeroed memory |
 | `test_aligned.cpp` | Over-aligned allocations | alignments 32..4096, odd sizes, large aligned, realloc preserves alignment, invalid alignments rejected; an aligned block grown by realloc past the small-class range keeps its alignment and contents; aligned allocations are counted as small allocations |
 | `test_stress.cpp` | Randomized soak | 5 pattern-verified churns (every byte of every block verified before free), multi-threaded soak, reverse and round-robin free orders; single-thread tagged churn over malloc/free/realloc/calloc/sized-free/aligned paths, interleaved grow-and-shrink realloc chains, a size sweep from 1 byte to 4 MiB with every byte written and read back, burst-then-free storms in reverse and shuffled order, 4 threads verifying per-slot tags |
-| `test_env_tunables.cpp` | Environment variables | the parse of `FASTALLOC_PAGE_CACHE_MB` in process on every platform (`PageCacheLimitTextTest`: accepted and rejected text, the byte product on a 32-bit `size_t`); every rejected value keeps the default retention and accepted values are honoured, each in a fresh process (`EnvTunablesTest`, POSIX-only, skips with a reason on Windows); garbage, negative and above-cap text falls back to the default |
+| `test_env_tunables.cpp` | Environment variables | the parse of `FASTALLOC_PAGE_CACHE_MB` in process on every platform (`PageCacheLimitTextTest`: accepted and rejected text, the byte product on a 32-bit `size_t`); every rejected value keeps the default retention and accepted values are honoured, each in a fresh process (`EnvTunablesTest`, on every platform: `fork`/`exec` on POSIX, `CreateProcessA` on Windows); garbage, negative and above-cap text falls back to the default |
 | `test_stats_balance.cpp` | Live-stats net-zero balance | aligned/plain/realloc batteries net `current_live_bytes`/`current_live_blocks` to zero; 8-thread cross-thread peak sanity (wrapped flush snapshots must never ratchet peaks); alloc and free counters stay in step for small and large blocks, calloc is counted on the right path, page-cache parked bytes match the cached page count, a purge flushes the thread-local bins, OS page counters follow page traffic, peak live figures never decrease, the realloc counter counts every call |
 | `test_override_new.cpp` | `new`/`delete` overrides (built when `FASTALLOC_OVERRIDE_NEW=ON`) | sized/unsized delete dispatch, array forms, exception paths, alignment forwarding; `std::vector` growth and shrinking, `unordered_map` / `map` / `deque` workloads, buffers handed across threads through a queue, zero-sized and odd-sized arrays, a block kept live across churn, allocations of several megabytes, a final standard-library smoke |
 
@@ -84,26 +84,70 @@ CI runs this battery on every push across Linux and Windows (see §4).
 | Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 122 tests | **PASS** — zero warnings | 6.1 s |
 | Debug (`-g -DFASTALLOC_DEBUG`) | 143 tests | **PASS** (138 run + 5 by-design skips; all detections verified) | 134 s |
 | AddressSanitizer + UBSan (release) | 122 tests | **PASS** — zero memory errors | 79 s |
-| ThreadSanitizer | 122 tests | **PASS** (121 run, 1 skipped — see the note below) across the cross-thread MPSC handoff, thread-exit flush, 8-thread contended churn and cross-thread peak-sanity tests | 103 s |
+| ThreadSanitizer | 123 tests | **PASS** — zero data races in one full run of the final tree; the realloc concurrency tests and all `AuditConcurrency.*` cases also passed 25 isolated runs each. Large growth moves the span to a fresh mapping, see the first note below | 106 s |
 | LeakSanitizer (release) | 122 tests | **PASS** — zero leaks | — |
 | `FASTALLOC_OVERRIDE_NEW` (release) | 122 + 18 tests | **PASS** — override dispatch, sized and nothrow delete forms, standard-library workloads on top of the replacement | — |
 | LeakSanitizer-equivalent (registry) | via debug suite | leak counts exact in debug mode | — |
 
 The counts above are from local runs of the current tree on Linux with GCC
 14.2 (2 vCPU, 4 GB, transparent huge pages set to `always`). The MSVC and
-clang rows of CI were not run for this tree. Three observations from these
+clang rows of CI were not run for this tree. Four observations from these
 runs are recorded here:
 
-- **ThreadSanitizer, open report.** One full-suite run reported a data race
-  in `ConcurrencyTest.ReallocFromMultipleThreads`: the 8-byte header write of
-  a freshly allocated large span by one thread (`tls_cache.cpp`,
-  `AllocateLargeCached`) against a 1-byte fill of another thread's own block
-  at the same address. Forty isolated reruns of the test reported nothing,
-  and the test's own content checks passed wherever it ran. Whether this is
-  a real overlap of two live blocks or an address reuse the sanitizer cannot
-  see a hand-off for was not determined. The test therefore skips under
-  ThreadSanitizer (it runs in every other configuration) until the report is
-  explained; the rest of the suite ran without a report.
+- **ThreadSanitizer and `mremap` (resolved).** The data race reported earlier
+  in `ConcurrencyTest.ReallocFromMultipleThreads`, and the one CI reported in
+  `AuditConcurrency.MostlyLarge` (15 of 300 isolated runs of the unmodified
+  tree), is not an overlap of two live blocks. ThreadSanitizer watches `mmap`
+  and `munmap` and drops what it recorded about a range once the kernel takes
+  it back that way, but it does not intercept `mremap`. A large realloc that
+  grows with a moving `mremap` leaves the records of the old range behind, and
+  a shrink leaves those of the released tail pages; when the kernel later
+  hands those pages to another thread, the sanitizer pairs the new owner's
+  write with the old owner's and reports a race. A standalone program shows
+  the same without the allocator: growth by a moving `mremap` on 8 threads is
+  reported in every run, the same hand-off made with `mmap`, copy and `munmap`
+  in none of 2 runs of 20,000 rounds, and a deliberately unsynchronised pair
+  of writes is still reported. ThreadSanitizer builds therefore move the
+  pages of a grown block instead of letting `mremap` move them unseen
+  (`MoveSpanForThreadSanitizer` in `src/fast_alloc.cpp`): the new range is
+  mapped with `mmap`, the part of it beyond the old size is released again,
+  the old range is moved into the remaining part with
+  `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP | MREMAP_FIXED)`, the old range
+  is released with `munmap`, and the new mapping is then extended in place
+  over the addresses released first. The sanitizer sees the `mmap` and the
+  `munmap` calls and drops what it recorded about both ranges, so no record
+  outlives the mapping it belongs to. The tail of a shrunk block is released
+  with `munmap`, and `ReallocFromMultipleThreads` no longer skips. When the
+  kernel refuses the move, for example because the old range was split into
+  several mappings by `mprotect`, the block is copied as before.
+  `ConcurrencyTest.ReallocOfSplitMappingWhileOthersAllocate` forces that
+  refusal while other threads allocate, and checks that the grown block is
+  complete. With the page move, 25 repeated runs of
+  `ConcurrencyTest.ReallocFromMultipleThreads`, of
+  `ConcurrencyTest.CrossThreadRealloc` and of all `AuditConcurrency.*` cases
+  reported nothing, and so did a content check of grown blocks on 1 to 64
+  threads (blocks up to 8 MiB, 8 thread counts, 3 rounds each); the tree
+  before the change reports the data race under that same content check.
+- **What the page move costs.** The block is not copied, so a workload that
+  reallocs without writing to its blocks needs no more resident memory in a
+  ThreadSanitizer build than in any other. On the 4 GB host used for these
+  runs, `AuditConcurrency.MostlyLarge` peaked at 340 to 389 MB in 4 runs and
+  the whole audit suite at 2834 MB, against 333 to 370 MB and 2730 MB for the
+  tree before the change. An earlier version that copied every grown block
+  needed 950 to 1060 MB for that test and about 3.1 GB for the suite, and the
+  kernel's out-of-memory killer ended 4 of 5 full audit-suite runs with it.
+  Growing a block takes a few more system calls this way (one `mmap`, two
+  `mremap`, two `munmap`). If another thread's mapping lands in the addresses
+  needed for the extension, the move is repeated from the new address, up to
+  three times in all.
+- **What was run on the final tree.** After the counts above were taken,
+  `ConcurrencyTest.ReallocOfSplitMappingWhileOthersAllocate` was added and
+  the ThreadSanitizer growth path was rewritten. Of the Linux rows above,
+  only the ThreadSanitizer row was run again after that, with
+  `TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1` as in CI: all
+  123 cases passed without a report. The other Linux rows count one test
+  fewer than the final tree has, and the new case has not been run in those
+  configurations on this host.
 - **`AuditMemoryReturn.RssReturnsAfterChurnAndPurge` is sensitive to the
   host's huge-page setting.** Under ASan on this host the audit case failed
   in 2 of 5 full runs and 15 of 60 isolated runs of an equivalent probe,
@@ -125,7 +169,7 @@ Last local run via `python -m cmake` + MinGW Makefiles. MinGW is not exercised b
 
 | Suite | Tests | Result | Notes |
 | :--- | :--- | :--- | :--- |
-| `fast_alloc_tests` (main) | 122 in the tree for the current tree (2 POSIX-only runtime skips); not re-run on Windows for this tree | **1 platform-fail, rest pass** (last local run, before the suite grew) | `ApiTest.ReallocFailurePreservesOriginal` — OOM injection does not fire on Windows (VirtualAlloc doesn't obey the countdown in the same code path as `mmap`); platform-expected |
+| `fast_alloc_tests` (main) | 122 in the tree for the current tree; not re-run on Windows for this tree | **1 platform-fail, rest pass** (last local run, before the suite grew) | `ApiTest.ReallocFailurePreservesOriginal` — OOM injection does not fire on Windows (VirtualAlloc doesn't obey the countdown in the same code path as `mmap`); platform-expected |
 | `fast_alloc_audit_tests` (74 cases in tree) | last local run | **1 platform-fail, rest pass** | `AuditSlab.EmptySlabReturnedToOs` — RSS reporting via `/proc/self/status` is unavailable on Windows; RSS read returns 0; platform-expected |
 | `bench_suite` small-mixed T=1 | — | **41.2 M ops/s** (24.25 ns/op median) | Checksum OK |
 | `fast_alloc_bench` MallocFree 8B T=1 | — | **5.99 µs/iter** vs std 33.4 µs → **5.6× faster** | MinGW UCRT64, Release |
@@ -188,9 +232,11 @@ cmake --build build -j
 ctest --test-dir build -R "fast_alloc_probe" --output-on-failure   # 16 entries
 ```
 
-The probes are POSIX-only (fresh-process `setenv`/`fork`/`exec` semantics); on Windows the
-equivalent regression coverage lives in the gtest suite, and the POSIX-only env cases
-(`EnvTunablesTest.*`) skip with a justified reason.
+The probes are POSIX-only (fresh-process `setenv`/`fork`/`exec` semantics). The
+equivalent regression coverage lives in the gtest suite and does run on Windows:
+the `EnvTunablesTest.*` cases start the fresh process with `CreateProcessA` there.
+The only environment-dependent skip left in the main suite is
+`LargeAllocTest.HugeAllocation`, which skips when a 64 MB allocation is refused.
 
 ## 5. How to Reproduce
 
