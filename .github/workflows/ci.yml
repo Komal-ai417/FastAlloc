@@ -1260,10 +1260,10 @@ jobs:
           run_smoke fuzz-differential "DIFF-CLEAN" \
             valgrind --quiet --leak-check=full --error-exitcode=99 \
             ./build-reldeb/fast_alloc_fuzz_differential 25 42
-          run_smoke probe-boundary    "probe ok" \
+          run_smoke probe-boundary    "PROBE-DONE" \
             valgrind --quiet --error-exitcode=99 \
             ./build-reldeb/fast_alloc_probe_probe_boundary
-          run_smoke probe-realloc     "probe ok" \
+          run_smoke probe-realloc     "PROBE-DONE" \
             valgrind --quiet --error-exitcode=99 \
             ./build-reldeb/fast_alloc_probe_probe_realloc_overflow
 
@@ -1406,7 +1406,14 @@ jobs:
 
       - name: Build — Release (gcc)
         run: |
-          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13
+          # x86-64-v3, not the default native: the Cachegrind and Callgrind
+          # legs below must decode every instruction of this build, and
+          # -march=native on AVX-512 runners emits EVEX instructions (e.g.
+          # vcvtusi2sd) that valgrind's decoder rejects -> SIGILL (exit
+          # 132). x86-64-v3 (AVX2, VEX-encoded only) keeps the simulation
+          # legs decodable; native stays the default for native runs.
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 \
+                -DFASTALLOC_MARCH=x86-64-v3
           cmake --build build-rel -j"$(nproc)"
 
       # ── Google Benchmark: throughput/ns-op, 5 reps, aggregates ─────────
@@ -1716,8 +1723,11 @@ jobs:
 
       - name: Run the instrumented suites
         run: |
+          # fast_alloc_audit_tests is defined in tests/audit
+          # (add_subdirectory), so its binary lands in
+          # build-cov/tests/audit/, not in build-cov/ itself.
           ./build-cov/fast_alloc_tests >/dev/null
-          ./build-cov/fast_alloc_audit_tests >/dev/null
+          ./build-cov/tests/audit/fast_alloc_audit_tests >/dev/null
           ./build-cov/fast_alloc_fuzz_differential 10 42 >/dev/null
 
       - name: gcovr report

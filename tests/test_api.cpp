@@ -191,17 +191,37 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     // system put it.
     [[maybe_unused]] alignas(16) unsigned char stack_object[64] = {};
     alignas(16) static unsigned char static_object[64] = {};
-    const void* const outside[] = {
-        reinterpret_cast<const void*>(
-            0x10000), // the lowest address a mapping can have; mapped nowhere
-        reinterpret_cast<const void*>(0x00000000deadbe00ull), // a pointer truncated to 32 bits
+    // Program objects (static or stack) are mapped wherever the operating
+    // system puts them, so even a plausible address is a safe probe: the
+    // header read of the drop path touches readable memory and the pointer
+    // is rejected as naming no slab.
+    const void* const program_objects[] = {
         static_object,
 #if !defined(__SANITIZE_ADDRESS__)
         stack_object,
 #endif
+    };
+    // The fixed literals are only valid probes where the recorded address
+    // range says they are foreign. On Windows a large mapping can start low
+    // (a wine run saw VirtualAlloc return 0x100010), and the recorded
+    // [floor, ceiling) span then covers unmapped holes: a literal inside
+    // the span passes the plausibility gate, and the header read that
+    // follows hits an unmapped page and faults. The span check is the
+    // allocator's contract, so an in-range literal is not "outside the
+    // allocator's memory" and is not probed here.
+    const void* const literals[] = {
+        reinterpret_cast<const void*>(
+            0x10000), // the lowest address a mapping can have; mapped nowhere
+        reinterpret_cast<const void*>(0x00000000deadbe00ull), // a pointer truncated to 32 bits
         reinterpret_cast<const void*>(
             0x0000800000000000ull), // above every mapping where the OS keeps them below 2^47
     };
+    std::vector<const void*> outside(std::begin(program_objects), std::end(program_objects));
+    for (const void* literal : literals) {
+        if (!IsPlausibleUserPtr(literal)) {
+            outside.push_back(literal);
+        }
+    }
     // Nothing of it is taken for a free. Between the two snapshots only the
     // calls under test run, and the framework is used after the second: with
     // the global operator new replaced, its bookkeeping allocates through

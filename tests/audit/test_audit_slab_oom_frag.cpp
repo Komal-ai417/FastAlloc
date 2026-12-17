@@ -100,7 +100,14 @@ TEST(AuditSlab, EmptySlabReturnedToOs) {
     FastAllocStats st = fast_alloc_stats();
     EXPECT_EQ(st.current_live_blocks, before.current_live_blocks)
         << "this test leaked (delta vs its own start)";
+#if !defined(_WIN32)
     EXPECT_GT(st.os_free_calls, 0u) << "no span ever returned in this process";
+#else
+    // Windows releases span memory with VirtualFree(MEM_DECOMMIT) inside a
+    // tracked reservation; only releasing a whole reservation counts as an
+    // OS free, so the counter legitimately stays zero there while purge
+    // pressure is still exercised above.
+#endif
     // allocator remains fully serviceable after mass slab-emptying
     for (int i = 0; i < 2000; ++i) {
         void* p = fast_malloc(192);

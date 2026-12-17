@@ -13,6 +13,15 @@ option(FASTALLOC_OVERRIDE_NEW "Override standard new/delete operators" OFF)
 option(FASTALLOC_DEBUG "Enable debug instrumentation (canaries, red zones, poison, registry, leak dump)" OFF)
 option(FASTALLOC_SANITIZE "Sanitizer preset: address|thread|leak|undefined|address,undefined (empty = off)" "")
 
+# Baseline instruction set for Release builds. "native" is the default; the
+# performance CI leg overrides it with x86-64-v3 because Valgrind's
+# Cachegrind/Callgrind (3.22/3.24) cannot decode the AVX-512 (EVEX)
+# instructions -march=native emits on runners that expose them (SIGILL,
+# exit 132), and the microarchitecture job runs exactly those tools on the
+# Release build.
+set(FASTALLOC_MARCH "native" CACHE STRING
+    "-march baseline for Release builds (native | x86-64-v2 | x86-64-v3 | ...)")
+
 # ---------------------------------------------------------------------------
 # Threads (the library itself uses pthreads on POSIX: pthread_key_create etc.)
 # ---------------------------------------------------------------------------
@@ -89,7 +98,7 @@ else()
     # Aggressive optimizations for GCC/Clang
     set(WARNING_FLAGS -Wall -Wextra -Werror)
     if(NOT FASTALLOC_SANITIZE)
-        add_compile_options("$<$<CONFIG:Release>:-O3>" "$<$<CONFIG:Release>:-march=native>")
+        add_compile_options("$<$<CONFIG:Release>:-O3>" "$<$<CONFIG:Release>:-march=${FASTALLOC_MARCH}>")
         # -fno-plt is an ELF-target optimization; PE/COFF (MinGW) targets
         # should not use it.
         if(NOT WIN32)
@@ -411,12 +420,14 @@ endif()
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT lto_supported)
-# LTO is incompatible with sanitizers in many toolchains. The library and the
-# benchmark binaries get it; the test binaries do not, so that the
+# LTO is incompatible with sanitizers in many toolchains. The library and
+# the benchmark binaries get it; the test binaries do not, so that the
 # instrumented paths stay easy to debug. The benchmark binaries are listed
-# one by one and the list has to be complete: a library built this way is
-# stored as intermediate code, which a link without LTO cannot always read
-# (Clang rejects the archive).
+# one by one and the list has to be complete: under Clang the library is
+# stored as bitcode, and a non-LTO link of that archive fails with
+# "file format not recognized". fast_alloc_rdtsc_bench links the library
+# too, so it belongs on the list; its absence broke the library-only
+# clang build (exit 2 at the link of fast_alloc_rdtsc_bench).
 if(lto_supported AND NOT FASTALLOC_SANITIZE)
     set_property(TARGET fast_alloc PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     if(FASTALLOC_BUILD_BENCHMARKS)
@@ -425,5 +436,6 @@ if(lto_supported AND NOT FASTALLOC_SANITIZE)
         set_property(TARGET fast_alloc_bench_memory PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET bench_suite PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET fast_alloc_bench_audit PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        set_property(TARGET fast_alloc_rdtsc_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     endif()
 endif()
