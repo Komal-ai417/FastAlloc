@@ -203,6 +203,19 @@ DLL staged next to each executable, repeated up to 3x with `-V`):
 | windows-va-emulation-{release,debug} | Linux emulation of the Windows virtual-address accounting paths |
 | benchmarks-{ubuntu, windows} (2 jobs) | every benchmark binary executed family-isolated: fast_alloc_bench (all), fast_alloc_bench_extended (all), fast_alloc_bench_memory (T×size sweep), bench_suite (11 workloads × std+fast × T{1,2,4}), checksum-gated, fast_alloc_bench_audit (percentiles/scaling/workloads); fails on a benchmark that fails twice, a checksum failure, or a `[fastalloc-invariant]`/`[bench-guard]`/`[bench-trap]` line in the captured output |
 | benchmark-matrix (pushes to main, manual) | cross-allocator glibc/jemalloc/mimalloc/FastAlloc matrix with `run_matrix.sh` + `analyze.py`; a failed cell or a corruption indicator fails the job |
+| static-analysis | clang-format gate (pip-pinned 18.1.8, zero violations across src/include/tests/benchmarks/fuzz/scripts), clang-tidy strict gate (pip-pinned 23.1.7, `.clang-tidy` with documented architectural exclusions — zero findings on src/), cppcheck (findings fail) |
+| codeql | CodeQL C/C++ `security-extended` scan; SARIF to the repo Security tab |
+| valgrind | memcheck (leak-check full, track-origins) over the core suite, plus an allocator smoke matrix: the standalone fuzzer, the differential fuzzer and the probe binaries each under memcheck |
+| differential-fuzz | randomized differential vs the C library allocator: 10-seed × 15 s sweeps (one-line reproducers), a 120 s campaign, and a 90 s ASan+UBSan campaign — content/zero/realloc-prefix/alignment parity on every op |
+| performance-microarchitecture | Google Benchmark (reps, aggregates) + the RDTSC percentile harness (p50/p90/p99/p99.9/max cycles, ns/op, M ops/s) under taskset, cold/hot cache, perf stat hw+sw counters, perf record + FlameGraph, Cachegrind + Callgrind — the perf legs gate on a live PMU probe and degrade with a warning on PMU-less hosted runners (Cachegrind keeps the cache/branch evidence) |
+| performance-lab (non-blocking, nightly + `deep_perf` manual runs) | compiler (gcc vs clang) / `-O2` vs `-O3` / LTO on-vs-off / `-march` / PGO / binary size — every leg a side-by-side RDTSC table; continue-on-error: evidence, never a gate |
+| coverage | gcovr line coverage of `src/` under the gtest suites + the differential fuzzer (html + xml artifacts) |
+| msys2-mingw | Windows UCRT64 build + ctest — closes the previously documented "MinGW not exercised by CI" gap |
+
+The workflow also carries a nightly `schedule` (03:17 UTC) and a
+`workflow_dispatch` input (`deep_perf`) to force the performance lab on
+manual runs. The 8 new legs were added by the audit pass documented in
+[AUDIT_REPORT.md](../AUDIT_REPORT.md).
 
 ## 4b. Standalone probes (scripts/, ctest-registered)
 

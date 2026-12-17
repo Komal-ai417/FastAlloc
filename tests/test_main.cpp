@@ -16,7 +16,7 @@ TEST(FastAllocTest, BasicAllocation) {
 TEST(FastAllocTest, LargeAllocation) {
     void* ptr = fast_malloc(1024 * 1024); // 1MB
     EXPECT_NE(ptr, nullptr);
-    
+
     // Write some data to ensure it's mapped correctly
     char* c_ptr = static_cast<char*>(ptr);
     c_ptr[0] = 'X';
@@ -46,13 +46,13 @@ TEST(FastAllocTest, ReallocAndCalloc) {
         EXPECT_EQ(ptr[i], 0);
         ptr[i] = i;
     }
-    
+
     ptr = static_cast<int*>(fast_realloc(ptr, 20 * sizeof(int)));
     EXPECT_NE(ptr, nullptr);
     for (int i = 0; i < 10; ++i) {
         EXPECT_EQ(ptr[i], i);
     }
-    
+
     fast_free(ptr);
 }
 
@@ -66,7 +66,10 @@ TEST(FastAllocTest, MultiThreading) {
         std::vector<void*> ptrs;
         for (int i = 0; i < 10000; ++i) {
             void* ptr = fast_malloc(32); // Trigger slab allocations rapidly
-            if (!ptr) { ++null_allocs; continue; }
+            if (!ptr) {
+                ++null_allocs;
+                continue;
+            }
             ptrs.push_back(ptr);
         }
         for (void* ptr : ptrs) {

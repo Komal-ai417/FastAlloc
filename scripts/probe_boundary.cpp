@@ -27,12 +27,13 @@ unsigned char PatternAt(std::size_t i) {
 
 bool ContentsIntact(const unsigned char* p) {
     for (std::size_t i = 0; i < kOldSize; ++i) {
-        if (p[i] != PatternAt(i)) return false;
+        if (p[i] != PatternAt(i))
+            return false;
     }
     return true;
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     const std::size_t max = static_cast<std::size_t>(-1);
@@ -40,13 +41,17 @@ int main() {
     bool old_live = true;
 
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(kOldSize));
-    if (!p) { std::printf("SETUP-FAIL: cannot allocate 1MiB\n"); return 1; }
-    for (std::size_t i = 0; i < kOldSize; ++i) p[i] = PatternAt(i);
+    if (!p) {
+        std::printf("SETUP-FAIL: cannot allocate 1MiB\n");
+        return 1;
+    }
+    for (std::size_t i = 0; i < kOldSize; ++i)
+        p[i] = PatternAt(i);
 
     const std::size_t sizes[] = {
-        max, max - 1, max - 15, max - 16, max - 17, max - 100,
-        max - 4095, max - 4096, max - 4109, max - 4110,           // wrap point two
-        max - 4111, max - 4112, max - 5000, max - (1u << 20),    // below it
+        max,        max - 1,    max - 15,   max - 16,         max - 17,
+        max - 100,  max - 4095, max - 4096, max - 4109,       max - 4110, // wrap point two
+        max - 4111, max - 4112, max - 5000, max - (1u << 20),             // below it
     };
     for (std::size_t n : sizes) {
         errno = 0;
@@ -54,7 +59,8 @@ int main() {
         if (r != nullptr) {
             std::printf("FAIL: realloc(1MiB, SIZE_MAX-%zu) returned %p\n", max - n, r);
             ++failures;
-            if (r != p) fast_free(r);
+            if (r != p)
+                fast_free(r);
             old_live = false;
             break;
         }
@@ -73,7 +79,7 @@ int main() {
     if (old_live) {
         fast_free(p);
     } else {
-        ++failures;  // the block's fate is unknown: never a clean result
+        ++failures; // the block's fate is unknown: never a clean result
     }
 
     for (std::size_t n : sizes) {
@@ -88,7 +94,10 @@ int main() {
 
     // The allocator still serves an ordinary request.
     void* after = fast_malloc(1000);
-    if (!after) { std::printf("FAIL: fast_malloc(1000) failed afterwards\n"); ++failures; }
+    if (!after) {
+        std::printf("FAIL: fast_malloc(1000) failed afterwards\n");
+        ++failures;
+    }
     fast_free(after);
 
     std::printf(failures ? "PROBE-FAILED failures=%d\n" : "PROBE-DONE\n", failures);

@@ -47,8 +47,8 @@ uint64_t CurrentThreadId() {
 #if FASTALLOC_LOGGING_ENABLED
 
 namespace {
-std::atomic<int> g_log_level{ -1 }; // -1 = uninitialized
-std::mutex       g_log_mutex;
+std::atomic<int> g_log_level{-1}; // -1 = uninitialized
+std::mutex g_log_mutex;
 
 unsigned long CurrentTid() {
     // Delegate to the public helper above: it already resolves the platform
@@ -63,8 +63,10 @@ int InitialLogLevel() {
     const char* env = fast_getenv("FASTALLOC_LOG_LEVEL");
     if (env && *env) {
         int v = std::atoi(env);
-        if (v < 0) v = 0;
-        if (v > 5) v = 5;
+        if (v < 0)
+            v = 0;
+        if (v > 5)
+            v = 5;
         return v;
     }
 #if FASTALLOC_DEBUG_ENABLED
@@ -75,11 +77,14 @@ int InitialLogLevel() {
 }
 } // namespace
 
-void LogSetLevel(LogLevel level) { g_log_level.store(static_cast<int>(level), std::memory_order_relaxed); }
+void LogSetLevel(LogLevel level) {
+    g_log_level.store(static_cast<int>(level), std::memory_order_relaxed);
+}
 
 LogLevel LogGetLevel() {
     int v = g_log_level.load(std::memory_order_relaxed);
-    if (v < 0) v = InitialLogLevel();
+    if (v < 0)
+        v = InitialLogLevel();
     return static_cast<LogLevel>(v);
 }
 
@@ -89,7 +94,8 @@ void LogEvent(LogLevel level, const char* event, const char* fmt, ...) {
         current = InitialLogLevel();
         g_log_level.store(current, std::memory_order_relaxed);
     }
-    if (static_cast<int>(level) > current) return;
+    if (static_cast<int>(level) > current)
+        return;
 
     char body[512];
     va_list ap;
@@ -97,18 +103,18 @@ void LogEvent(LogLevel level, const char* event, const char* fmt, ...) {
     std::vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
 
-    static const char* kNames[6] = { "OFF", "ERROR", "WARN ", "INFO ", "DEBUG", "TRACE" };
+    static const char* kNames[6] = {"OFF", "ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"};
     int idx = static_cast<int>(level);
-    if (idx < 0 || idx > 5) idx = 5;
+    if (idx < 0 || idx > 5)
+        idx = 5;
 
     unsigned long tid = CurrentTid();
 
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    std::fprintf(stderr, "[FastAlloc][%s][tid=%lu][%s] %s\n",
-                 kNames[idx], tid, event, body);
+    std::scoped_lock lock(g_log_mutex);
+    std::fprintf(stderr, "[FastAlloc][%s][tid=%lu][%s] %s\n", kNames[idx], tid, event, body);
 }
 
-#else  // !FASTALLOC_LOGGING_ENABLED
+#else // !FASTALLOC_LOGGING_ENABLED
 // Inline no-ops declared in the header.
 #endif
 
@@ -149,11 +155,15 @@ inline void BumpLive(uint64_t n, std::size_t bytes) {
     std::size_t by = g_live_bytes.load(std::memory_order_relaxed);
     if (b < kPeakSanityCeiling) {
         std::size_t pb = g_peak_live_blocks.load(std::memory_order_relaxed);
-        while (b > pb && !g_peak_live_blocks.compare_exchange_weak(pb, b, std::memory_order_relaxed)) {}
+        while (b > pb &&
+               !g_peak_live_blocks.compare_exchange_weak(pb, b, std::memory_order_relaxed)) {
+        }
     }
     if (by < kPeakSanityCeiling) {
         std::size_t pby = g_peak_live_bytes.load(std::memory_order_relaxed);
-        while (by > pby && !g_peak_live_bytes.compare_exchange_weak(pby, by, std::memory_order_relaxed)) {}
+        while (by > pby &&
+               !g_peak_live_bytes.compare_exchange_weak(pby, by, std::memory_order_relaxed)) {
+        }
     }
 }
 inline void DropLive(uint64_t n, std::size_t bytes) {
@@ -176,7 +186,7 @@ void CountSmallAlloc(uint64_t n, std::size_t bytes) {
     g_small_allocs.fetch_add(n, std::memory_order_relaxed);
     BumpLive(n, bytes);
 }
-void CountSmallFree (uint64_t n, std::size_t bytes) {
+void CountSmallFree(uint64_t n, std::size_t bytes) {
     g_small_frees.fetch_add(n, std::memory_order_relaxed);
     DropLive(n, bytes);
 }
@@ -184,29 +194,56 @@ void CountLargeAlloc(uint64_t n, std::size_t bytes) {
     g_large_allocs.fetch_add(n, std::memory_order_relaxed);
     BumpLive(n, bytes);
 }
-void CountLargeFree (uint64_t n, std::size_t bytes) {
+void CountLargeFree(uint64_t n, std::size_t bytes) {
     g_large_frees.fetch_add(n, std::memory_order_relaxed);
     DropLive(n, bytes);
 }
-void CountRealloc(uint64_t n) { g_reallocs.fetch_add(n, std::memory_order_relaxed); }
-void CountOsAlloc(std::size_t bytes) { ++g_os_allocs; g_os_bytes_live.fetch_add(bytes, std::memory_order_relaxed); }
-void CountOsFree (std::size_t bytes) { ++g_os_frees;  g_os_bytes_live.fetch_sub(bytes, std::memory_order_relaxed); }
-void CountPageCacheHit()  { ++g_page_cache_hits; }
-void CountPageCacheStore(std::size_t bytes) { g_page_cache_bytes.fetch_add(bytes, std::memory_order_relaxed); }
-void CountPageCacheEvict(std::size_t bytes) { g_page_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed); ++g_page_cache_evictions; }
+void CountRealloc(uint64_t n) {
+    g_reallocs.fetch_add(n, std::memory_order_relaxed);
+}
+void CountOsAlloc(std::size_t bytes) {
+    ++g_os_allocs;
+    g_os_bytes_live.fetch_add(bytes, std::memory_order_relaxed);
+}
+void CountOsFree(std::size_t bytes) {
+    ++g_os_frees;
+    g_os_bytes_live.fetch_sub(bytes, std::memory_order_relaxed);
+}
+void CountPageCacheHit() {
+    ++g_page_cache_hits;
+}
+void CountPageCacheStore(std::size_t bytes) {
+    g_page_cache_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+void CountPageCacheEvict(std::size_t bytes) {
+    g_page_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    ++g_page_cache_evictions;
+}
 // A span popped back into service leaves the cache: subtract the
 // parked-bytes stat without counting an eviction. Adjusting only the
 // internal retention counter would strand the public page_cache_bytes
 // on every store->hit cycle.
-void CountPageCacheRemove(std::size_t bytes) { g_page_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed); }
+void CountPageCacheRemove(std::size_t bytes) {
+    g_page_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
 // A span dropped on free because a retention cap was full never parked
 // any bytes: count the eviction decision but leave the parked-bytes stat
 // alone (subtracting never-stored bytes would drive the stat negative).
-void CountPageCacheBypass() { ++g_page_cache_evictions; }
-void CountPendingPush() { ++g_pending_pushes; }
-void CountTlsMisses()  { ++g_tls_misses; }
-void CountTlsCreate()  { ++g_tls_created; }
-void CountTlsDestroy()  { ++g_tls_destroyed; }
+void CountPageCacheBypass() {
+    ++g_page_cache_evictions;
+}
+void CountPendingPush() {
+    ++g_pending_pushes;
+}
+void CountTlsMisses() {
+    ++g_tls_misses;
+}
+void CountTlsCreate() {
+    ++g_tls_created;
+}
+void CountTlsDestroy() {
+    ++g_tls_destroyed;
+}
 
 void Snapshot(FastAllocStats& out) {
     out.small_allocs = g_small_allocs.load(std::memory_order_relaxed);
@@ -261,7 +298,9 @@ constexpr std::uintptr_t kTombstoneBits = 0x1;
 inline bool IsTombstone(void* p) {
     return reinterpret_cast<std::uintptr_t>(p) == kTombstoneBits;
 }
-inline void* Tombstone() { return reinterpret_cast<void*>(kTombstoneBits); }
+inline void* Tombstone() {
+    return reinterpret_cast<void*>(kTombstoneBits);
+}
 
 constexpr std::size_t kInitialShardCapacity = 1024; // power of two
 } // namespace
@@ -283,14 +322,13 @@ AllocRegistry::AllocRegistry() {
         // the FASTALLOC_DEBUG contract (fatal-by-design, never silently
         // weakened - AGENTS.md 2.1/7). Same treatment as the 100%-full
         // shard bail in Insert/Erase below.
-        AllocRecord* table = static_cast<AllocRecord*>(
-            std::malloc(kInitialShardCapacity * sizeof(AllocRecord)));
+        AllocRecord* table =
+            static_cast<AllocRecord*>(std::malloc(kInitialShardCapacity * sizeof(AllocRecord)));
         if (!table) {
-            std::fprintf(stderr,
-                         "FastAlloc FATAL: AllocRegistry shard table "
-                         "allocation failed at startup (std::malloc OOM); "
-                         "refusing to run a debug build with a dead "
-                         "registry - aborting.\n");
+            std::fprintf(stderr, "FastAlloc FATAL: AllocRegistry shard table "
+                                 "allocation failed at startup (std::malloc OOM); "
+                                 "refusing to run a debug build with a dead "
+                                 "registry - aborting.\n");
             std::fflush(stderr);
             std::abort();
         }
@@ -301,7 +339,8 @@ AllocRegistry::AllocRegistry() {
 }
 
 AllocRegistry::~AllocRegistry() {
-    for (auto& s : shards_) std::free(s.table);
+    for (auto& s : shards_)
+        std::free(s.table);
 }
 
 void AllocRegistry::GrowShard(Shard& shard) {
@@ -310,18 +349,19 @@ void AllocRegistry::GrowShard(Shard& shard) {
     // from 1024, i.e. never in practice - but the multiply is unchecked
     // otherwise, and a wrapped byte count would ask malloc for a small
     // buffer and then index it far out of bounds during the rehash copy.
-    if (shard.capacity > (std::numeric_limits<std::size_t>::max)() /
-                              (2 * sizeof(AllocRecord))) {
+    if (shard.capacity > (std::numeric_limits<std::size_t>::max)() / (2 * sizeof(AllocRecord))) {
         return; // stay at current capacity; load factor degrades, stays correct
     }
     std::size_t new_cap = shard.capacity * 2;
     AllocRecord* nt = static_cast<AllocRecord*>(std::malloc(new_cap * sizeof(AllocRecord)));
-    if (!nt) return; // stay at current capacity; load factor degrades but stays correct
+    if (!nt)
+        return; // stay at current capacity; load factor degrades but stays correct
     std::memset(nt, 0, new_cap * sizeof(AllocRecord));
     for (std::size_t i = 0; i < shard.capacity; ++i) {
         if (shard.table[i].ptr && !IsTombstone(shard.table[i].ptr)) {
             std::size_t slot = HashPtr(shard.table[i].ptr, new_cap - 1);
-            while (nt[slot].ptr) slot = (slot + 1) & (new_cap - 1);
+            while (nt[slot].ptr)
+                slot = (slot + 1) & (new_cap - 1);
             nt[slot] = shard.table[i];
         }
     }
@@ -333,11 +373,12 @@ void AllocRegistry::GrowShard(Shard& shard) {
 
 bool AllocRegistry::Insert(const AllocRecord& rec, AllocRecord* existing) {
     Shard& s = shards_[HashShard(rec.ptr)];
-    std::lock_guard<std::mutex> lock(s.mtx);
+    std::scoped_lock lock(s.mtx);
 
     // Rehash on high load INCLUDING tombstones: insert/erase churn creates
     // tombstones which would otherwise slow probes indefinitely.
-    if ((s.count + s.tombstones) * 10 >= s.capacity * 7) GrowShard(s);
+    if ((s.count + s.tombstones) * 10 >= s.capacity * 7)
+        GrowShard(s);
 
     // Pre-check: if GrowShard failed under OOM and the shard is completely
     // full (no empty slot, no tombstone), the insert cannot succeed - fail
@@ -375,9 +416,11 @@ bool AllocRegistry::Insert(const AllocRecord& rec, AllocRecord* existing) {
             ReportViolation(info);
         }
         if (IsTombstone(s.table[slot].ptr)) {
-            if (first_tombstone == static_cast<std::size_t>(-1)) first_tombstone = slot;
+            if (first_tombstone == static_cast<std::size_t>(-1))
+                first_tombstone = slot;
         } else if (s.table[slot].ptr == rec.ptr) {
-            if (existing) *existing = s.table[slot];
+            if (existing)
+                *existing = s.table[slot];
             return false; // already live -> double allocation / double free
         }
         slot = (slot + 1) & (s.capacity - 1);
@@ -395,7 +438,7 @@ bool AllocRegistry::Insert(const AllocRecord& rec, AllocRecord* existing) {
 
 bool AllocRegistry::Erase(void* ptr, AllocRecord* out) {
     Shard& s = shards_[HashShard(ptr)];
-    std::lock_guard<std::mutex> lock(s.mtx);
+    std::scoped_lock lock(s.mtx);
     std::size_t slot = HashPtr(ptr, s.capacity - 1);
     std::size_t probes = 0;
     while (s.table[slot].ptr) {
@@ -413,8 +456,10 @@ bool AllocRegistry::Erase(void* ptr, AllocRecord* out) {
             ReportViolation(info);
         }
         if (!IsTombstone(s.table[slot].ptr) && s.table[slot].ptr == ptr) {
-            if (out) *out = s.table[slot];
-            if (s.live_bytes >= s.table[slot].size) s.live_bytes -= s.table[slot].size;
+            if (out)
+                *out = s.table[slot];
+            if (s.live_bytes >= s.table[slot].size)
+                s.live_bytes -= s.table[slot].size;
             // Tombstone (not nullptr!) keeps probe chains intact: a later
             // lookup for an entry placed beyond this slot must still scan on.
             s.table[slot].ptr = Tombstone();
@@ -429,32 +474,38 @@ bool AllocRegistry::Erase(void* ptr, AllocRecord* out) {
 
 std::size_t AllocRegistry::live_count() const {
     std::size_t n = 0;
-    for (auto& s : shards_) { std::lock_guard<std::mutex> lock(s.mtx); n += s.count; }
+    for (auto& s : shards_) {
+        std::scoped_lock lock(s.mtx);
+        n += s.count;
+    }
     return n;
 }
 
 std::size_t AllocRegistry::live_bytes() const {
     std::size_t n = 0;
-    for (auto& s : shards_) { std::lock_guard<std::mutex> lock(s.mtx); n += s.live_bytes; }
+    for (auto& s : shards_) {
+        std::scoped_lock lock(s.mtx);
+        n += s.live_bytes;
+    }
     return n;
 }
 
 void AllocRegistry::DumpLeaks() {
     std::fprintf(stderr, "\n================ FastAlloc LEAK REPORT ================\n");
     std::size_t total = 0, total_bytes = 0;
-    for (std::size_t si = 0; si < kShardCount; ++si) {
-        Shard& s = const_cast<Shard&>(shards_[si]);
-        std::lock_guard<std::mutex> lock(s.mtx);
+    for (auto& shard : shards_) {
+        Shard& s = const_cast<Shard&>(shard);
+        std::scoped_lock lock(s.mtx);
         for (std::size_t i = 0; i < s.capacity; ++i) {
-            if (!s.table[i].ptr || IsTombstone(s.table[i].ptr)) continue;
+            if (!s.table[i].ptr || IsTombstone(s.table[i].ptr))
+                continue;
             ++total;
             total_bytes += s.table[i].size;
-            std::fprintf(stderr,
-                "  LEAK ptr=%p size=%zu (usable=%zu) class=%s seq=%zu tid=%llu\n",
-                s.table[i].ptr, s.table[i].size, s.table[i].usable,
-                s.table[i].class_or_large == 0xFFFFFFFFu ? "LARGE" : "small",
-                s.table[i].sequence,
-                static_cast<unsigned long long>(s.table[i].thread_id));
+            std::fprintf(stderr, "  LEAK ptr=%p size=%zu (usable=%zu) class=%s seq=%zu tid=%llu\n",
+                         s.table[i].ptr, s.table[i].size, s.table[i].usable,
+                         s.table[i].class_or_large == 0xFFFFFFFFu ? "LARGE" : "small",
+                         s.table[i].sequence,
+                         static_cast<unsigned long long>(s.table[i].thread_id));
         }
     }
     if (total == 0) {
@@ -467,7 +518,7 @@ void AllocRegistry::DumpLeaks() {
 
 void AllocRegistry::ResetForTesting() {
     for (auto& s : shards_) {
-        std::lock_guard<std::mutex> lock(s.mtx);
+        std::scoped_lock lock(s.mtx);
         std::memset(s.table, 0, s.capacity * sizeof(AllocRecord));
         s.count = 0;
         s.tombstones = 0;
@@ -480,7 +531,7 @@ void AllocRegistry::ResetForTesting() {
 // Violation reporting
 // ===========================================================================
 namespace {
-std::atomic<ViolationHandler> g_handler{ nullptr };
+std::atomic<ViolationHandler> g_handler{nullptr};
 
 // Marked [[noreturn]] (it always ends in std::abort()): ReportViolation can
 // then call it unconditionally as its final statement without any code after
@@ -489,18 +540,39 @@ std::atomic<ViolationHandler> g_handler{ nullptr };
 [[noreturn]] void DefaultViolationHandler(const ViolationInfo& info) {
     const char* what = "unknown";
     switch (info.kind) {
-        case Violation::DoubleFree:        what = "DOUBLE FREE"; break;
-        case Violation::InvalidFree:       what = "INVALID FREE (pointer not from FastAlloc)"; break;
-        case Violation::FrontCanaryBroken: what = "BUFFER UNDERFLOW (front canary destroyed)"; break;
-        case Violation::RearCanaryBroken:  what = "BUFFER OVERFLOW (rear red zone destroyed)"; break;
-        case Violation::PoisonDisturbed:   what = "USE-AFTER-FREE WRITE (freed block modified)"; break;
-        case Violation::BadSlabMagic:      what = "CORRUPT SLAB HEADER (bad magic)"; break;
-        case Violation::BadLargeMagic:     what = "CORRUPT LARGE HEADER (bad magic)"; break;
-        case Violation::RegistryInconsistency: what = "REGISTRY INCONSISTENCY"; break;
-        case Violation::InternalInvariant: what = "INTERNAL INVARIANT VIOLATED"; break;
-        case Violation::BadBlockHeader:
-            what = "CORRUPT BLOCK HEADER (block is not part of the slab it names)";
-            break;
+    case Violation::None:
+        what = "NONE (unclassified)";
+        break;
+    case Violation::DoubleFree:
+        what = "DOUBLE FREE";
+        break;
+    case Violation::InvalidFree:
+        what = "INVALID FREE (pointer not from FastAlloc)";
+        break;
+    case Violation::FrontCanaryBroken:
+        what = "BUFFER UNDERFLOW (front canary destroyed)";
+        break;
+    case Violation::RearCanaryBroken:
+        what = "BUFFER OVERFLOW (rear red zone destroyed)";
+        break;
+    case Violation::PoisonDisturbed:
+        what = "USE-AFTER-FREE WRITE (freed block modified)";
+        break;
+    case Violation::BadSlabMagic:
+        what = "CORRUPT SLAB HEADER (bad magic)";
+        break;
+    case Violation::BadLargeMagic:
+        what = "CORRUPT LARGE HEADER (bad magic)";
+        break;
+    case Violation::RegistryInconsistency:
+        what = "REGISTRY INCONSISTENCY";
+        break;
+    case Violation::InternalInvariant:
+        what = "INTERNAL INVARIANT VIOLATED";
+        break;
+    case Violation::BadBlockHeader:
+        what = "CORRUPT BLOCK HEADER (block is not part of the slab it names)";
+        break;
     }
     std::fprintf(stderr, "\n*** FastAlloc FATAL: %s ***\n", what);
     std::fprintf(stderr, "    pointer : %p\n", info.ptr);
@@ -508,9 +580,8 @@ std::atomic<ViolationHandler> g_handler{ nullptr };
     std::fprintf(stderr, "    where   : %s\n", info.where);
     std::fprintf(stderr, "    caller  : %p\n", info.caller);
     if (info.has_record) {
-        std::fprintf(stderr, "    alloc'd : size=%zu seq=%zu tid=%llu\n",
-                     info.record.size, info.record.sequence,
-                     static_cast<unsigned long long>(info.record.thread_id));
+        std::fprintf(stderr, "    alloc'd : size=%zu seq=%zu tid=%llu\n", info.record.size,
+                     info.record.sequence, static_cast<unsigned long long>(info.record.thread_id));
     }
 #if FASTALLOC_HAVE_BACKTRACE
     void* frames[32];
@@ -569,10 +640,12 @@ bool PoisonIntact(const void* user, std::size_t bytes) {
     const unsigned char* p = static_cast<const unsigned char*>(user);
     std::size_t n = std::min(bytes, kPoisonCheckBytes);
     for (std::size_t i = 0; i < n; ++i)
-        if (p[i] != debug::POISON_FREE) return false;
+        if (p[i] != debug::POISON_FREE)
+            return false;
     if (bytes > 2 * kPoisonCheckBytes) {
         for (std::size_t i = bytes - kPoisonCheckBytes; i < bytes; ++i)
-            if (p[i] != debug::POISON_FREE) return false;
+            if (p[i] != debug::POISON_FREE)
+                return false;
     }
     return true;
 }
@@ -587,9 +660,8 @@ void FastDumpLeaksImpl() {
 #if FASTALLOC_DEBUG_ENABLED
     AllocRegistry::GetInstance().DumpLeaks();
 #else
-    std::fprintf(stderr,
-        "[FastAlloc] leak dump requested but FASTALLOC_DEBUG is not enabled;\n"
-        "[FastAlloc] rebuild with -DFASTALLOC_DEBUG for exact leak tracking.\n");
+    std::fprintf(stderr, "[FastAlloc] leak dump requested but FASTALLOC_DEBUG is not enabled;\n"
+                         "[FastAlloc] rebuild with -DFASTALLOC_DEBUG for exact leak tracking.\n");
 #endif
 }
 

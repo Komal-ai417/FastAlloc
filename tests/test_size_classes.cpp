@@ -37,15 +37,15 @@ void ExerciseSize(std::size_t s) {
 
 TEST(SizeClassTest, AllClassBoundaries) {
     // Every 16-byte boundary from 1..512 plus the high end.
-    for (std::size_t s = 1; s <= 512; ++s) ExerciseSize(s);
+    for (std::size_t s = 1; s <= 512; ++s)
+        ExerciseSize(s);
 }
 
 TEST(SizeClassTest, HighClassBoundaries) {
-    const std::size_t sizes[] = {
-        511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049,
-        4095, 4096, 4097, 8160, 8175, 8176, 8177, 8192
-    };
-    for (std::size_t s : sizes) ExerciseSize(s);
+    const std::size_t sizes[] = {511,  512,  513,  1023, 1024, 1025, 2047, 2048, 2049,
+                                 4095, 4096, 4097, 8160, 8175, 8176, 8177, 8192};
+    for (std::size_t s : sizes)
+        ExerciseSize(s);
 }
 
 TEST(SizeClassTest, ThresholdIsExactly8176) {
@@ -78,7 +78,8 @@ TEST(SizeClassTest, ManyBlocksSameClass) {
     for (int i = 0; i < 5000; ++i) {
         EXPECT_EQ(*static_cast<uint64_t*>(ptrs[i]), static_cast<uint64_t>(i));
     }
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
 }
 
 TEST(SizeClassTest, MixedSizesInterleaved) {
@@ -106,7 +107,8 @@ TEST(SizeClassTest, ReallocAcrossClasses) {
     // Grow and shrink across multiple class boundaries; data must survive.
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(16));
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 16; ++i) p[i] = static_cast<unsigned char>(i);
+    for (int i = 0; i < 16; ++i)
+        p[i] = static_cast<unsigned char>(i);
 
     std::size_t cur = 16;
     for (std::size_t next : {17u, 100u, 600u, 4096u, 8176u, 300u, 40u, 17u}) {
@@ -127,16 +129,19 @@ TEST(SizeClassTest, ReallocAcrossClasses) {
 TEST(SizeClassTest, ReallocSmallToLargeAndBack) {
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(100));
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 100; ++i) p[i] = static_cast<unsigned char>(0x40 + i);
+    for (int i = 0; i < 100; ++i)
+        p[i] = static_cast<unsigned char>(0x40 + i);
 
     p = static_cast<unsigned char*>(fast_realloc(p, 100 * 1024)); // small -> large
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 100; ++i) EXPECT_EQ(p[i], static_cast<unsigned char>(0x40 + i));
+    for (int i = 0; i < 100; ++i)
+        EXPECT_EQ(p[i], static_cast<unsigned char>(0x40 + i));
     p[100 * 1024 - 1] = 0x55;
 
     p = static_cast<unsigned char*>(fast_realloc(p, 200)); // large -> small
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 100; ++i) EXPECT_EQ(p[i], static_cast<unsigned char>(0x40 + i));
+    for (int i = 0; i < 100; ++i)
+        EXPECT_EQ(p[i], static_cast<unsigned char>(0x40 + i));
 
     fast_free(p);
 }
@@ -172,15 +177,15 @@ TEST(SizeClassTest, SizeToClassBoundaries) {
     // request + header. The 8 reserve bytes of a debug build move the same
     // requests one class up.
 #if FASTALLOC_DEBUG_ENABLED
-    EXPECT_EQ(RequestToClass(0), std::size_t{1});   //  0 + 16 + 8 -> 32-byte block
-    EXPECT_EQ(RequestToClass(1), std::size_t{1});   //  1 + 16 + 8 -> 32-byte block
-    EXPECT_EQ(RequestToClass(16), std::size_t{2});  // 16 + 16 + 8 -> 48-byte block
-    EXPECT_EQ(RequestToClass(15), std::size_t{2});  // 15 + 16 + 8 -> 48-byte block
+    EXPECT_EQ(RequestToClass(0), std::size_t{1});  //  0 + 16 + 8 -> 32-byte block
+    EXPECT_EQ(RequestToClass(1), std::size_t{1});  //  1 + 16 + 8 -> 32-byte block
+    EXPECT_EQ(RequestToClass(16), std::size_t{2}); // 16 + 16 + 8 -> 48-byte block
+    EXPECT_EQ(RequestToClass(15), std::size_t{2}); // 15 + 16 + 8 -> 48-byte block
 #else
-    EXPECT_EQ(RequestToClass(0), std::size_t{0});   //  0 + 16 -> 16-byte block
-    EXPECT_EQ(RequestToClass(1), std::size_t{1});   //  1 + 16 -> 32-byte block
-    EXPECT_EQ(RequestToClass(16), std::size_t{1});  // 16 + 16 -> 32-byte block
-    EXPECT_EQ(RequestToClass(15), std::size_t{1});  // 15 + 16 -> 32-byte block
+    EXPECT_EQ(RequestToClass(0), std::size_t{0});  //  0 + 16 -> 16-byte block
+    EXPECT_EQ(RequestToClass(1), std::size_t{1});  //  1 + 16 -> 32-byte block
+    EXPECT_EQ(RequestToClass(16), std::size_t{1}); // 16 + 16 -> 32-byte block
+    EXPECT_EQ(RequestToClass(15), std::size_t{1}); // 15 + 16 -> 32-byte block
 #endif
 
     // The maximum small request maps to the last class.
@@ -193,8 +198,7 @@ TEST(SizeClassTest, UsableSizeNeverBelowRequest) {
     for (std::size_t size = 0; size <= MaxSmallRequest(); ++size) {
         const std::size_t cls = RequestToClass(size);
         ASSERT_LT(cls, NUM_SIZE_CLASSES) << "size=" << size;
-        ASSERT_GE(UsableSize(cls), size)
-            << "size=" << size << " usable=" << UsableSize(cls);
+        ASSERT_GE(UsableSize(cls), size) << "size=" << size << " usable=" << UsableSize(cls);
     }
 }
 
@@ -203,9 +207,9 @@ TEST(SizeClassTest, MaxSmallRequestBoundary) {
     // build reserves RED_ZONE_RESERVE (8) tail bytes for the rear red zone.
     const std::size_t expected = MAX_SLAB_SIZE - USER_OFFSET
 #if FASTALLOC_DEBUG_ENABLED
-        - std::size_t{8}
+                                 - std::size_t{8}
 #endif
-        ;
+    ;
     EXPECT_EQ(MaxSmallRequest(), expected);
 
     // Behavioural half of the boundary: the last small request is served by
@@ -247,7 +251,7 @@ TEST(SizeClassTest, LargeClassesAreLog2Spans) {
     EXPECT_EQ(LargeSizeToClass(4097), std::size_t{1});
     EXPECT_EQ(LargeSizeToClass(8192), std::size_t{1});
     EXPECT_EQ(LargeSizeToClass(8193), std::size_t{2});
-    EXPECT_EQ(LargeSizeToClass(std::size_t{1} << 20), std::size_t{8});  // 1 MiB
+    EXPECT_EQ(LargeSizeToClass(std::size_t{1} << 20), std::size_t{8}); // 1 MiB
     // The logarithmic growth continues to the largest representable size:
     // 2^45 has its highest set bit at 44 -> 44 - 12 + 1 = 33.
     EXPECT_EQ(LargeSizeToClass(std::size_t{1} << 45), std::size_t{33});

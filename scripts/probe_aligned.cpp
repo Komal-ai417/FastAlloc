@@ -20,8 +20,8 @@ int main() {
     int failures = 0;
 
     // Sizes around the wrap of size + alignment + 32 (alignment = 4096).
-    for (std::size_t sz : { max, max - 1, max - 32, max - 33, max - 4096,
-                            max - 4127, max - 4128, max - 4129 }) {
+    for (std::size_t sz :
+         {max, max - 1, max - 32, max - 33, max - 4096, max - 4127, max - 4128, max - 4129}) {
         errno = 0;
         void* p = fast_aligned_alloc(4096, sz);
         if (p) {
@@ -29,8 +29,9 @@ int main() {
             ++failures;
             fast_free(p);
         } else if (errno != ENOMEM) {
-            std::printf("FAIL: aligned_alloc(4096, SIZE_MAX-%zu) failed with errno %d, not ENOMEM\n",
-                        max - sz, errno);
+            std::printf(
+                "FAIL: aligned_alloc(4096, SIZE_MAX-%zu) failed with errno %d, not ENOMEM\n",
+                max - sz, errno);
             ++failures;
         }
     }
@@ -46,24 +47,31 @@ int main() {
                         static_cast<void*>(ok));
             ++failures;
         }
-        for (int i = 0; i < 1000; ++i) ok[i] = static_cast<unsigned char>(i);
+        for (int i = 0; i < 1000; ++i)
+            ok[i] = static_cast<unsigned char>(i);
         fast_free(ok);
     }
 
     // Growing an aligned block to a size near SIZE_MAX fails and keeps it.
     unsigned char* a = static_cast<unsigned char*>(fast_aligned_alloc(128, 4096));
-    if (!a) { std::printf("SETUP-FAIL: cannot allocate an aligned 4096-byte block\n"); return 1; }
-    for (std::size_t i = 0; i < 4096; ++i) a[i] = static_cast<unsigned char>(i * 7);
+    if (!a) {
+        std::printf("SETUP-FAIL: cannot allocate an aligned 4096-byte block\n");
+        return 1;
+    }
+    for (std::size_t i = 0; i < 4096; ++i)
+        a[i] = static_cast<unsigned char>(i * 7);
     errno = 0;
     void* r = fast_realloc(a, max - 100);
     if (r) {
         std::printf("FAIL: realloc(aligned 4096, SIZE_MAX-100) returned %p\n", r);
         ++failures;
-        if (r != a) fast_free(r);
+        if (r != a)
+            fast_free(r);
     } else {
         if (errno != ENOMEM) {
-            std::printf("FAIL: realloc(aligned 4096, SIZE_MAX-100) failed with errno %d, not ENOMEM\n",
-                        errno);
+            std::printf(
+                "FAIL: realloc(aligned 4096, SIZE_MAX-100) failed with errno %d, not ENOMEM\n",
+                errno);
             ++failures;
         }
         for (std::size_t i = 0; i < 4096; ++i) {
@@ -77,7 +85,7 @@ int main() {
     }
 
     // Alignments outside the supported range are refused with EINVAL.
-    for (std::size_t alignment : { 0u, 3u, 48u, 8192u }) {
+    for (std::size_t alignment : {0u, 3u, 48u, 8192u}) {
         errno = 0;
         void* p = fast_aligned_alloc(alignment, 64);
         if (p) {

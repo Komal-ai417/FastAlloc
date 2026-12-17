@@ -22,8 +22,10 @@ TEST(StatsBalanceTest, ReallocGrowShrinkFreeNetsToZero) {
     {
         std::vector<void*> warm;
         warm.reserve(64);
-        for (int i = 0; i < 64; ++i) warm.push_back(fast_malloc(1000));
-        for (void* p : warm) fast_free(p);
+        for (int i = 0; i < 64; ++i)
+            warm.push_back(fast_malloc(1000));
+        for (void* p : warm)
+            fast_free(p);
     }
 
     FastAllocStats before = fast_alloc_stats();
@@ -34,9 +36,9 @@ TEST(StatsBalanceTest, ReallocGrowShrinkFreeNetsToZero) {
     {
         void* p = fast_malloc(3000000);
         ASSERT_NE(p, nullptr);
-        p = fast_realloc(p, 6000005);   // grow: page count increases
+        p = fast_realloc(p, 6000005); // grow: page count increases
         ASSERT_NE(p, nullptr);
-        p = fast_realloc(p, 1500001);   // shrink: >= 1 page released
+        p = fast_realloc(p, 1500001); // shrink: >= 1 page released
         ASSERT_NE(p, nullptr);
         fast_free(p);
     }
@@ -96,9 +98,11 @@ TEST(StatsBalanceTest, CrossThreadPeakSanity) {
                     std::vector<void*> live;
                     live.reserve(64);
                     std::size_t sz = 32 + (t * 7 + r * 13) % 4000;
-                    for (int i = 0; i < 64; ++i) live.push_back(fast_malloc(sz));
+                    for (int i = 0; i < 64; ++i)
+                        live.push_back(fast_malloc(sz));
                     if ((t + r) % 2 == 0) {
-                        for (void* p : live) fast_free(p);
+                        for (void* p : live)
+                            fast_free(p);
                     } else {
                         // Interleaved pattern: free two thirds, allocate a
                         // fresh wave while the rest are still live, then free
@@ -106,18 +110,23 @@ TEST(StatsBalanceTest, CrossThreadPeakSanity) {
                         // (double frees are dropped by the release stamp guard
                         // but still count free bytes, breaking balance).
                         for (std::size_t i = 0; i < live.size(); ++i)
-                            if (i % 3 != 0) fast_free(live[i]);
+                            if (i % 3 != 0)
+                                fast_free(live[i]);
                         std::vector<void*> second;
                         second.reserve(16);
-                        for (int i = 0; i < 16; ++i) second.push_back(fast_malloc(sz));
+                        for (int i = 0; i < 16; ++i)
+                            second.push_back(fast_malloc(sz));
                         for (std::size_t i = 0; i < live.size(); ++i)
-                            if (i % 3 == 0) fast_free(live[i]);
-                        for (void* p : second) fast_free(p);
+                            if (i % 3 == 0)
+                                fast_free(live[i]);
+                        for (void* p : second)
+                            fast_free(p);
                     }
                 }
             });
         }
-        for (auto& th : threads) th.join();
+        for (auto& th : threads)
+            th.join();
     }
     FastAllocStats after = fast_alloc_stats();
     // Peaks must stay under the sanity ceiling (a wrapped snapshot would
@@ -155,7 +164,8 @@ TEST(StatsBalanceTest, AllocFreeCountersBalance) {
         EXPECT_EQ(mid.large_allocs, before.large_allocs);
         allocs_at_mid = mid.small_allocs;
 
-        for (void* p : ptrs) fast_free(p);
+        for (void* p : ptrs)
+            fast_free(p);
     }
     const FastAllocStats after = fast_alloc_stats();
     // Freeing takes nothing back out of the allocator.
@@ -180,7 +190,8 @@ TEST(StatsBalanceTest, LargeAllocFreeBalance) {
         EXPECT_EQ(mid.large_allocs - before.large_allocs, 16u);
         EXPECT_EQ(mid.small_allocs, before.small_allocs);
 
-        for (void* p : ptrs) fast_free(p);
+        for (void* p : ptrs)
+            fast_free(p);
     }
     const FastAllocStats after = fast_alloc_stats();
     EXPECT_EQ(after.large_frees - before.large_frees, 16u);
@@ -241,7 +252,8 @@ TEST(StatsBalanceTest, PageCacheParkedBytesBalance) {
             ASSERT_NE(p, nullptr);
             ptrs.push_back(p);
         }
-        for (void* p : ptrs) fast_free(p);
+        for (void* p : ptrs)
+            fast_free(p);
         fast_alloc_purge_thread_cache();
 
         const std::size_t parked = fast_alloc_stats().page_cache_bytes;
@@ -284,14 +296,14 @@ TEST(StatsBalanceTest, PurgeThreadCacheFlushesTlsBins) {
     void* warm = fast_malloc(48);
     ASSERT_NE(warm, nullptr);
     const std::size_t misses = fast_alloc_stats().tls_cache_misses;
-    fast_free(warm);                     // the block goes into this thread's bin
-    void* hit = fast_malloc(48);         // served from the bin: no refill
+    fast_free(warm);             // the block goes into this thread's bin
+    void* hit = fast_malloc(48); // served from the bin: no refill
     ASSERT_NE(hit, nullptr);
     EXPECT_EQ(fast_alloc_stats().tls_cache_misses, misses);
     fast_free(hit);
 
     fast_alloc_purge_thread_cache();
-    void* refilled = fast_malloc(48);    // bin emptied by the purge: refill
+    void* refilled = fast_malloc(48); // bin emptied by the purge: refill
     ASSERT_NE(refilled, nullptr);
     EXPECT_EQ(fast_alloc_stats().tls_cache_misses, misses + 1);
     fast_free(refilled);
@@ -333,8 +345,10 @@ TEST(StatsBalanceTest, PurgeThreadCacheFlushesTlsBins) {
     }
 
     // Free the second wave, then the first.
-    for (void* p : second) fast_free(p);
-    for (void* p : first) fast_free(p);
+    for (void* p : second)
+        fast_free(p);
+    for (void* p : first)
+        fast_free(p);
     const FastAllocStats after = fast_alloc_stats();
     EXPECT_EQ(after.small_allocs - before.small_allocs, 512u);
     EXPECT_EQ(after.small_frees - before.small_frees, 512u);
@@ -379,7 +393,8 @@ TEST(StatsBalanceTest, PeakLiveIsMonotoneAndSane) {
     EXPECT_GE(mid.peak_live_blocks, before.peak_live_blocks);
     EXPECT_GE(mid.peak_live_bytes, before.peak_live_bytes);
 
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
     const FastAllocStats after = fast_alloc_stats();
     EXPECT_GE(after.peak_live_blocks, after.current_live_blocks);
     EXPECT_GE(after.peak_live_blocks, mid.peak_live_blocks);
@@ -391,7 +406,7 @@ TEST(StatsBalanceTest, ReallocCounterMoves) {
     const FastAllocStats before = fast_alloc_stats();
     void* p = fast_malloc(64);
     ASSERT_NE(p, nullptr);
-    void* q = fast_realloc(p, 4096);         // grows across several classes
+    void* q = fast_realloc(p, 4096); // grows across several classes
     ASSERT_NE(q, nullptr);
     const FastAllocStats mid = fast_alloc_stats();
     EXPECT_EQ(mid.reallocs, before.reallocs + 1);

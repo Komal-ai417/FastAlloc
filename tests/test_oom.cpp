@@ -42,7 +42,7 @@ TEST(OomTest, SmallAllocationFailsCleanly) {
         held.push_back(p);
         ASSERT_LT(held.size(), 100000u) << "OOM never fired";
     }
-    EXPECT_FALSE(held.empty());   // the class worked before the failure
+    EXPECT_FALSE(held.empty()); // the class worked before the failure
     FastAllocTestSetOOMCountdown(0);
 
     // Allocator fully recovered:
@@ -51,7 +51,8 @@ TEST(OomTest, SmallAllocationFailsCleanly) {
     std::memset(q, 0, 1237);
     fast_free(q);
 
-    for (void* h : held) fast_free(h);
+    for (void* h : held)
+        fast_free(h);
 }
 
 TEST(OomTest, LargeAllocationFailsCleanly) {
@@ -124,7 +125,8 @@ TEST(OomTest, ThreadCacheStillServesFastPathDuringOom) {
         warm[i] = fast_malloc(48);
         ASSERT_NE(warm[i], nullptr);
     }
-    for (int i = 0; i < 64; ++i) fast_free(warm[i]);
+    for (int i = 0; i < 64; ++i)
+        fast_free(warm[i]);
 
     // OOM only affects the SLOW path (OS allocation): the TLS cache must
     // still hand out cached blocks.
@@ -191,7 +193,8 @@ TEST(OomTest, ReallocFailureReportsErrnoAndKeepsTheBlock) {
     EXPECT_EQ(fast_realloc(small, 1u << 20), nullptr);
     EXPECT_EQ(errno, ENOMEM);
     FastAllocTestSetOOMCountdown(0);
-    for (int i = 0; i < 100; ++i) ASSERT_EQ(small[i], 0x77) << "byte " << i;
+    for (int i = 0; i < 100; ++i)
+        ASSERT_EQ(small[i], 0x77) << "byte " << i;
 
     // Grow-copy path of an over-aligned block.
     unsigned char* aligned = static_cast<unsigned char*>(fast_aligned_alloc(64, 100));
@@ -204,12 +207,14 @@ TEST(OomTest, ReallocFailureReportsErrnoAndKeepsTheBlock) {
     EXPECT_EQ(fast_realloc(aligned, 1u << 20), nullptr);
     EXPECT_EQ(errno, ENOMEM);
     FastAllocTestSetOOMCountdown(0);
-    for (int i = 0; i < 100; ++i) ASSERT_EQ(aligned[i], 0x99) << "byte " << i;
+    for (int i = 0; i < 100; ++i)
+        ASSERT_EQ(aligned[i], 0x99) << "byte " << i;
 
     // Both blocks still resize and free normally afterwards.
     void* grown = fast_realloc(small, 1u << 20);
     ASSERT_NE(grown, nullptr);
-    for (int i = 0; i < 100; ++i) ASSERT_EQ(static_cast<unsigned char*>(grown)[i], 0x77) << "byte " << i;
+    for (int i = 0; i < 100; ++i)
+        ASSERT_EQ(static_cast<unsigned char*>(grown)[i], 0x77) << "byte " << i;
     fast_free(grown);
     fast_free(aligned);
 }

@@ -9,14 +9,12 @@
 #include <cerrno>
 #include <cstdlib>
 
-namespace FastAlloc {
-namespace detail {
+namespace FastAlloc::detail {
 
 // Largest number of megabytes the setting may name: a terabyte of retention,
 // and never more than the byte product can hold in Size (4095 MB where Size
 // is 32 bits wide).
-template <class Size>
-constexpr Size MaxSaneMb() {
+template <class Size> constexpr Size MaxSaneMb() {
     constexpr unsigned long long kTerabyteMb = (1ull << 40) / (1024 * 1024);
     constexpr unsigned long long kFittingMb =
         static_cast<unsigned long long>(~Size(0)) / (1024 * 1024);
@@ -27,8 +25,7 @@ constexpr Size MaxSaneMb() {
 // fully-parsed integer in (0, MaxSaneMb<Size>()], in megabytes. Any other
 // text (none, empty, zero, trailing garbage, out of range, or one strtoull
 // reports as overflowing) yields default_mb megabytes.
-template <class Size>
-Size PageCacheLimitBytes(const char* text, Size default_mb) {
+template <class Size> Size PageCacheLimitBytes(const char* text, Size default_mb) {
     static_assert(Size(0) - 1 > 0, "Size must be an unsigned integer type");
     Size mb = default_mb;
     if (text && *text) {
@@ -46,5 +43,4 @@ Size PageCacheLimitBytes(const char* text, Size default_mb) {
     return mb * 1024 * 1024;
 }
 
-} // namespace detail
-} // namespace FastAlloc
+} // namespace FastAlloc::detail

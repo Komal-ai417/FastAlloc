@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #ifdef _MSC_VER
-#include <malloc.h>  // _aligned_malloc, _aligned_free
+#include <malloc.h> // _aligned_malloc, _aligned_free
 #endif
 
 using namespace FastAlloc;
@@ -32,20 +32,21 @@ using namespace FastAlloc;
 // ---------------------------------------------------------------------------
 namespace {
 struct Obs {
-    std::vector<int> outcomes;     // 1 = success, 0 = null
-    std::vector<int> align_ok;     // 1 = alignment respected
-    std::vector<int> content_ok;   // 1 = realloc preserved prefix
+    std::vector<int> outcomes;   // 1 = success, 0 = null
+    std::vector<int> align_ok;   // 1 = alignment respected
+    std::vector<int> content_ok; // 1 = realloc preserved prefix
 };
 template <typename M, typename F, typename R, typename AL>
-Obs RunStream(unsigned seed, std::size_t ops, M malloc_fn, F free_fn,
-              R realloc_fn, AL aligned_fn) {
+Obs RunStream(unsigned seed, std::size_t ops, M malloc_fn, F free_fn, R realloc_fn, AL aligned_fn) {
     std::mt19937 rng(seed);
     Obs o;
     std::vector<std::pair<void*, std::size_t>> live;
     for (std::size_t op = 0; op < ops; ++op) {
         int a = static_cast<int>(rng() % 100);
-        if (live.size() >= 128) a = 95;
-        if (live.empty()) a = 10;
+        if (live.size() >= 128)
+            a = 95;
+        if (live.empty())
+            a = 10;
         if (a < 50) {
             std::size_t s = 1 + rng() % 8176;
             void* p = malloc_fn(s);
@@ -64,7 +65,11 @@ Obs RunStream(unsigned seed, std::size_t ops, M malloc_fn, F free_fn,
                 std::size_t chk = live[idx].second < ns ? live[idx].second : ns;
                 bool ok = true;
                 auto* c = static_cast<unsigned char*>(np);
-                for (std::size_t i = 0; i < chk; ++i) if (c[i] != 0xAB) { ok = false; break; }
+                for (std::size_t i = 0; i < chk; ++i)
+                    if (c[i] != 0xAB) {
+                        ok = false;
+                        break;
+                    }
                 o.content_ok.push_back(ok);
                 live[idx] = {np, ns};
                 std::memset(np, 0xAB, ns);
@@ -74,8 +79,12 @@ Obs RunStream(unsigned seed, std::size_t ops, M malloc_fn, F free_fn,
             std::size_t s = 1 + rng() % 4096;
             void* p = aligned_fn(al, s);
             o.outcomes.push_back(p ? 1 : 0);
-            if (p) o.align_ok.push_back((reinterpret_cast<uintptr_t>(p) & (al - 1)) == 0);
-            if (p) { std::memset(p, 0xAB, s); live.push_back({p, s}); }
+            if (p)
+                o.align_ok.push_back((reinterpret_cast<uintptr_t>(p) & (al - 1)) == 0);
+            if (p) {
+                std::memset(p, 0xAB, s);
+                live.push_back({p, s});
+            }
         } else {
             std::size_t idx = rng() % live.size();
             free_fn(live[idx].first);
@@ -83,16 +92,16 @@ Obs RunStream(unsigned seed, std::size_t ops, M malloc_fn, F free_fn,
             live.pop_back();
         }
     }
-    for (auto& kv : live) free_fn(kv.first);
+    for (auto& kv : live)
+        free_fn(kv.first);
     return o;
 }
 } // namespace
 
 TEST(AuditDifferential, FastAllocVsGlibc_ObservableEquivalence) {
     // FastAlloc run
-    Obs fa = RunStream(0x01A1, 20000,
-        [](std::size_t s) { return fast_malloc(s); },
-        [](void* p) { fast_free(p); },
+    Obs fa = RunStream(
+        0x01A1, 20000, [](std::size_t s) { return fast_malloc(s); }, [](void* p) { fast_free(p); },
         [](void* p, std::size_t n) { return fast_realloc(p, n); },
         [](std::size_t a, std::size_t s) { return fast_aligned_alloc(a, s); });
     // Reference run: the system allocator inside this process (glibc on
@@ -107,12 +116,13 @@ TEST(AuditDifferential, FastAllocVsGlibc_ObservableEquivalence) {
     // the reference run must come from a single allocation family: route
     // everything through the aligned heap. 16-byte alignment matches what
     // glibc malloc returns, keeping the observable contract equivalent.
-    Obs gl = RunStream(0x01A1, 20000,
-        [](std::size_t s) { return _aligned_malloc(s, 16); },
+    Obs gl = RunStream(
+        0x01A1, 20000, [](std::size_t s) { return _aligned_malloc(s, 16); },
         [](void* p) { _aligned_free(p); },
         [](void* p, std::size_t n) { return _aligned_realloc(p, n, 16); },
         [](std::size_t a, std::size_t s) -> void* {
-            if (a == 0 || (a & (a - 1)) != 0 || a > 4096) return nullptr;
+            if (a == 0 || (a & (a - 1)) != 0 || a > 4096)
+                return nullptr;
             std::size_t aligned_s = (s + a - 1) & ~(a - 1);
             return _aligned_malloc(aligned_s, a);
         });
@@ -121,22 +131,23 @@ TEST(AuditDifferential, FastAllocVsGlibc_ObservableEquivalence) {
     // in MinGW's <cstdlib>. Mirror the MSVC strategy: route everything
     // through the _aligned_* family so the single free lambda is always
     // correct (_aligned_free is required for _aligned_malloc blocks).
-    Obs gl = RunStream(0x01A1, 20000,
-        [](std::size_t s) { return _aligned_malloc(s, 16); },
+    Obs gl = RunStream(
+        0x01A1, 20000, [](std::size_t s) { return _aligned_malloc(s, 16); },
         [](void* p) { _aligned_free(p); },
         [](void* p, std::size_t n) { return _aligned_realloc(p, n, 16); },
         [](std::size_t a, std::size_t s) -> void* {
-            if (a == 0 || (a & (a - 1)) != 0 || a > 4096) return nullptr;
+            if (a == 0 || (a & (a - 1)) != 0 || a > 4096)
+                return nullptr;
             std::size_t aligned_s = (s + a - 1) & ~(a - 1);
             return _aligned_malloc(aligned_s, a);
         });
 #else
-    Obs gl = RunStream(0x01A1, 20000,
-        [](std::size_t s) { return std::malloc(s); },
-        [](void* p) { std::free(p); },
+    Obs gl = RunStream(
+        0x01A1, 20000, [](std::size_t s) { return std::malloc(s); }, [](void* p) { std::free(p); },
         [](void* p, std::size_t n) { return std::realloc(p, n); },
         [](std::size_t a, std::size_t s) -> void* {
-            if (a == 0 || (a & (a - 1)) != 0 || a > 4096) return nullptr;
+            if (a == 0 || (a & (a - 1)) != 0 || a > 4096)
+                return nullptr;
             std::size_t aligned_s = (s + a - 1) & ~(a - 1);
             return std::aligned_alloc(a, aligned_s);
         });
@@ -148,9 +159,11 @@ TEST(AuditDifferential, FastAllocVsGlibc_ObservableEquivalence) {
     EXPECT_EQ(gl_fail, 0u);
     // Zero-size policy: both return unique non-null (documented contract match)
     for (int i = 0; i < 100; ++i) {
-        void* a = fast_malloc(0), *b = std::malloc(0);
-        ASSERT_NE(a, nullptr); ASSERT_NE(b, nullptr);
-        fast_free(a); std::free(b);
+        void *a = fast_malloc(0), *b = std::malloc(0);
+        ASSERT_NE(a, nullptr);
+        ASSERT_NE(b, nullptr);
+        fast_free(a);
+        std::free(b);
     }
     // calloc overflow: both fail
     EXPECT_EQ(fast_calloc(SIZE_MAX, 3), nullptr);
@@ -165,7 +178,8 @@ TEST(AuditDifferential, FastAllocVsGlibc_ObservableEquivalence) {
 #pragma GCC diagnostic pop
 #endif
     // realloc(p,0): both free and return null (glibc does since 2.4x? C11)
-    void* p1 = fast_malloc(10); void* p2 = std::malloc(10);
+    void* p1 = fast_malloc(10);
+    void* p2 = std::malloc(10);
     EXPECT_EQ(fast_realloc(p1, 0), nullptr);
     EXPECT_EQ(std::realloc(p2, 0), nullptr);
 }
@@ -186,20 +200,22 @@ TEST(AuditMemory, FreeNullAndWildPointersServiceable) {
     // serviceable. In DEBUG the aligned ones are a fatal violation by design
     // -- covered by the DebugAidsDeathTest suite.
     void* stack_var = &global_var;
-    fast_free(static_cast<char*>(stack_var) + 1);   // misaligned
-    fast_free(reinterpret_cast<void*>(0x10000));    // the lowest address a mapping can have, mapped nowhere
+    fast_free(static_cast<char*>(stack_var) + 1); // misaligned
+    fast_free(
+        reinterpret_cast<void*>(0x10000)); // the lowest address a mapping can have, mapped nowhere
     // Under ASan a frame whose variables' addresses are taken may live on a
     // fake stack mapped next to the allocator's memory, inside its address
     // range, and the header read that follows is what the sanitizer reports:
     // the stack object is probed where the stack is where the operating
     // system put it.
 #if !defined(__SANITIZE_ADDRESS__)
-    fast_free(&global_var);                         // stack object
+    fast_free(&global_var); // stack object
 #endif
-    fast_free(&static_var);                         // .bss object
+    fast_free(&static_var); // .bss object
 #endif
     // free(nullptr) x many
-    for (int i = 0; i < 100; ++i) fast_free(nullptr);
+    for (int i = 0; i < 100; ++i)
+        fast_free(nullptr);
     // allocator still works
     for (int i = 0; i < 100; ++i) {
         void* p = fast_malloc(64);
@@ -223,7 +239,8 @@ TEST(AuditMemory, InteriorPointerFreeIsSafeOrDetected) {
     fast_free(p + 16);
     fast_free(p + 32);
     fast_free_sized(p + 48, 128);
-    for (int i = 0; i < 128; ++i) ASSERT_EQ(p[i], 0x77) << "byte " << i << " of the live block changed";
+    for (int i = 0; i < 128; ++i)
+        ASSERT_EQ(p[i], 0x77) << "byte " << i << " of the live block changed";
     void* other = fast_malloc(128);
     ASSERT_NE(other, nullptr);
     EXPECT_NE(other, p) << "a live block was handed out a second time";
@@ -231,7 +248,7 @@ TEST(AuditMemory, InteriorPointerFreeIsSafeOrDetected) {
     fast_free(p);
     EXPECT_EQ(fast_malloc(128), p) << "the block was not recycled after its own free";
 #else
-    void* p = fast_malloc(128);              // debug: plain alloc/free
+    void* p = fast_malloc(128); // debug: plain alloc/free
     ASSERT_NE(p, nullptr);
     fast_free(p);
 #endif
@@ -291,7 +308,7 @@ TEST(AuditMemory, StaleLargePointerIsDroppedOnceItsSpanWentBackToTheOs) {
     // More blocks of one size than the caches hold: the thread-local large
     // cache keeps a few of the freed spans, the page cache one more, and
     // every further span is returned to the operating system.
-    const std::size_t bytes = 4u << 20;   // above the pooled span size: a mapping of its own
+    const std::size_t bytes = 4u << 20; // above the pooled span size: a mapping of its own
     const std::size_t count = 16;
     std::vector<void*> blocks;
     blocks.reserve(count);
@@ -302,7 +319,8 @@ TEST(AuditMemory, StaleLargePointerIsDroppedOnceItsSpanWentBackToTheOs) {
         std::memset(p, 0x5A, 4096);
         blocks.push_back(p);
     }
-    for (void* p : blocks) fast_free(p);
+    for (void* p : blocks)
+        fast_free(p);
     FastAllocStats released = fast_alloc_stats();
     EXPECT_GE(released.os_free_calls - before.os_free_calls, 8u)
         << "too few spans went back to the operating system for this probe";
@@ -344,7 +362,8 @@ TEST(AuditMemory, KeptHeaderPagesAreBounded) {
             std::memset(p, 0x5A, 4096);
             blocks.push_back(p);
         }
-        for (void* p : blocks) fast_free(p);
+        for (void* p : blocks)
+            fast_free(p);
         EXPECT_LE(FastAllocTestKeptPages(), limit);
         EXPECT_GE(FastAllocTestKeptPages(), 16u);
     }
@@ -352,7 +371,7 @@ TEST(AuditMemory, KeptHeaderPagesAreBounded) {
     stale.push_back(blocks.back());
     StalePointerIsDropped(stale, bytes);
 }
-#endif  // !FASTALLOC_DEBUG_ENABLED
+#endif // !FASTALLOC_DEBUG_ENABLED
 
 TEST(AuditMemory, ScribbleAroundBlockThenFreeGuardsHold) {
 #if !FASTALLOC_DEBUG_ENABLED
@@ -369,8 +388,8 @@ TEST(AuditMemory, ScribbleAroundBlockThenFreeGuardsHold) {
         void* p = fast_malloc(100);
         ASSERT_NE(p, nullptr);
         auto* c = static_cast<unsigned char*>(p);
-        c[-1] ^= 0xFF;   // 1-byte underflow into the canary/stamp dword
-        c[100] ^= 0xFF;  // 1-byte overflow into next block's header territory?
+        c[-1] ^= 0xFF;  // 1-byte underflow into the canary/stamp dword
+        c[100] ^= 0xFF; // 1-byte overflow into next block's header territory?
         // NOTE: c[100] lands inside THIS block's class slack (class 8: block
         // 128, user region 112) -> stays in-bounds of the block itself.
         fast_free(p);
@@ -394,14 +413,14 @@ TEST(AuditMemory, DoubleFreeReleaseAbsorbed) {
         void* p = fast_malloc(72);
         ASSERT_NE(p, nullptr);
         fast_free(p);
-        fast_free(p);   // dropped: the block is already on a free list
+        fast_free(p); // dropped: the block is already on a free list
     }
 #endif
-    for (int i = 0; i < 2000; ++i) {  // heavy churn after double frees
+    for (int i = 0; i < 2000; ++i) { // heavy churn after double frees
         std::size_t ts = 1 + static_cast<std::size_t>(i * 131 % 4096);
         void* p = fast_malloc(ts);
         ASSERT_NE(p, nullptr);
-        std::memset(p, 0x44, ts);   // fill exactly the block's own size
+        std::memset(p, 0x44, ts); // fill exactly the block's own size
         fast_free(p);
     }
     // The allocator itself must remain fully serviceable (no crash, no hang,
@@ -487,9 +506,9 @@ TEST(AuditMemory, NonHeadDoubleFreeGuardedByStateStamp) {
     void* b = fast_malloc(72);
     ASSERT_NE(a, nullptr);
     ASSERT_NE(b, nullptr);
-    fast_free(a);   // bin: A (head)
-    fast_free(b);   // bin: B -> A (B is head; A is NOT head)
-    fast_free(a);   // non-head double free: must be dropped, not linked
+    fast_free(a); // bin: A (head)
+    fast_free(b); // bin: B -> A (B is head; A is NOT head)
+    fast_free(a); // non-head double free: must be dropped, not linked
     // The next two same-class allocations must return exactly the two
     // freed blocks (either LIFO order), never a duplicate.
     void* x = fast_malloc(72);
@@ -542,14 +561,13 @@ TEST(AuditMemory, StateStampIsPrivateToTheProcess) {
     void* q = fast_malloc(72);
     ASSERT_NE(p, nullptr);
     ASSERT_NE(q, nullptr);
-    EXPECT_NE(stamp_of(p), kGuessedLiveStamp)
-        << "a live block carries a stamp the source shows";
+    EXPECT_NE(stamp_of(p), kGuessedLiveStamp) << "a live block carries a stamp the source shows";
 
-    fast_free(p);  // bin: p
-    fast_free(q);  // bin: q -> p
+    fast_free(p); // bin: p
+    fast_free(q); // bin: q -> p
     FastAllocStats t0 = fast_alloc_stats();
     set_stamp(p, kGuessedLiveStamp);
-    fast_free(p);  // not a stamp this process issues: dropped
+    fast_free(p); // not a stamp this process issues: dropped
     FastAllocStats t1 = fast_alloc_stats();
     EXPECT_EQ(t1.small_frees, t0.small_frees) << "a refused free was counted";
 
@@ -561,7 +579,8 @@ TEST(AuditMemory, StateStampIsPrivateToTheProcess) {
     for (int i = 0; i < 6; ++i)
         for (int j = i + 1; j < 6; ++j)
             EXPECT_NE(out[i], out[j]) << "one block handed to two owners";
-    for (void* v : out) fast_free(v);
+    for (void* v : out)
+        fast_free(v);
 #endif
 }
 
@@ -602,7 +621,9 @@ TEST(AuditMemory, ReadAfterFreeDoesNotCrash) {
         std::memset(p, 0x66, s);
         fast_free(p);
         auto* c = static_cast<volatile unsigned char*>(p);
-        (void)c[0]; (void)c[s / 2]; (void)c[s - 1];   // must not fault
+        (void)c[0];
+        (void)c[s / 2];
+        (void)c[s - 1]; // must not fault
     }
     SUCCEED();
 }
@@ -622,17 +643,17 @@ namespace {
 // 'request': the header names a slab of that class and sits at the start of
 // one of the slab's blocks.
 bool IsBlockOfClass(const void* user, std::size_t request) {
-    const auto* block = reinterpret_cast<const FreeBlock*>(
-        static_cast<const char*>(user) - USER_OFFSET);
+    const auto* block =
+        reinterpret_cast<const FreeBlock*>(static_cast<const char*>(user) - USER_OFFSET);
     const Slab* slab = block->slab;
-    if (!IsPlausibleHeapPtr(slab)) return false;
+    if (!IsPlausibleHeapPtr(slab))
+        return false;
     const std::size_t cls = RequestToClass(request);
     if (block->class_index != cls || slab->class_idx != cls ||
         slab->block_size != ClassIndexToSize(cls)) {
         return false;
     }
-    const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(slab) +
-                                 slab->first_block_offset;
+    const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(slab) + slab->first_block_offset;
     const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(block);
     if (at < first || at - first >= slab->total_blocks * slab->block_size) {
         return false;
@@ -646,16 +667,13 @@ bool IsBlockOfClass(const void* user, std::size_t request) {
 // of the blocks it owns - comes from the C library heap, not from a std
 // container with the default allocator: with the global operator new replaced,
 // those nodes are blocks of the allocator under test too.
-template <class T>
-using BookkeepingList = std::vector<T, fastalloc_test::LibcAllocator<T>>;
+template <class T> using BookkeepingList = std::vector<T, fastalloc_test::LibcAllocator<T>>;
 template <class T>
 using BookkeepingSet =
-    std::unordered_set<T, std::hash<T>, std::equal_to<T>,
-                       fastalloc_test::LibcAllocator<T>>;
+    std::unordered_set<T, std::hash<T>, std::equal_to<T>, fastalloc_test::LibcAllocator<T>>;
 template <class K, class V>
-using BookkeepingMap =
-    std::unordered_map<K, V, std::hash<K>, std::equal_to<K>,
-                       fastalloc_test::LibcAllocator<std::pair<K const, V>>>;
+using BookkeepingMap = std::unordered_map<K, V, std::hash<K>, std::equal_to<K>,
+                                          fastalloc_test::LibcAllocator<std::pair<K const, V>>>;
 
 // The blocks on the free list of 'slab'. The slab must be alive: its header
 // is read here.
@@ -670,20 +688,25 @@ BookkeepingList<const FreeBlock*> SlabFreeList(const Slab* slab) {
 
 // What a dangling write can leave in the link of a freed block.
 enum class StaleLink {
-    SmallInteger,         // a zeroed or partly overwritten link
-    UnmappedAddress,      // aligned and below the address ceiling, but mapped nowhere
-    LiveBlock,            // the header address of a block the caller still owns
-    InteriorOfLiveBlock,  // the user pointer of that block
-    BlockOfAnotherClass,  // the header address of a live block of another class
+    SmallInteger,        // a zeroed or partly overwritten link
+    UnmappedAddress,     // aligned and below the address ceiling, but mapped nowhere
+    LiveBlock,           // the header address of a block the caller still owns
+    InteriorOfLiveBlock, // the user pointer of that block
+    BlockOfAnotherClass, // the header address of a live block of another class
 };
 
 const char* StaleLinkName(StaleLink kind) {
     switch (kind) {
-        case StaleLink::SmallInteger: return "a small integer";
-        case StaleLink::UnmappedAddress: return "an address that is mapped nowhere";
-        case StaleLink::LiveBlock: return "the header address of a live block";
-        case StaleLink::InteriorOfLiveBlock: return "the user pointer of a live block";
-        case StaleLink::BlockOfAnotherClass: return "a live block of another class";
+    case StaleLink::SmallInteger:
+        return "a small integer";
+    case StaleLink::UnmappedAddress:
+        return "an address that is mapped nowhere";
+    case StaleLink::LiveBlock:
+        return "the header address of a live block";
+    case StaleLink::InteriorOfLiveBlock:
+        return "the user pointer of a live block";
+    case StaleLink::BlockOfAnotherClass:
+        return "a live block of another class";
     }
     return "?";
 }
@@ -703,10 +726,13 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
         void* p = fast_malloc(request);
         ASSERT_NE(p, nullptr);
         std::memset(p, 0x5A, request);
-        if (i % 4 == 0) owned.push_back(p);
-        else freed.insert(p);
+        if (i % 4 == 0)
+            owned.push_back(p);
+        else
+            freed.insert(p);
     }
-    for (void* p : freed) fast_free(p);
+    for (void* p : freed)
+        fast_free(p);
     fast_alloc_purge_thread_cache();
 
     // Precondition: returned blocks sit on the free lists of living slabs,
@@ -722,9 +748,11 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
     for (const auto& entry : owned_in_slab) {
         for (const FreeBlock* node : SlabFreeList(entry.first)) {
             // Not the last node: a stale link there has a successor to divert.
-            if (node->next == nullptr) continue;
-            if (node->class_index == cls && freed.count(reinterpret_cast<char*>(
-                                           const_cast<FreeBlock*>(node)) + USER_OFFSET) != 0) {
+            if (node->next == nullptr)
+                continue;
+            if (node->class_index == cls &&
+                freed.count(reinterpret_cast<char*>(const_cast<FreeBlock*>(node)) + USER_OFFSET) !=
+                    0) {
                 stale_block = node;
                 stale_slab = entry.first;
             }
@@ -747,21 +775,21 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
     // The stale write: the link field of the returned block is overwritten.
     std::uintptr_t link = 0;
     switch (kind) {
-        case StaleLink::SmallInteger:
-            link = 8;
-            break;
-        case StaleLink::UnmappedAddress:
-            link = 0x0000414141414140ull;
-            break;
-        case StaleLink::LiveBlock:
-            link = reinterpret_cast<std::uintptr_t>(victim) - USER_OFFSET;
-            break;
-        case StaleLink::InteriorOfLiveBlock:
-            link = reinterpret_cast<std::uintptr_t>(victim);
-            break;
-        case StaleLink::BlockOfAnotherClass:
-            link = reinterpret_cast<std::uintptr_t>(foreign) - USER_OFFSET;
-            break;
+    case StaleLink::SmallInteger:
+        link = 8;
+        break;
+    case StaleLink::UnmappedAddress:
+        link = 0x0000414141414140ull;
+        break;
+    case StaleLink::LiveBlock:
+        link = reinterpret_cast<std::uintptr_t>(victim) - USER_OFFSET;
+        break;
+    case StaleLink::InteriorOfLiveBlock:
+        link = reinterpret_cast<std::uintptr_t>(victim);
+        break;
+    case StaleLink::BlockOfAnotherClass:
+        link = reinterpret_cast<std::uintptr_t>(foreign) - USER_OFFSET;
+        break;
     }
     std::memcpy(stale, &link, sizeof(link));
 
@@ -774,9 +802,9 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
     for (std::size_t i = 0; i < drain; ++i) {
         void* q = fast_malloc(request);
         ASSERT_NE(q, nullptr) << StaleLinkName(kind);
-        ASSERT_TRUE(IsBlockOfClass(q, request))
-            << StaleLinkName(kind) << ": handed out a pointer that is not a "
-               "block of the class";
+        ASSERT_TRUE(IsBlockOfClass(q, request)) << StaleLinkName(kind)
+                                                << ": handed out a pointer that is not a "
+                                                   "block of the class";
         ASSERT_TRUE(owners.insert(q).second)
             << StaleLinkName(kind) << ": one block handed to two owners";
         std::memset(q, 0x66, request);
@@ -795,7 +823,8 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
         ASSERT_EQ(static_cast<unsigned char*>(foreign)[i], 0x3C) << StaleLinkName(kind);
     }
     for (void* p : owned) {
-        if (p == victim) continue;
+        if (p == victim)
+            continue;
         for (std::size_t i = 0; i < request; ++i) {
             ASSERT_EQ(static_cast<unsigned char*>(p)[i], 0x5A) << StaleLinkName(kind);
         }
@@ -805,8 +834,10 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
     // write freed nothing and allocated nothing. Every block taken since the
     // first snapshot is returned before the second, and the test's own
     // bookkeeping does not count.
-    for (void* p : again) fast_free(p);
-    for (void* p : owned) fast_free(p);
+    for (void* p : again)
+        fast_free(p);
+    for (void* p : owned)
+        fast_free(p);
     fast_free(foreign);
     for (int i = 0; i < 2000; ++i) {
         void* p = fast_malloc(request);
@@ -832,25 +863,25 @@ void CheckStaleLinkInSlabFreeList(std::size_t request, StaleLink kind) {
 // a block has to be dropped, and nothing else may change.
 
 enum class ForeignSlab {
-    SlabOfAnotherClass,    // a living slab of another class
-    SlabOfTheSameClass,    // a living slab of the same class, holding other blocks
-    UserAreaOfALiveBlock,  // no slab header: the user area of a live block
+    SlabOfAnotherClass,   // a living slab of another class
+    SlabOfTheSameClass,   // a living slab of the same class, holding other blocks
+    UserAreaOfALiveBlock, // no slab header: the user area of a live block
 };
 
 const char* ForeignSlabName(ForeignSlab kind) {
     switch (kind) {
-        case ForeignSlab::SlabOfAnotherClass:
-            return "a slab of another class";
-        case ForeignSlab::SlabOfTheSameClass:
-            return "a slab of the same class";
-        case ForeignSlab::UserAreaOfALiveBlock:
-            return "the user area of a live block";
+    case ForeignSlab::SlabOfAnotherClass:
+        return "a slab of another class";
+    case ForeignSlab::SlabOfTheSameClass:
+        return "a slab of the same class";
+    case ForeignSlab::UserAreaOfALiveBlock:
+        return "the user area of a live block";
     }
     return "?";
 }
 
-using fastalloc_test::BlockOf;
 using fastalloc_test::AllocOwned;
+using fastalloc_test::BlockOf;
 using fastalloc_test::OwnedBlocks;
 using fastalloc_test::OwnedWholeSlabs;
 
@@ -872,9 +903,9 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
     }
     ASSERT_GE(mine.size(), 3u)
         << "test setup: fewer than three slabs hold only blocks of this test";
-    const Slab* slab_s = mine_slab[0];  // the slab the header will name
-    const Slab* slab_t = mine_slab[1];  // keeps a second block in the same-class case
-    const Slab* slab_u = mine_slab[2];  // lends the batch of the same-class case
+    const Slab* slab_s = mine_slab[0]; // the slab the header will name
+    const Slab* slab_t = mine_slab[1]; // keeps a second block in the same-class case
+    const Slab* slab_u = mine_slab[2]; // lends the batch of the same-class case
     void* keep_s = (*mine[0])[0];
     void* keep_t = (*mine[1])[0];
     void* keep_u = (*mine[2])[0];
@@ -893,7 +924,8 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
         for (void* q : entry.second) {
             const bool kept = q == keep_s || q == keep_t || q == keep_u ||
                               (same && (q == same_class || entry.first == slab_u));
-            if (!kept) fast_free(q);
+            if (!kept)
+                fast_free(q);
         }
     }
     fast_alloc_purge_thread_cache();
@@ -904,10 +936,9 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
 
     // The corruption: the header of the block names an address that is not
     // the slab it came from.
-    const_cast<FreeBlock*>(BlockOf(corrupted))->slab =
-        kind == ForeignSlab::UserAreaOfALiveBlock
-            ? reinterpret_cast<Slab*>(host)
-            : const_cast<Slab*>(slab_s);
+    const_cast<FreeBlock*>(BlockOf(corrupted))->slab = kind == ForeignSlab::UserAreaOfALiveBlock
+                                                           ? reinterpret_cast<Slab*>(host)
+                                                           : const_cast<Slab*>(slab_s);
 
     // Return it with a batch (more than a thread cache parks in its pending
     // queue, so the batch reaches the slabs), the corrupted block last. One
@@ -916,10 +947,12 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
     const std::size_t cache0 = FastAllocTestPageCacheBytes();
     if (same) {
         for (void* q : *mine[2]) {
-            if (q != keep_u) fast_free(q);
+            if (q != keep_u)
+                fast_free(q);
         }
     } else {
-        for (std::size_t i = 2; i + 1 < as.size(); ++i) fast_free(as[i]);
+        for (std::size_t i = 2; i + 1 < as.size(); ++i)
+            fast_free(as[i]);
     }
     fast_free(corrupted);
     fast_alloc_purge_thread_cache();
@@ -932,8 +965,7 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
         << ForeignSlabName(kind) << ": the free count of the named slab changed";
 
     // Whatever the address stood for, its bytes are not the allocator's.
-    const unsigned char host_fill =
-        kind == ForeignSlab::UserAreaOfALiveBlock ? 0x00 : 0x5A;
+    const unsigned char host_fill = kind == ForeignSlab::UserAreaOfALiveBlock ? 0x00 : 0x5A;
     for (std::size_t i = 0; i < request_a; ++i) {
         EXPECT_EQ(static_cast<unsigned char*>(host)[i], host_fill)
             << ForeignSlabName(kind) << ": byte " << i << " of a live block";
@@ -952,9 +984,9 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
     for (std::size_t i = 0; i < 6 * 128; ++i) {
         void* q = fast_malloc(request_b);
         ASSERT_NE(q, nullptr) << ForeignSlabName(kind);
-        ASSERT_TRUE(IsBlockOfClass(q, request_b))
-            << ForeignSlabName(kind) << ": handed out a pointer that is not a "
-               "block of the class";
+        ASSERT_TRUE(IsBlockOfClass(q, request_b)) << ForeignSlabName(kind)
+                                                  << ": handed out a pointer that is not a "
+                                                     "block of the class";
         ASSERT_TRUE(owners.insert(q).second)
             << ForeignSlabName(kind) << ": one block handed to two owners";
         std::memset(q, 0x66, request_b);
@@ -974,8 +1006,10 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
     // returned once, whatever the allocator did with it. Every block taken
     // since the first snapshot is returned before the second, and the test's
     // own bookkeeping does not count.
-    for (void* q : again) fast_free(q);
-    for (void* q : as) fast_free(q);
+    for (void* q : again)
+        fast_free(q);
+    for (void* q : as)
+        fast_free(q);
     fast_free(keep_s);
     fast_free(keep_t);
     fast_free(keep_u);
@@ -995,7 +1029,8 @@ void CheckForeignSlabPointer(ForeignSlab kind) {
 std::pair<const Slab*, OwnedBlocks> OwnWholeSlab(std::size_t request) {
     const auto by_slab = OwnedWholeSlabs(request, 1);
     for (const auto& entry : by_slab) {
-        if (entry.second.size() == entry.first->total_blocks) return entry;
+        if (entry.second.size() == entry.first->total_blocks)
+            return entry;
     }
     return {nullptr, {}};
 }
@@ -1005,9 +1040,9 @@ std::pair<const Slab*, OwnedBlocks> OwnWholeSlab(std::size_t request) {
 // wrong offset.
 void NameForeignSlab(void* p) {
     void* other = fast_malloc(1000);
-    if (!other) std::abort();
-    const_cast<FreeBlock*>(BlockOf(p))->slab =
-        const_cast<Slab*>(BlockOf(other)->slab);
+    if (!other)
+        std::abort();
+    const_cast<FreeBlock*>(BlockOf(p))->slab = const_cast<Slab*>(BlockOf(other)->slab);
     fast_free(other);
 }
 
@@ -1055,13 +1090,14 @@ TEST(AuditMemory, BadBlockInABatchDoesNotTakeTheRestWithIt) {
     ASSERT_NE(slab, nullptr) << "test setup: no slab holds only blocks of this test";
     ASSERT_GE(blocks.size(), 100u) << "test setup: the slab is too small";
     const std::size_t n = blocks.size();
-    void* anchor = blocks[0];   // keeps the slab alive
+    void* anchor = blocks[0]; // keeps the slab alive
     void* bad = blocks[n / 2];
     // What earlier tests and the last refill left in the thread cache goes
     // first: the batch below is exactly what this test frees.
     fast_alloc_purge_thread_cache();
 
-    for (std::size_t i = 1; i < n; ++i) fast_free(blocks[i]);
+    for (std::size_t i = 1; i < n; ++i)
+        fast_free(blocks[i]);
     // The stale write, into the header of a returned block.
     NameForeignSlab(bad);
     fast_alloc_purge_thread_cache();
@@ -1078,7 +1114,8 @@ TEST(AuditMemory, BadBlockInABatchDoesNotTakeTheRestWithIt) {
         ASSERT_NE(p, bad) << "the rejected block was handed out";
         taken.push_back(p);
     }
-    for (void* p : taken) fast_free(p);
+    for (void* p : taken)
+        fast_free(p);
     fast_free(anchor);
 }
 
@@ -1094,13 +1131,14 @@ TEST(AuditMemory, BadBlockInThePendingQueueDoesNotTakeTheRestWithIt) {
     ASSERT_GE(blocks.size(), 200u) << "test setup: the slab is too small";
     const std::size_t parked = 40;
     const std::size_t flushed = 100;
-    void* anchor = blocks[0];   // keeps the slab alive
+    void* anchor = blocks[0]; // keeps the slab alive
     void* bad = blocks[20];
     // What earlier tests and the last refill left in the thread cache goes
     // first: the batches below are exactly what this test frees.
     fast_alloc_purge_thread_cache();
 
-    for (std::size_t i = 1; i <= parked; ++i) fast_free(blocks[i]);
+    for (std::size_t i = 1; i <= parked; ++i)
+        fast_free(blocks[i]);
     fast_alloc_purge_thread_cache();
     ASSERT_EQ(slab->free_blocks, 0u)
         << "test setup: a small batch is parked, not returned to its slab";
@@ -1110,7 +1148,8 @@ TEST(AuditMemory, BadBlockInThePendingQueueDoesNotTakeTheRestWithIt) {
 
     // A bigger batch of the same class: it is returned to the slab and takes
     // the parked batch with it.
-    for (std::size_t i = parked + 1; i <= parked + flushed; ++i) fast_free(blocks[i]);
+    for (std::size_t i = parked + 1; i <= parked + flushed; ++i)
+        fast_free(blocks[i]);
     fast_alloc_purge_thread_cache();
 
     // Every block but the rejected one and the anchor is back on the slab.
@@ -1119,7 +1158,7 @@ TEST(AuditMemory, BadBlockInThePendingQueueDoesNotTakeTheRestWithIt) {
 
     fast_free(anchor);
 }
-#endif  // !FASTALLOC_DEBUG_ENABLED
+#endif // !FASTALLOC_DEBUG_ENABLED
 
 // ---- aligned stash validation + >1 GiB aligned blocks ------------------------
 
@@ -1130,11 +1169,11 @@ TEST(AuditMemory, AlignedReallocAboveOneGiBIsLegitimate) {
     // "corrupt large header" report. The span is lazily faulted, so this
     // costs ~no RSS: only the shrink-in-place path is exercised (stash
     // update, no copy).
-    const std::size_t big = (1ull << 30) + (512ull << 20);  // 1.5 GiB
+    const std::size_t big = (1ull << 30) + (512ull << 20); // 1.5 GiB
     void* p = fast_aligned_alloc(64, big);
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 64u, 0u);
-    void* q = fast_realloc(p, (1ull << 30) + (256ull << 20));  // 1.25 GiB
+    void* q = fast_realloc(p, (1ull << 30) + (256ull << 20)); // 1.25 GiB
     EXPECT_EQ(q, p) << "in-place shrink of a >1 GiB aligned block rejected";
     // And a size update must round-trip through the stash.
     EXPECT_EQ(fast_realloc(q, (1ull << 30)), q);
@@ -1161,14 +1200,12 @@ TEST(AuditMemory, ForgedAlignedStashRoundTripGuarded) {
     // (victim would then look like a legitimate raw and the free would be
     // correct behaviour, making this sub-case vacuous). Victim must sit
     // outside the 64-byte window below p.
-    ASSERT_NE((reinterpret_cast<std::uintptr_t>(victim) + 32 + 63) &
-                  ~std::uintptr_t{63},
+    ASSERT_NE((reinterpret_cast<std::uintptr_t>(victim) + 32 + 63) & ~std::uintptr_t{63},
               reinterpret_cast<std::uintptr_t>(p))
         << "test setup: victim accidentally round-trips to p";
-    fast_free(p);  // must be rejected and dropped (leaked by contract)
+    fast_free(p); // must be rejected and dropped (leaked by contract)
     for (int i = 0; i < 64; ++i) {
-        ASSERT_EQ(static_cast<unsigned char*>(victim)[i], 0x5A)
-            << "forged raw freed a live block";
+        ASSERT_EQ(static_cast<unsigned char*>(victim)[i], 0x5A) << "forged raw freed a live block";
     }
 
     // (b) Forged size far beyond the raw block's capacity: realloc must
@@ -1208,7 +1245,7 @@ TEST(AuditMemory, PageCacheBytesStatTracksParking) {
     // subtract never-stored bytes (that drives the stat negative). And the
     // per-bin retention floor must be 1, not 2: 2 entries park up to 4 MB
     // of 2 MB spans per bin vs the documented 2 MB budget.
-    constexpr std::size_t kSpan = 2u * 1024 * 1024 - 4096;  // -> 512-page span
+    constexpr std::size_t kSpan = 2u * 1024 * 1024 - 4096; // -> 512-page span
     // Order matters: flush the thread caches FIRST, then empty the global
     // page cache - flushing afterwards would park spans after the purge and
     // pollute the parked-bytes baseline with residue from earlier tests.
@@ -1220,10 +1257,10 @@ TEST(AuditMemory, PageCacheBytesStatTracksParking) {
         void* a = fast_malloc(kSpan);
         ASSERT_NE(a, nullptr);
         fast_free(a);
-        fast_alloc_purge_thread_cache();  // span leaves TLS large cache
+        fast_alloc_purge_thread_cache(); // span leaves TLS large cache
         EXPECT_GT(fast_alloc_stats().page_cache_bytes, 0u)
             << "freed 2 MB span never parked (setup failed)";
-        void* b = fast_malloc(kSpan);      // exact-bin page-cache hit
+        void* b = fast_malloc(kSpan); // exact-bin page-cache hit
         ASSERT_NE(b, nullptr);
         EXPECT_EQ(fast_alloc_stats().page_cache_bytes, 0u)
             << "hit path never subtracted parked bytes";
@@ -1279,7 +1316,7 @@ TEST(AuditMemory, LargeDoubleFreeIsDroppedNotCached) {
     ASSERT_NE(p, nullptr);
     std::memset(p, 0x11, kSpanRequest);
     fast_free(p);
-    fast_free(p);   // double free while the span is cached
+    fast_free(p); // double free while the span is cached
 
     void* x = fast_malloc(kSpanRequest);
     void* y = fast_malloc(kSpanRequest);
@@ -1321,14 +1358,14 @@ TEST(AuditMemory, LargeStaleFreeAfterFlushIsDropped) {
     // parked; larger ones are unmapped on free, where a stale free faults at
     // the header read like on any allocator.)
     DrainLargeCaches();
-    constexpr std::size_t kSpanRequest = 2u * 1024 * 1024 - 4096;  // 512-page span
+    constexpr std::size_t kSpanRequest = 2u * 1024 * 1024 - 4096; // 512-page span
     void* p = fast_malloc(kSpanRequest);
     ASSERT_NE(p, nullptr);
     fast_free(p);
-    fast_alloc_purge_thread_cache();   // ownership: thread cache -> page cache
+    fast_alloc_purge_thread_cache(); // ownership: thread cache -> page cache
     ASSERT_GT(FastAllocTestPageCacheBytes(), 0u)
         << "setup: the freed span was not parked in the page cache";
-    fast_free(p);                      // stale free of a span the page cache owns
+    fast_free(p); // stale free of a span the page cache owns
 
     void* x = fast_malloc(kSpanRequest);
     void* y = fast_malloc(kSpanRequest);
@@ -1357,7 +1394,7 @@ TEST(AuditMemory, ReallocOfFreedLargeBlockIsRejected) {
     void* p = fast_malloc(kSpanRequest);
     ASSERT_NE(p, nullptr);
     std::memset(p, 0x77, kSpanRequest);
-    fast_free(p);                       // span parks in the thread's large cache
+    fast_free(p); // span parks in the thread's large cache
 
     errno = 0;
     void* smaller = fast_realloc(p, 4096);
@@ -1408,15 +1445,13 @@ TEST(AuditMemory, ReallocOfFreedSmallBlockIsRejected) {
     void* p = fast_malloc(kSize);
     ASSERT_NE(p, nullptr);
     std::memset(p, 0x77, kSize);
-    fast_free(p);                       // parks on the thread's free list
+    fast_free(p); // parks on the thread's free list
 
     errno = 0;
-    EXPECT_EQ(fast_realloc(p, 100), nullptr)
-        << "realloc(shrink) resurrected a freed block";
+    EXPECT_EQ(fast_realloc(p, 100), nullptr) << "realloc(shrink) resurrected a freed block";
     EXPECT_EQ(errno, EINVAL);
     errno = 0;
-    EXPECT_EQ(fast_realloc(p, 4000), nullptr)
-        << "realloc(grow) accepted a freed block";
+    EXPECT_EQ(fast_realloc(p, 4000), nullptr) << "realloc(grow) accepted a freed block";
     EXPECT_EQ(errno, EINVAL);
 
     // The rejected calls leave the freed block on the free list exactly once:
@@ -1429,14 +1464,16 @@ TEST(AuditMemory, ReallocOfFreedSmallBlockIsRejected) {
     for (int i = 0; i < kAllocs; ++i) {
         void* q = fast_malloc(kSize);
         ASSERT_NE(q, nullptr);
-        if (q == p) block_came_back = true;
+        if (q == p)
+            block_came_back = true;
         ptrs.push_back(q);
     }
     EXPECT_TRUE(block_came_back) << "the freed block was lost";
     std::sort(ptrs.begin(), ptrs.end());
     EXPECT_EQ(std::adjacent_find(ptrs.begin(), ptrs.end()), ptrs.end())
         << "one block handed to two owners after rejected realloc calls";
-    for (void* q : ptrs) fast_free(q);
+    for (void* q : ptrs)
+        fast_free(q);
 
     // A live block keeps its full resize behaviour.
     void* live = fast_malloc(kSize);
@@ -1489,7 +1526,8 @@ TEST(AuditMemory, ReallocOfFreedAlignedBlockIsRejected) {
         std::sort(ptrs.begin(), ptrs.end());
         EXPECT_EQ(std::adjacent_find(ptrs.begin(), ptrs.end()), ptrs.end())
             << "raw size " << raw_size << ": one block handed to two owners";
-        for (void* q : ptrs) fast_free(q);
+        for (void* q : ptrs)
+            fast_free(q);
     }
 #endif
 }

@@ -19,11 +19,12 @@ using namespace FastAlloc;
 namespace {
 
 int Refused(void* p, int err) {
-    if (p != nullptr) return 0;
+    if (p != nullptr)
+        return 0;
     return err == ENOMEM;
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     const std::size_t max = static_cast<std::size_t>(-1);
@@ -31,30 +32,34 @@ int main() {
 
     // Sizes around the guard boundary: the last one that passes the guard
     // (SIZE_MAX - 4111) and its neighbours on both sides.
-    for (std::size_t d : { 0u, 1u, 15u, 16u, 17u, 4094u, 4095u, 4096u, 4110u,
-                           4111u, 4112u, 4127u, 5000u }) {
+    for (std::size_t d :
+         {0u, 1u, 15u, 16u, 17u, 4094u, 4095u, 4096u, 4110u, 4111u, 4112u, 4127u, 5000u}) {
         errno = 0;
         void* p = fast_malloc(max - d);
         if (!Refused(p, errno)) {
-            std::printf("FAIL: fast_malloc(SIZE_MAX-%zu) returned %p with errno %d\n",
-                        d, p, errno);
+            std::printf("FAIL: fast_malloc(SIZE_MAX-%zu) returned %p with errno %d\n", d, p, errno);
             ++failures;
-            if (p) fast_free(p);
+            if (p)
+                fast_free(p);
         }
     }
 
     // Products that overflow or cannot be represented.
     const std::pair<std::size_t, std::size_t> products[] = {
-        { 3, (max / 3) + 1 }, { 1, max }, { max, max }, { 2, (max / 2) + 1 },
+        {3, (max / 3) + 1},
+        {1, max},
+        {max, max},
+        {2, (max / 2) + 1},
     };
     for (const auto& factors : products) {
         errno = 0;
         void* p = fast_calloc(factors.first, factors.second);
         if (!Refused(p, errno)) {
-            std::printf("FAIL: fast_calloc(%zu, %zu) returned %p with errno %d\n",
-                        factors.first, factors.second, p, errno);
+            std::printf("FAIL: fast_calloc(%zu, %zu) returned %p with errno %d\n", factors.first,
+                        factors.second, p, errno);
             ++failures;
-            if (p) fast_free(p);
+            if (p)
+                fast_free(p);
         }
     }
 
@@ -67,8 +72,10 @@ int main() {
                     static_cast<void*>(z1), static_cast<void*>(z2));
         ++failures;
     }
-    if (z1) fast_free(z1);
-    if (z2) fast_free(z2);
+    if (z1)
+        fast_free(z1);
+    if (z2)
+        fast_free(z2);
 
     std::printf(failures ? "PROBE-FAILED failures=%d\n" : "PROBE-DONE\n", failures);
     return failures ? 2 : 0;

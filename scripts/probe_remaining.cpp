@@ -25,12 +25,18 @@ namespace FastAlloc {
 void FastAllocTestSetOOMCountdown(int n);
 std::size_t FastAllocTestPageCacheBytes();
 std::size_t FastAllocTestPurgePageCache();
-}
+} // namespace FastAlloc
 
 using namespace FastAlloc;
 
 static int failures = 0;
-#define CHECK(cond, msg) do { if (!(cond)) { std::printf("FAIL: %s\n", msg); ++failures; } } while (0)
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::printf("FAIL: %s\n", msg);                                                        \
+            ++failures;                                                                            \
+        }                                                                                          \
+    } while (0)
 
 namespace {
 
@@ -46,25 +52,28 @@ bool LiveIs(const FastAllocStats& a, const FastAllocStats& b) {
 void CheckSizedFree(std::size_t size, std::size_t hint, bool aligned) {
     const FastAllocStats before = fast_alloc_stats();
     void* p = aligned ? fast_aligned_alloc(256, size) : fast_malloc(size);
-    if (!p) { CHECK(false, "allocation for the sized free"); return; }
+    if (!p) {
+        CHECK(false, "allocation for the sized free");
+        return;
+    }
     if (fast_alloc_stats().current_live_blocks != before.current_live_blocks + 1) {
         CHECK(false, "live count after the allocation");
     }
     fast_free_sized(p, hint);
     if (!LiveIs(fast_alloc_stats(), before)) {
-        std::printf("FAIL: fast_free_sized(hint=%zu) did not return a %zu-byte block%s\n",
-                    size, hint, aligned ? " that was over-aligned" : "");
+        std::printf("FAIL: fast_free_sized(hint=%zu) did not return a %zu-byte block%s\n", size,
+                    hint, aligned ? " that was over-aligned" : "");
         ++failures;
     }
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     // ---- a failed page allocation during a batch refill ----
     {
         FastAllocTestSetOOMCountdown(3);
-        void* a = fast_malloc(7001);  // cold class -> miss -> refill -> OS -> fail
+        void* a = fast_malloc(7001); // cold class -> miss -> refill -> OS -> fail
         CHECK(a == nullptr, "OOM during refill returns null");
         FastAllocTestSetOOMCountdown(0);
         void* b = fast_malloc(4997);
@@ -94,9 +103,14 @@ int main() {
         for (std::size_t c = 1; c < 512; ++c) {
             std::size_t block = (c + 1) * 16;
             for (std::size_t req : {block - 16 - 1, block - 16, block - 16 + 1}) {
-                if (req == 0 || req > 8176) continue;
+                if (req == 0 || req > 8176)
+                    continue;
                 void* p = fast_malloc(req);
-                if (!p) { std::printf("FAIL alloc %zu\n", req); ++failures; continue; }
+                if (!p) {
+                    std::printf("FAIL alloc %zu\n", req);
+                    ++failures;
+                    continue;
+                }
                 std::memset(p, 0xAB, req);
                 if ((reinterpret_cast<std::uintptr_t>(p) & 15) != 0) {
                     std::printf("FAIL align %zu\n", req);
@@ -111,8 +125,10 @@ int main() {
     {
         const std::size_t global_cap = 64u * 1024 * 1024;
         std::vector<void*> hold(40);
-        for (auto& h : hold) h = fast_malloc(60000);
-        for (auto& h : hold) fast_free(h);
+        for (auto& h : hold)
+            h = fast_malloc(60000);
+        for (auto& h : hold)
+            fast_free(h);
         const std::size_t cached = FastAllocTestPageCacheBytes();
         std::printf("page-cache bytes after 40x60KB churn: %zu\n", cached);
         CHECK(cached <= global_cap, "cache within global cap");
@@ -147,11 +163,13 @@ int main() {
                 churn.emplace_back([] {
                     for (int i = 0; i < 20000; ++i) {
                         void* p = fast_malloc((i % 8000) + 1);
-                        if (p) fast_free(p);
+                        if (p)
+                            fast_free(p);
                     }
                 });
             }
-            for (auto& th : churn) th.join();
+            for (auto& th : churn)
+                th.join();
             stop.store(true, std::memory_order_relaxed);
             stats.join();
         }

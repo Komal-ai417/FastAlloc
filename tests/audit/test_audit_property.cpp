@@ -29,31 +29,43 @@ unsigned char PB(std::size_t seed, std::size_t i) {
 // ---------------------------------------------------------------------------
 class ShadowModel {
 public:
-    struct Rec { void* p; std::size_t size; std::size_t seed; };
-    struct BlockCmp { bool operator()(const Rec& a, const Rec& b) const { return a.p < b.p; } };
-    std::vector<Rec> live;  // kept sorted by pointer
+    struct Rec {
+        void* p;
+        std::size_t size;
+        std::size_t seed;
+    };
+    struct BlockCmp {
+        bool operator()(const Rec& a, const Rec& b) const { return a.p < b.p; }
+    };
+    std::vector<Rec> live; // kept sorted by pointer
 
     bool insert(void* p, std::size_t size, std::size_t seed) {
         auto it = std::lower_bound(live.begin(), live.end(), Rec{p, 0, 0}, BlockCmp{});
-        if (it != live.end() && it->p == p) return false;               // duplicate
+        if (it != live.end() && it->p == p)
+            return false; // duplicate
         void* lo = static_cast<char*>(p) + 1;
         void* hi = static_cast<char*>(p) + size - 1;
         if (it != live.begin()) {
             void* prev_hi = static_cast<char*>(std::prev(it)->p) + std::prev(it)->size - 1;
-            if (prev_hi >= lo) return false;                             // overlaps predecessor
+            if (prev_hi >= lo)
+                return false; // overlaps predecessor
         }
         if (it != live.end()) {
             void* next_lo = it->p;
-            if (next_lo <= hi) return false;                            // overlaps successor
+            if (next_lo <= hi)
+                return false; // overlaps successor
         }
         live.insert(it, Rec{p, size, seed});
         return true;
     }
     bool erase(void* p, std::size_t* size = nullptr, std::size_t* seed = nullptr) {
         auto it = std::lower_bound(live.begin(), live.end(), Rec{p, 0, 0}, BlockCmp{});
-        if (it == live.end() || it->p != p) return false;
-        if (size) *size = it->size;
-        if (seed) *seed = it->seed;
+        if (it == live.end() || it->p != p)
+            return false;
+        if (size)
+            *size = it->size;
+        if (seed)
+            *seed = it->seed;
         live.erase(it);
         return true;
     }
@@ -63,56 +75,78 @@ public:
 
 // One randomized run with the shadow model. On any invariant break, print the
 // seed + op index so the sequence is exactly reproducible.
-static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live,
-                        std::size_t max_size, int realloc_pct, int aligned_pct,
-                        bool cross_verify_patterns) {
+static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live, std::size_t max_size,
+                        int realloc_pct, int aligned_pct, bool cross_verify_patterns) {
     std::mt19937 rng(seed);
     ShadowModel shadow;
-    std::vector<ShadowModel::Rec> live_stack;  // mirrors shadow for random access
+    std::vector<ShadowModel::Rec> live_stack; // mirrors shadow for random access
 
     for (std::size_t op = 0; op < ops; ++op) {
         int action = static_cast<int>(rng() % 100);
-        if (live_stack.size() >= max_live) action = 95;
-        if (live_stack.empty()) action = 10;
+        if (live_stack.size() >= max_live)
+            action = 95;
+        if (live_stack.empty())
+            action = 10;
 
-        if (action < 45) {  // ALLOC
+        if (action < 45) { // ALLOC
             std::size_t s = 1 + rng() % max_size;
             void* p = fast_malloc(s);
-            if (!p) { std::fprintf(stderr, "[seed %u op %zu] ALLOC %zu returned null\n", seed, op, s); return false; }
+            if (!p) {
+                std::fprintf(stderr, "[seed %u op %zu] ALLOC %zu returned null\n", seed, op, s);
+                return false;
+            }
             if (reinterpret_cast<std::uintptr_t>(p) & 15u) {
-                std::fprintf(stderr, "[seed %u op %zu] misaligned pointer %p\n", seed, op, p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] misaligned pointer %p\n", seed, op, p);
+                return false;
             }
             if (!shadow.insert(p, s, rng())) {
-                std::fprintf(stderr, "[seed %u op %zu] shadow: overlap/duplicate for %p\n", seed, op, p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] shadow: overlap/duplicate for %p\n", seed,
+                             op, p);
+                return false;
             }
             auto* c = static_cast<unsigned char*>(p);
             std::size_t sd = rng();
-            for (std::size_t i = 0; i < s; ++i) c[i] = PB(sd, i);
+            for (std::size_t i = 0; i < s; ++i)
+                c[i] = PB(sd, i);
             live_stack.push_back({p, s, sd});
-        } else if (action < 45 + aligned_pct) {  // ALLOC_ALIGNED
-            std::size_t a = 16u << (rng() % 9);  // 16..4096
+        } else if (action < 45 + aligned_pct) { // ALLOC_ALIGNED
+            std::size_t a = 16u << (rng() % 9); // 16..4096
             std::size_t s = 1 + rng() % (max_size / 4 + 1);
             void* p = fast_aligned_alloc(a, s);
-            if (!p) { std::fprintf(stderr, "[seed %u op %zu] ALIGNED %zu returned null\n", seed, op, s); return false; }
+            if (!p) {
+                std::fprintf(stderr, "[seed %u op %zu] ALIGNED %zu returned null\n", seed, op, s);
+                return false;
+            }
             if (reinterpret_cast<std::uintptr_t>(p) & (a - 1)) {
-                std::fprintf(stderr, "[seed %u op %zu] alignment %zu violated %p\n", seed, op, a, p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] alignment %zu violated %p\n", seed, op, a,
+                             p);
+                return false;
             }
             if (!shadow.insert(p, s, rng())) {
-                std::fprintf(stderr, "[seed %u op %zu] shadow(al): overlap/duplicate %p\n", seed, op, p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] shadow(al): overlap/duplicate %p\n", seed,
+                             op, p);
+                return false;
             }
             auto* c = static_cast<unsigned char*>(p);
             std::size_t sd = rng();
-            for (std::size_t i = 0; i < s; ++i) c[i] = PB(sd, i);
+            for (std::size_t i = 0; i < s; ++i)
+                c[i] = PB(sd, i);
             live_stack.push_back({p, s, sd});
-        } else if (action < 45 + aligned_pct + realloc_pct) {  // REALLOC
-            if (live_stack.empty()) continue;
+        } else if (action < 45 + aligned_pct + realloc_pct) { // REALLOC
+            if (live_stack.empty())
+                continue;
             std::size_t idx = rng() % live_stack.size();
             auto& b = live_stack[idx];
             std::size_t ns = 1 + rng() % max_size;
             void* np = fast_realloc(b.p, ns);
-            if (!np) { std::fprintf(stderr, "[seed %u op %zu] REALLOC %zu->%zu null\n", seed, op, b.size, ns); return false; }
+            if (!np) {
+                std::fprintf(stderr, "[seed %u op %zu] REALLOC %zu->%zu null\n", seed, op, b.size,
+                             ns);
+                return false;
+            }
             if (reinterpret_cast<std::uintptr_t>(np) & 15u) {
-                std::fprintf(stderr, "[seed %u op %zu] realloc misaligned %p\n", seed, op, np); return false;
+                std::fprintf(stderr, "[seed %u op %zu] realloc misaligned %p\n", seed, op, np);
+                return false;
             }
             std::size_t chk = b.size < ns ? b.size : ns;
             auto* c = static_cast<unsigned char*>(np);
@@ -124,16 +158,24 @@ static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live,
                 }
             }
             if (!shadow.erase(b.p)) {
-                std::fprintf(stderr, "[seed %u op %zu] shadow: realloc of unknown %p\n", seed, op, b.p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] shadow: realloc of unknown %p\n", seed, op,
+                             b.p);
+                return false;
             }
             if (!shadow.insert(np, ns, 0xDEAD)) {
-                std::fprintf(stderr, "[seed %u op %zu] shadow(realloc): overlap %p\n", seed, op, np); return false;
+                std::fprintf(stderr, "[seed %u op %zu] shadow(realloc): overlap %p\n", seed, op,
+                             np);
+                return false;
             }
             std::size_t sd = rng();
-            for (std::size_t i = 0; i < ns; ++i) c[i] = PB(sd, i);
-            b.p = np; b.size = ns; b.seed = sd;
-        } else if (action < 45 + aligned_pct + 5 + 35) {  // FREE_RANDOM
-            if (live_stack.empty()) continue;
+            for (std::size_t i = 0; i < ns; ++i)
+                c[i] = PB(sd, i);
+            b.p = np;
+            b.size = ns;
+            b.seed = sd;
+        } else if (action < 45 + aligned_pct + 5 + 35) { // FREE_RANDOM
+            if (live_stack.empty())
+                continue;
             std::size_t idx = rng() % live_stack.size();
             auto b = live_stack[idx];
             live_stack[idx] = live_stack.back();
@@ -142,31 +184,37 @@ static bool PropertyRun(unsigned seed, std::size_t ops, std::size_t max_live,
                 auto* c = static_cast<unsigned char*>(b.p);
                 for (std::size_t i = 0; i < b.size; ++i) {
                     if (c[i] != PB(b.seed, i)) {
-                        std::fprintf(stderr, "[seed %u op %zu] pattern broken before free at %zu (size %zu)\n",
-                                     seed, op, i, b.size);
+                        std::fprintf(
+                            stderr,
+                            "[seed %u op %zu] pattern broken before free at %zu (size %zu)\n", seed,
+                            op, i, b.size);
                         return false;
                     }
                 }
             }
             if (!shadow.erase(b.p)) {
-                std::fprintf(stderr, "[seed %u op %zu] shadow: double free %p\n", seed, op, b.p); return false;
+                std::fprintf(stderr, "[seed %u op %zu] shadow: double free %p\n", seed, op, b.p);
+                return false;
             }
             fast_free(b.p);
-        } else {  // WRITE + READ verify of a random live block
-            if (live_stack.empty()) continue;
+        } else { // WRITE + READ verify of a random live block
+            if (live_stack.empty())
+                continue;
             std::size_t idx = rng() % live_stack.size();
             auto& b = live_stack[idx];
             auto* c = static_cast<unsigned char*>(b.p);
             for (std::size_t i = 0; i < b.size; ++i) {
                 if (c[i] != PB(b.seed, i)) {
-                    std::fprintf(stderr, "[seed %u op %zu] contents of %p changed at %zu (size %zu)\n",
+                    std::fprintf(stderr,
+                                 "[seed %u op %zu] contents of %p changed at %zu (size %zu)\n",
                                  seed, op, b.p, i, b.size);
                     return false;
                 }
             }
         }
     }
-    for (auto& b : live_stack) fast_free(b.p);
+    for (auto& b : live_stack)
+        fast_free(b.p);
     return true;
 }
 
@@ -209,16 +257,21 @@ TEST(AuditProperty, PatternPreservationUnderChurn) {
         for (int i = 0; i < 5000; ++i) {
             std::size_t ts = 1 + rng() % 8176;
             void* t = fast_malloc(ts);
-            if (t) { std::memset(t, 0x77, ts); fast_free(t); }   // fill OWN size
-            else break;
+            if (t) {
+                std::memset(t, 0x77, ts);
+                fast_free(t);
+            } // fill OWN size
+            else
+                break;
             void* u = fast_malloc(1 + rng() % (1 << 20));
-            if (u) fast_free(u);
+            if (u)
+                fast_free(u);
         }
         for (auto& kv : keep) {
             auto* c = static_cast<unsigned char*>(kv.first);
             for (std::size_t i = 0; i < kv.second; ++i) {
-                ASSERT_EQ(c[i], pat) << "pattern 0x" << std::hex << (int)pat
-                                     << " destroyed at " << i << " size " << kv.second;
+                ASSERT_EQ(c[i], pat) << "pattern 0x" << std::hex << (int)pat << " destroyed at "
+                                     << i << " size " << kv.second;
             }
             fast_free(kv.first);
         }
@@ -242,15 +295,25 @@ TEST(AuditProperty, MetamorphicFreeOrderEquivalence) {
         return sig;
     };
     // A: alloc A,B then free A, free B
-    void* a1 = fast_malloc(64); void* b1 = fast_malloc(64);
-    fast_free(a1); fast_free(b1);
+    void* a1 = fast_malloc(64);
+    void* b1 = fast_malloc(64);
+    fast_free(a1);
+    fast_free(b1);
     auto sigA = snapshot_usable();
     // B: same allocs, frees in the opposite order
-    void* a2 = fast_malloc(64); void* b2 = fast_malloc(64);
-    fast_free(b2); fast_free(a2);
+    void* a2 = fast_malloc(64);
+    void* b2 = fast_malloc(64);
+    fast_free(b2);
+    fast_free(a2);
     auto sigB = snapshot_usable();
     // Both orders must leave the allocator in an equally usable state:
     // signature pointers must all be non-null and 16-aligned.
-    for (auto* p : sigA) { ASSERT_NE(p, nullptr); EXPECT_EQ(0u, (uintptr_t)p & 15u); }
-    for (auto* p : sigB) { ASSERT_NE(p, nullptr); EXPECT_EQ(0u, (uintptr_t)p & 15u); }
+    for (auto* p : sigA) {
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(0u, (uintptr_t)p & 15u);
+    }
+    for (auto* p : sigB) {
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(0u, (uintptr_t)p & 15u);
+    }
 }

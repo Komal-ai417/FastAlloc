@@ -115,7 +115,7 @@ struct FastAllocStats {
     std::size_t os_free_calls;
     std::size_t os_bytes_live;
     std::size_t page_cache_hits;
-    std::size_t page_cache_bytes;   // bytes currently parked in the page cache
+    std::size_t page_cache_bytes; // bytes currently parked in the page cache
     std::size_t page_cache_evictions;
 
     // Concurrency instrumentation.
@@ -210,19 +210,13 @@ void operator delete[](void* ptr, const std::nothrow_t&) noexcept;
 #if defined(__cpp_aligned_new)
 void* operator new(std::size_t size, std::align_val_t alignment);
 void* operator new[](std::size_t size, std::align_val_t alignment);
-void* operator new(std::size_t size, std::align_val_t alignment,
-                   const std::nothrow_t&) noexcept;
-void* operator new[](std::size_t size, std::align_val_t alignment,
-                     const std::nothrow_t&) noexcept;
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept;
 void operator delete(void* ptr, std::align_val_t alignment) noexcept;
 void operator delete[](void* ptr, std::align_val_t alignment) noexcept;
-void operator delete(void* ptr, std::size_t size,
-                     std::align_val_t alignment) noexcept;
-void operator delete[](void* ptr, std::size_t size,
-                       std::align_val_t alignment) noexcept;
-void operator delete(void* ptr, std::align_val_t alignment,
-                     const std::nothrow_t&) noexcept;
-void operator delete[](void* ptr, std::align_val_t alignment,
-                       const std::nothrow_t&) noexcept;
+void operator delete(void* ptr, std::size_t size, std::align_val_t alignment) noexcept;
+void operator delete[](void* ptr, std::size_t size, std::align_val_t alignment) noexcept;
+void operator delete(void* ptr, std::align_val_t alignment, const std::nothrow_t&) noexcept;
+void operator delete[](void* ptr, std::align_val_t alignment, const std::nothrow_t&) noexcept;
 #endif
 #endif

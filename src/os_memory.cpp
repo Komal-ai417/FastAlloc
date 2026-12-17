@@ -110,9 +110,11 @@ void KeepHeaderPage(void* page) {
     g_kept_header_pages[slot] = page;
     g_kept_header_page_next.store(slot + 1 == kKeptHeaderPageLimit ? 0 : slot + 1,
                                   std::memory_order_relaxed);
-    if (!evicted) g_kept_header_page_count.fetch_add(1, std::memory_order_relaxed);
+    if (!evicted)
+        g_kept_header_page_count.fetch_add(1, std::memory_order_relaxed);
     g_kept_header_page_lock.clear(std::memory_order_release);
-    if (evicted) ReleaseKeptHeaderPage(evicted);
+    if (evicted)
+        ReleaseKeptHeaderPage(evicted);
 }
 
 #if !defined(_WIN32) && !FASTALLOC_WINVA
@@ -122,9 +124,10 @@ void KeepHeaderPage(void* page) {
 void ReturnSpanKeepingHeaderPage(void* ptr, std::size_t size) {
     char* base = static_cast<char*>(ptr);
     const std::size_t page = OSMemory::GetPageSize();
-    if (size > page) munmap(base + page, size - page);
-    if (mmap(base, page, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) {
+    if (size > page)
+        munmap(base + page, size - page);
+    if (mmap(base, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+        base) {
         KeepHeaderPage(base);
     }
 }
@@ -147,9 +150,7 @@ struct WinOps {
     static bool Decommit(void* ptr, std::size_t size) {
         return VirtualFree(ptr, size, MEM_DECOMMIT) != 0;
     }
-    static bool Release(void* base) {
-        return VirtualFree(base, 0, MEM_RELEASE) != 0;
-    }
+    static bool Release(void* base) { return VirtualFree(base, 0, MEM_RELEASE) != 0; }
     // Maps a zero page at the base of a reservation that was just released.
     // Returns false when another allocation has taken the address meanwhile.
     static bool Recommit(void* base) {
@@ -161,8 +162,7 @@ struct WinOps {
     // PROT_NONE: a later touch faults exactly like a decommitted Windows
     // page would (0xC0000005 equivalent).
     static void* Reserve(std::size_t size) {
-        void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         return ptr == MAP_FAILED ? nullptr : ptr;
     }
     static bool Decommit(void* ptr, std::size_t size) {
@@ -194,14 +194,15 @@ struct WinRegion {
 // replaced, memory obtained from FastAlloc while FastAlloc is waiting for
 // its pages would re-enter it on the same thread. Its nodes come from the C
 // library heap, which the replacement leaves alone.
-template <class T>
-struct CHeapAllocator {
+template <class T> struct CHeapAllocator {
     using value_type = T;
     CHeapAllocator() noexcept = default;
     template <class U> CHeapAllocator(const CHeapAllocator<U>&) noexcept {}
     T* allocate(std::size_t n) {
-        if (n > (static_cast<std::size_t>(-1)) / sizeof(T)) throw std::bad_alloc();
-        if (void* p = std::malloc(n * sizeof(T))) return static_cast<T*>(p);
+        if (n > (static_cast<std::size_t>(-1)) / sizeof(T))
+            throw std::bad_alloc();
+        if (void* p = std::malloc(n * sizeof(T)))
+            return static_cast<T*>(p);
         throw std::bad_alloc();
     }
     void deallocate(T* p, std::size_t) noexcept { std::free(p); }
@@ -226,7 +227,8 @@ public:
     // Free a (possibly interior) span: decommit its pages, release the whole
     // reservation when its last live span is gone.
     void ReleaseSpan(void* ptr, std::size_t size) {
-        if (!ptr || size == 0) return;
+        if (!ptr || size == 0)
+            return;
         std::lock_guard<std::mutex> guard(mu_);
         auto it = FindRegion(static_cast<char*>(ptr), size);
         if (it == regions_.end()) {
@@ -249,22 +251,24 @@ public:
         WinRegion& region = it->second;
 
         // Fast path: full, never-split reservation.
-        if (static_cast<char*>(ptr) == base && size == region.size &&
-            region.live == region.size) {
+        if (static_cast<char*>(ptr) == base && size == region.size && region.live == region.size) {
             ReleaseRegion(it);
             return;
         }
         // Partial span (e.g. a page-cache split tail): decommit exactly these
         // pages; the reservation (and any sibling spans) stays valid.
-        if (!WinOps::Decommit(ptr, size)) return;
+        if (!WinOps::Decommit(ptr, size))
+            return;
         region.live = (region.live >= size) ? (region.live - size) : 0;
-        if (region.live == 0) ReleaseRegion(it);
+        if (region.live == 0)
+            ReleaseRegion(it);
     }
 
     // realloc shrink: decommit the tail pages in place; the span head stays
     // committed and the reservation stays tracked.
     void DecommitRange(void* ptr, std::size_t size) {
-        if (!ptr || size == 0) return;
+        if (!ptr || size == 0)
+            return;
         std::lock_guard<std::mutex> guard(mu_);
         auto it = FindRegion(static_cast<char*>(ptr), size);
         if (it == regions_.end()) {
@@ -282,7 +286,8 @@ public:
             return;
         }
         WinRegion& region = it->second;
-        if (!WinOps::Decommit(ptr, size)) return;
+        if (!WinOps::Decommit(ptr, size))
+            return;
         region.live = (region.live >= size) ? (region.live - size) : 0;
         // live == 0 cannot happen here: the caller still holds the span head.
         // (Defensive: if it ever did, the next ReleaseSpan of the head finds
@@ -291,15 +296,17 @@ public:
 
 private:
     using RegionMap = std::map<char*, WinRegion, std::less<char*>,
-                              CHeapAllocator<std::pair<char* const, WinRegion>>>;
+                               CHeapAllocator<std::pair<char* const, WinRegion>>>;
 
     RegionMap::iterator FindRegion(char* ptr, std::size_t size) {
         // Last region whose base <= ptr, then containment check.
         auto it = regions_.upper_bound(ptr);
-        if (it == regions_.begin()) return regions_.end();
+        if (it == regions_.begin())
+            return regions_.end();
         --it;
         char* base = it->first;
-        if (ptr + size > base + it->second.size) return regions_.end();
+        if (ptr + size > base + it->second.size)
+            return regions_.end();
         return it;
     }
 
@@ -315,7 +322,8 @@ private:
         // the span can still be judged (see the platform model). Another
         // allocation may have taken the address in between; then the span
         // is simply gone.
-        if (WinOps::Recommit(base)) KeepHeaderPage(base);
+        if (WinOps::Recommit(base))
+            KeepHeaderPage(base);
     }
 
     std::mutex mu_;
@@ -353,8 +361,7 @@ void WinVaInstallSegvHandler() {
     sigaction(SIGBUS, &sa, nullptr);
 }
 // Installed before main() (static init) so early crashes are captured too.
-[[maybe_unused]] const bool kWinVaSegvInstalled =
-    (WinVaInstallSegvHandler(), true);
+[[maybe_unused]] const bool kWinVaSegvInstalled = (WinVaInstallSegvHandler(), true);
 #endif
 
 } // namespace
@@ -392,27 +399,29 @@ void WinVaInstallSegvHandler() {
 
 namespace {
 
-constexpr std::size_t kChunkSize = 4 * 1024 * 1024;          // per-chunk mapping
-constexpr std::size_t kMaxPooledSpan = 2 * 1024 * 1024;      // <= page-cache span cap
-constexpr std::size_t kMaxChunks = 64;                       // 256 MB address-space cap
+constexpr std::size_t kChunkSize = 4 * 1024 * 1024;     // per-chunk mapping
+constexpr std::size_t kMaxPooledSpan = 2 * 1024 * 1024; // <= page-cache span cap
+constexpr std::size_t kMaxChunks = 64;                  // 256 MB address-space cap
 
 struct Chunk {
     void* base;
-    void* bump;    // next carve position (page-aligned)
-    void* limit;   // base + kChunkSize
+    void* bump;  // next carve position (page-aligned)
+    void* limit; // base + kChunkSize
 };
 
 struct SpanPool {
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
-    Chunk chunks[kMaxChunks];
+    Chunk chunks[kMaxChunks]{};
     std::atomic<std::size_t> count{0};
 
     void* Carve(std::size_t size) {
         // size is page-aligned and <= kMaxPooledSpan.
         int spins = 0;
         while (lock.test_and_set(std::memory_order_acquire)) {
-            if (++spins > 64) { std::this_thread::yield(); spins = 0; }
-            else {
+            if (++spins > 64) {
+                std::this_thread::yield();
+                spins = 0;
+            } else {
 #if defined(__i386__) || defined(__x86_64__)
                 __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(__arm__)
@@ -456,7 +465,8 @@ struct SpanPool {
         // acquire-loaded here, which orders the record fields.
         std::size_t n = count.load(std::memory_order_acquire);
         for (std::size_t i = 0; i < n; ++i) {
-            if (ptr >= chunks[i].base && ptr < chunks[i].limit) return true;
+            if (ptr >= chunks[i].base && ptr < chunks[i].limit)
+                return true;
         }
         return false;
     }
@@ -481,7 +491,9 @@ bool OSMemory::IsPoolBacked(void* ptr) {
 
 #else // non-Linux / Windows / emulation: no span pool
 
-bool OSMemory::IsPoolBacked(void*) { return false; }
+bool OSMemory::IsPoolBacked(void*) {
+    return false;
+}
 
 #endif
 
@@ -517,7 +529,8 @@ void* OSMemory::AllocatePages(std::size_t size) {
 }
 
 void OSMemory::FreePages(void* ptr, std::size_t size) {
-    if (!ptr) return;
+    if (!ptr)
+        return;
 #if defined(_WIN32) || FASTALLOC_WINVA
     // Reservation-aware release: decommit the (possibly interior) span,
     // MEM_RELEASE the whole reservation only when its last live span is
@@ -544,11 +557,13 @@ void OSMemory::DecommitPages(void* ptr, std::size_t size) {
     // reserved; a later touch faults until re-committed. The registry keeps
     // the live-byte count consistent so the eventual span release still
     // frees the whole reservation exactly once.
-    if (!ptr || size == 0) return;
+    if (!ptr || size == 0)
+        return;
 #if defined(_WIN32) || FASTALLOC_WINVA
     WinRegistry().DecommitRange(ptr, size);
 #else
-    (void)ptr; (void)size; // no-op: other platforms use the copy path
+    (void)ptr;
+    (void)size; // no-op: other platforms use the copy path
 #endif
 }
 
@@ -570,9 +585,15 @@ std::size_t OSMemory::GetPageSize() {
 std::size_t OSMemory::KeptHeaderPages() {
     return g_kept_header_page_count.load(std::memory_order_relaxed);
 }
-std::size_t OSMemory::KeptHeaderPageLimit() { return kKeptHeaderPageLimit; }
+std::size_t OSMemory::KeptHeaderPageLimit() {
+    return kKeptHeaderPageLimit;
+}
 
-std::size_t FastAllocTestKeptPages() { return OSMemory::KeptHeaderPages(); }
-std::size_t FastAllocTestKeptPageLimit() { return OSMemory::KeptHeaderPageLimit(); }
+std::size_t FastAllocTestKeptPages() {
+    return OSMemory::KeptHeaderPages();
+}
+std::size_t FastAllocTestKeptPageLimit() {
+    return OSMemory::KeptHeaderPageLimit();
+}
 
 } // namespace FastAlloc

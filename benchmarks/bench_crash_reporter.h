@@ -40,7 +40,7 @@
 
 // Sanitizer builds: their handlers are installed first and are strictly more
 // informative; do not race them for SIGSEGV.
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) ||                               \
     defined(__SANITIZE_UNDEFINED__) || defined(FASTALLOC_BENCH_NO_CRASH_REPORTER)
 #define FASTALLOC_BENCH_CRASH_REPORTER_OFF 1
 #endif
@@ -62,9 +62,9 @@ inline std::atomic<std::uint64_t> g_trap_heals{0};
 inline void RegisterTrapRegion(const void* lo, const void* hi) {
     for (int i = 0; i < 8; ++i) {
         if (g_trap_lo[i] == nullptr && g_trap_hi[i] == nullptr) {
-            g_trap_lo[i] = const_cast<void*>(lo);   // publish lo first
+            g_trap_lo[i] = const_cast<void*>(lo); // publish lo first
             __atomic_thread_fence(__ATOMIC_RELEASE);
-            g_trap_hi[i] = const_cast<void*>(hi);   // entry live
+            g_trap_hi[i] = const_cast<void*>(hi); // entry live
             return;
         }
     }
@@ -73,7 +73,7 @@ inline void RegisterTrapRegion(const void* lo, const void* hi) {
 inline void UnregisterTrapRegion(const void* lo) {
     for (int i = 0; i < 8; ++i) {
         if (g_trap_lo[i] == lo) {
-            g_trap_hi[i] = nullptr;                 // deaden first
+            g_trap_hi[i] = nullptr; // deaden first
             __atomic_thread_fence(__ATOMIC_RELEASE);
             g_trap_lo[i] = nullptr;
             return;
@@ -86,17 +86,22 @@ inline int TrapRegionIndex(const void* addr) {
     for (int i = 0; i < 8; ++i) {
         const void* lo = g_trap_lo[i];
         const void* hi = g_trap_hi[i];
-        if (lo && hi && addr >= lo && addr < hi) return i;
+        if (lo && hi && addr >= lo && addr < hi)
+            return i;
     }
     return -1;
 }
 
 inline const char* SegvCodeName(int code) {
     switch (code) {
-    case 1:  return "SEGV_MAPERR (unmapped)";
-    case 2:  return "SEGV_ACCERR (permission: write to frozen page)";
-    case 128:return "SI_KERNEL (#GP: NON-CANONICAL access, addr masked to 0)";
-    default: return "other";
+    case 1:
+        return "SEGV_MAPERR (unmapped)";
+    case 2:
+        return "SEGV_ACCERR (permission: write to frozen page)";
+    case 128:
+        return "SI_KERNEL (#GP: NON-CANONICAL access, addr masked to 0)";
+    default:
+        return "other";
     }
 }
 
@@ -121,8 +126,7 @@ inline void ReportAndDie(int sig, siginfo_t* info, void* uc) {
                             "\n[bench-crash] caught signal %d, faulting address %p, "
                             "si_code=%d (%s). Raw backtrace:\n",
                             sig, info ? info->si_addr : static_cast<void*>(nullptr),
-                            info ? info->si_code : -1,
-                            info ? SegvCodeName(info->si_code) : "n/a");
+                            info ? info->si_code : -1, info ? SegvCodeName(info->si_code) : "n/a");
     if (len > 0) {
         ssize_t ignored = write(STDERR_FILENO, msg, static_cast<size_t>(len));
         (void)ignored;
@@ -160,15 +164,16 @@ inline void TrapFaultOrDie(int sig, siginfo_t* info, void* uc) {
                 }
                 void* frames[8];
                 int nf = 0;
-                if (rip) frames[nf++] = rip;
+                if (rip)
+                    frames[nf++] = rip;
                 nf += backtrace(frames + nf, 8 - nf);
                 char msg[192];
-                int len = std::snprintf(msg, sizeof(msg),
-                                        "[bench-trap] write-trap fault #%llu at %p "
-                                        "si_code=%d; writer RIP=%p (see backtrace; "
-                                        "page healed, run continues)\n",
-                                        (unsigned long long)n, addr,
-                                        info ? info->si_code : -1, rip);
+                int len =
+                    std::snprintf(msg, sizeof(msg),
+                                  "[bench-trap] write-trap fault #%llu at %p "
+                                  "si_code=%d; writer RIP=%p (see backtrace; "
+                                  "page healed, run continues)\n",
+                                  (unsigned long long)n, addr, info ? info->si_code : -1, rip);
                 if (len > 0) {
                     ssize_t ignored = write(STDERR_FILENO, msg, static_cast<size_t>(len));
                     (void)ignored;
@@ -195,10 +200,8 @@ inline bool Install() {
 
 inline LONG WINAPI ReportAndDie(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord) {
-        std::fprintf(stderr,
-                     "\n[bench-crash] unhandled exception 0x%08lX at address %p\n",
-                     ep->ExceptionRecord->ExceptionCode,
-                     ep->ExceptionRecord->ExceptionAddress);
+        std::fprintf(stderr, "\n[bench-crash] unhandled exception 0x%08lX at address %p\n",
+                     ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
     } else {
         std::fprintf(stderr, "\n[bench-crash] unhandled exception (no record)\n");
     }
@@ -219,7 +222,9 @@ inline bool Install() {
 
 inline void RegisterTrapRegion(const void*, const void*) {}
 inline void UnregisterTrapRegion(const void*) {}
-inline bool Install() { return false; } // sanitized or opted out: nothing to do
+inline bool Install() {
+    return false;
+} // sanitized or opted out: nothing to do
 
 #endif
 

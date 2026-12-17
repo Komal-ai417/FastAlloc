@@ -24,16 +24,16 @@
 #include <string>
 
 #if defined(_WIN32)
-#  if !defined(NOMINMAX)
-#    define NOMINMAX
-#  endif
-#  if !defined(WIN32_LEAN_AND_MEAN)
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #else
-#  include <sys/wait.h>
-#  include <unistd.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 using namespace FastAlloc;
@@ -48,8 +48,10 @@ TEST(PageCacheLimitTextTest, AcceptedTextIsTheLimitInBytes) {
     constexpr std::size_t MB = 1024 * 1024;
     EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("1", 64), 1 * MB);
     EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("64", 7), 64 * MB);
-    EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("+8", 64), 8 * MB);    // strtoull syntax: explicit sign
-    EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>(" 12", 64), 12 * MB);  // strtoull syntax: leading blank
+    EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("+8", 64),
+              8 * MB); // strtoull syntax: explicit sign
+    EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>(" 12", 64),
+              12 * MB); // strtoull syntax: leading blank
     // 2^20 MB is the largest accepted value: exactly a terabyte.
     const std::size_t terabyte = std::size_t(1) << 40;
     EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("1048576", 64), terabyte);
@@ -57,15 +59,15 @@ TEST(PageCacheLimitTextTest, AcceptedTextIsTheLimitInBytes) {
 
 TEST(PageCacheLimitTextTest, RejectedTextIsTheDefault) {
     constexpr std::size_t MB = 1024 * 1024;
-    for (const char* text : {"0",                        // zero
-                             "-5",                       // negative
-                             "abc",                      // non-numeric
-                             "12x",                      // trailing garbage
-                             "+12x",                     // sign, then trailing garbage
-                             "",                         // empty
-                             "18446744073709551615",     // ULLONG_MAX
-                             "99999999999999999999",     // beyond ULLONG_MAX
-                             "17592186044416"}) {        // 2^44: byte product wraps to zero
+    for (const char* text : {"0",                    // zero
+                             "-5",                   // negative
+                             "abc",                  // non-numeric
+                             "12x",                  // trailing garbage
+                             "+12x",                 // sign, then trailing garbage
+                             "",                     // empty
+                             "18446744073709551615", // ULLONG_MAX
+                             "99999999999999999999", // beyond ULLONG_MAX
+                             "17592186044416"}) {    // 2^44: byte product wraps to zero
         EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>(text, 64), 64 * MB)
             << "FASTALLOC_PAGE_CACHE_MB=" << text;
     }
@@ -111,10 +113,12 @@ static int PageCacheProbeMain() {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const std::size_t page = static_cast<std::size_t>(si.dwPageSize);
-    if (page == 0) std::_Exit(3);
+    if (page == 0)
+        std::_Exit(3);
 #else
     const long page_l = sysconf(_SC_PAGESIZE);
-    if (page_l <= 0) std::_Exit(3);
+    if (page_l <= 0)
+        std::_Exit(3);
     const std::size_t page = static_cast<std::size_t>(page_l);
 #endif
     const std::size_t kPerBinBytes = 2u * 1024 * 1024;
@@ -122,12 +126,15 @@ static int PageCacheProbeMain() {
         const std::size_t span = pages * page;
         const std::size_t count = 2 * (kPerBinBytes / span) + 4;
         void** hold = static_cast<void**>(std::malloc(count * sizeof(void*)));
-        if (!hold) std::_Exit(3);
+        if (!hold)
+            std::_Exit(3);
         for (std::size_t i = 0; i < count; ++i) {
             hold[i] = fast_malloc(span - 16);
-            if (!hold[i]) std::_Exit(3);
+            if (!hold[i])
+                std::_Exit(3);
         }
-        for (std::size_t i = 0; i < count; ++i) fast_free(hold[i]);
+        for (std::size_t i = 0; i < count; ++i)
+            fast_free(hold[i]);
         std::free(hold);
     }
     const std::size_t cached = FastAllocTestPageCacheBytes();
@@ -140,12 +147,14 @@ static int PageCacheProbeMain() {
     const std::size_t min_bytes =
         (min_env ? static_cast<std::size_t>(std::strtoull(min_env, nullptr, 10)) : 0u) * kMB;
 
-    std::fprintf(stderr, "[fa-probe] cached=%zu allowed=%zu..%zu\n",
-                 cached, min_bytes, max_bytes);
+    std::fprintf(stderr, "[fa-probe] cached=%zu allowed=%zu..%zu\n", cached, min_bytes, max_bytes);
     std::fflush(stderr);
-    if (cached == 0) std::_Exit(2);
-    if (cached > max_bytes) std::_Exit(4);
-    if (cached < min_bytes) std::_Exit(5);
+    if (cached == 0)
+        std::_Exit(2);
+    if (cached > max_bytes)
+        std::_Exit(4);
+    if (cached < min_bytes)
+        std::_Exit(5);
     std::_Exit(0);
 }
 
@@ -157,7 +166,7 @@ static int PageCacheProbeMain() {
 static const bool fa_probe_dispatch = [] {
     const char* mode = std::getenv("FA_PROBE_HELPER_MODE");
     if (mode && mode[0] == '1') {
-        PageCacheProbeMain();  // noreturn (std::_Exit)
+        PageCacheProbeMain(); // noreturn (std::_Exit)
     }
     return true;
 }();
@@ -167,14 +176,22 @@ namespace {
 // Describes a child exit code of the helper in words, for failure messages.
 const char* DescribeProbeExit(int rc) {
     switch (rc) {
-    case 0:  return "retained bytes within the bounds";
-    case 2:  return "nothing retained: the page cache is disabled";
-    case 3:  return "allocation failed";
-    case 4:  return "more retained than the upper bound allows";
-    case 5:  return "less retained than the lower bound requires";
-    case 127: return "exec failed";
-    case -1: return "the child did not report an exit code";
-    default: return "unexpected exit code";
+    case 0:
+        return "retained bytes within the bounds";
+    case 2:
+        return "nothing retained: the page cache is disabled";
+    case 3:
+        return "allocation failed";
+    case 4:
+        return "more retained than the upper bound allows";
+    case 5:
+        return "less retained than the lower bound requires";
+    case 127:
+        return "exec failed";
+    case -1:
+        return "the child did not report an exit code";
+    default:
+        return "unexpected exit code";
     }
 }
 
@@ -198,11 +215,10 @@ public:
         }
         SetEnvironmentVariableA(name, value);
     }
-    ~ScopedWinEnvVar() {
-        SetEnvironmentVariableA(name_, had_prev_ ? prev_.c_str() : nullptr);
-    }
+    ~ScopedWinEnvVar() { SetEnvironmentVariableA(name_, had_prev_ ? prev_.c_str() : nullptr); }
     ScopedWinEnvVar(const ScopedWinEnvVar&) = delete;
     ScopedWinEnvVar& operator=(const ScopedWinEnvVar&) = delete;
+
 private:
     const char* name_;
     bool had_prev_ = false;
@@ -212,7 +228,8 @@ private:
 int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
     char exe_path[4096];
     const DWORD n = GetModuleFileNameA(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path)));
-    if (n == 0 || n >= sizeof(exe_path)) return -1;
+    if (n == 0 || n >= sizeof(exe_path))
+        return -1;
 
     char cmd_line[4104];
     std::snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", exe_path);
@@ -228,10 +245,11 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
         ScopedWinEnvVar g_val("FASTALLOC_PAGE_CACHE_MB", value);
         ScopedWinEnvVar g_max("FA_PROBE_MAX_MB", max_mb);
         ScopedWinEnvVar g_min("FA_PROBE_MIN_MB", min_mb);
-        ok = CreateProcessA(exe_path, cmd_line, nullptr, nullptr, TRUE, 0,
-                            nullptr, nullptr, &si, &pi);
+        ok = CreateProcessA(exe_path, cmd_line, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si,
+                            &pi);
     }
-    if (!ok) return -1;
+    if (!ok)
+        return -1;
 
     const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exit_code = static_cast<DWORD>(-1);
@@ -245,7 +263,7 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
     return static_cast<int>(exit_code);
 }
 
-#else  // !_WIN32
+#else // !_WIN32
 
 // Runs this same binary in helper mode under a FASTALLOC_PAGE_CACHE_MB
 // setting (nullptr: the variable is unset) and the retention bounds the
@@ -253,32 +271,39 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
 int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
     char argv0[4096];
     ssize_t n = readlink("/proc/self/exe", argv0, sizeof(argv0) - 1);
-    if (n <= 0) return -1;
+    if (n <= 0)
+        return -1;
     argv0[n] = '\0';
     char* const argv[] = {argv0, nullptr};
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0)
+        return -1;
     if (pid == 0) {
         setenv("FA_PROBE_HELPER_MODE", "1", 1);
-        if (value) setenv("FASTALLOC_PAGE_CACHE_MB", value, 1);
-        else unsetenv("FASTALLOC_PAGE_CACHE_MB");
-        if (max_mb) setenv("FA_PROBE_MAX_MB", max_mb, 1);
-        if (min_mb) setenv("FA_PROBE_MIN_MB", min_mb, 1);
+        if (value)
+            setenv("FASTALLOC_PAGE_CACHE_MB", value, 1);
+        else
+            unsetenv("FASTALLOC_PAGE_CACHE_MB");
+        if (max_mb)
+            setenv("FA_PROBE_MAX_MB", max_mb, 1);
+        if (min_mb)
+            setenv("FA_PROBE_MIN_MB", min_mb, 1);
         execv(argv0, argv);
         std::_Exit(127);
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (waitpid(pid, &status, 0) < 0)
+        return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-#endif  // _WIN32
+#endif // _WIN32
 
 // Three bins park 6 MB when no limit cuts them short. A value that is not
 // accepted falls back to the documented 64 MB default, which lets all of
 // it stay; a value that wrapped to a small limit would retain less.
-constexpr const char* kDefaultMax = "64";   // the documented default
-constexpr const char* kFullCacheMin = "5";  // more than a 4 MB limit retains
+constexpr const char* kDefaultMax = "64";  // the documented default
+constexpr const char* kFullCacheMin = "5"; // more than a 4 MB limit retains
 
 } // namespace
 
@@ -306,8 +331,7 @@ TEST(EnvTunablesTest, PageCacheMbRejectedValuesFallBackToTheDefault) {
                           ""}) {                  // empty
         rc = RunChildWithEnv(v, kDefaultMax, kFullCacheMin);
         EXPECT_EQ(rc, 0) << "FASTALLOC_PAGE_CACHE_MB=" << v
-                         << " does not keep the default retention: "
-                         << DescribeProbeExit(rc);
+                         << " does not keep the default retention: " << DescribeProbeExit(rc);
     }
 }
 
@@ -317,22 +341,21 @@ TEST(EnvTunablesTest, PageCacheMbRejectedValuesFallBackToTheDefault) {
 TEST(EnvTunablesTest, PageCacheMbAcceptedValuesAreTheLimit) {
     struct Case {
         const char* value;
-        const char* max_mb;   // null: the documented default
-        const char* min_mb;   // null: none
+        const char* max_mb; // null: the documented default
+        const char* min_mb; // null: none
     };
     const Case cases[] = {
-        {"1", "1", nullptr},                  // small limit, honoured
+        {"1", "1", nullptr}, // small limit, honoured
         {"4", "4", nullptr},
         {"2", "2", nullptr},
-        {"64", "64", kFullCacheMin},          // the default, written out
-        {"+8", "8", kFullCacheMin},           // strtoull syntax: explicit sign
-        {" 12", "12", kFullCacheMin},         // strtoull syntax: leading blank
-        {"1048576", nullptr, kFullCacheMin},  // 2^20 MB: the largest accepted
+        {"64", "64", kFullCacheMin},         // the default, written out
+        {"+8", "8", kFullCacheMin},          // strtoull syntax: explicit sign
+        {" 12", "12", kFullCacheMin},        // strtoull syntax: leading blank
+        {"1048576", nullptr, kFullCacheMin}, // 2^20 MB: the largest accepted
     };
     for (const Case& c : cases) {
         int rc = RunChildWithEnv(c.value, c.max_mb, c.min_mb);
-        EXPECT_EQ(rc, 0) << "FASTALLOC_PAGE_CACHE_MB=" << c.value
-                         << " (limit " << (c.max_mb ? c.max_mb : "default") << " MB): "
-                         << DescribeProbeExit(rc);
+        EXPECT_EQ(rc, 0) << "FASTALLOC_PAGE_CACHE_MB=" << c.value << " (limit "
+                         << (c.max_mb ? c.max_mb : "default") << " MB): " << DescribeProbeExit(rc);
     }
 }

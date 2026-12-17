@@ -40,7 +40,7 @@ static bool ThreadSweep(int nthreads, std::size_t ops_per_thread, std::size_t ma
         std::mt19937 rng(0xB00C + tid);
         std::vector<std::pair<void*, std::size_t>> live;
         ++ready;
-        while (ready.load() < nthreads) {  // crude simultaneous start
+        while (ready.load() < nthreads) { // crude simultaneous start
 #if FASTALLOC_TEST_TSAN
             // A bare spin here is pathological under TSan: every iteration
             // is an instrumented seq_cst load, and oversubscribed spinners
@@ -58,22 +58,32 @@ static bool ThreadSweep(int nthreads, std::size_t ops_per_thread, std::size_t ma
         }
         for (std::size_t op = 0; op < ops_per_thread; ++op) {
             int a = static_cast<int>(rng() % 100);
-            if (live.size() >= 128) a = 90;
-            if (live.empty()) a = 10;
+            if (live.size() >= 128)
+                a = 90;
+            if (live.empty())
+                a = 10;
             if (a < 55) {
                 std::size_t s = 1 + rng() % max_size;
                 void* p = fast_malloc(s);
-                if (!p) { ++ct.alloc_fail; continue; }
+                if (!p) {
+                    ++ct.alloc_fail;
+                    continue;
+                }
                 live.push_back({p, s});
-            } else if (a < 65) {  // realloc (pattern verify deferred to sanitizers)
-                if (live.empty()) continue;
+            } else if (a < 65) { // realloc (pattern verify deferred to sanitizers)
+                if (live.empty())
+                    continue;
                 std::size_t idx = rng() % live.size();
                 std::size_t ns = 1 + rng() % max_size;
                 void* np = fast_realloc(live[idx].first, ns);
-                if (!np) { ++ct.alloc_fail; continue; }
+                if (!np) {
+                    ++ct.alloc_fail;
+                    continue;
+                }
                 live[idx] = {np, ns};
             } else {
-                if (live.empty()) continue;
+                if (live.empty())
+                    continue;
                 std::size_t idx = rng() % live.size();
                 fast_free(live[idx].first);
                 live[idx] = live.back();
@@ -81,15 +91,17 @@ static bool ThreadSweep(int nthreads, std::size_t ops_per_thread, std::size_t ma
             }
             ++ct.ops;
         }
-        for (auto& kv : live) fast_free(kv.first);
+        for (auto& kv : live)
+            fast_free(kv.first);
     };
     std::vector<std::thread> ts;
-    for (int i = 0; i < nthreads; ++i) ts.emplace_back(worker, i);
-    for (auto& t : ts) t.join();
+    for (int i = 0; i < nthreads; ++i)
+        ts.emplace_back(worker, i);
+    for (auto& t : ts)
+        t.join();
     bool ok = ct.alloc_fail.load() == 0;
-    std::fprintf(stderr, "[sweep %s] threads=%d ops=%llu fail_alloc=%llu\n",
-                 tag, nthreads, (unsigned long long)ct.ops.load(),
-                 (unsigned long long)ct.alloc_fail.load());
+    std::fprintf(stderr, "[sweep %s] threads=%d ops=%llu fail_alloc=%llu\n", tag, nthreads,
+                 (unsigned long long)ct.ops.load(), (unsigned long long)ct.alloc_fail.load());
     return ok;
 }
 
@@ -116,10 +128,12 @@ TEST(AuditConcurrency, ThreadCountSweep1to128) {
 }
 
 TEST(AuditConcurrency, MostlySmallSameSize) {
-    for (int n : {2, 8, 32}) EXPECT_TRUE(ThreadSweep(n, 4000, 64, "small"));
+    for (int n : {2, 8, 32})
+        EXPECT_TRUE(ThreadSweep(n, 4000, 64, "small"));
 }
 TEST(AuditConcurrency, MostlyLarge) {
-    for (int n : {2, 8, 16}) EXPECT_TRUE(ThreadSweep(n, 500, 2u * 1024 * 1024, "large"));
+    for (int n : {2, 8, 16})
+        EXPECT_TRUE(ThreadSweep(n, 500, 2u * 1024 * 1024, "large"));
 }
 
 // ---- cross-thread ownership chain: A allocs, B frees, C reallocs, D allocs
@@ -129,14 +143,14 @@ TEST(AuditConcurrency, OwnershipChainABCD) {
         std::thread A([&] { p = fast_malloc(256); });
         A.join();
         ASSERT_NE(p, nullptr);
-        std::thread B([&] { fast_free(p); });   // B frees A's block
+        std::thread B([&] { fast_free(p); }); // B frees A's block
         B.join();
         void* q = fast_malloc(64);
-        std::thread C([&] { q = fast_realloc(q, 512); });  // C reallocs main's block
+        std::thread C([&] { q = fast_realloc(q, 512); }); // C reallocs main's block
         C.join();
         ASSERT_NE(q, nullptr);
         void* dp = nullptr;
-        std::thread D([&] { dp = fast_malloc(256); });     // D allocates (pending feed)
+        std::thread D([&] { dp = fast_malloc(256); }); // D allocates (pending feed)
         D.join();
         ASSERT_NE(dp, nullptr);
         fast_free(dp);
@@ -151,30 +165,37 @@ TEST(AuditConcurrency, BurstAllAllocSimultaneous) {
     std::vector<std::thread> ts;
     for (int i = 0; i < n; ++i) {
         ts.emplace_back([&] {
-            while (go.load() == 0) { }
+            while (go.load() == 0) {
+            }
             for (int k = 0; k < 2000; ++k) {
                 void* p = fast_malloc(1 + (k % 8176));
-                if (!p) { ++fails; continue; }
+                if (!p) {
+                    ++fails;
+                    continue;
+                }
                 fast_free(p);
             }
         });
     }
     go.store(1);
-    for (auto& t : ts) t.join();
+    for (auto& t : ts)
+        t.join();
     EXPECT_EQ(fails.load(), 0u);
 }
 
 TEST(AuditConcurrency, BurstAllFreeSimultaneous) {
     const int n = 16;
     std::vector<void*> held;
-    for (int i = 0; i < n * 500; ++i) held.push_back(fast_malloc(32 + (i % 4096)));
+    for (int i = 0; i < n * 500; ++i)
+        held.push_back(fast_malloc(32 + (i % 4096)));
     std::atomic<int> go{0};
     std::atomic<uint64_t> freed{0};
     std::vector<std::thread> ts;
     std::size_t stride = held.size() / n;
     for (int i = 0; i < n; ++i) {
         ts.emplace_back([&, i] {
-            while (go.load() == 0) { }
+            while (go.load() == 0) {
+            }
             for (std::size_t k = i * stride; k < (i + 1) * stride; ++k) {
                 fast_free(held[k]);
                 ++freed;
@@ -182,13 +203,14 @@ TEST(AuditConcurrency, BurstAllFreeSimultaneous) {
         });
     }
     go.store(1);
-    for (auto& t : ts) t.join();
+    for (auto& t : ts)
+        t.join();
     EXPECT_EQ(freed.load(), held.size());
 }
 
 // ---- allocation/free ratio variation --------------------------------------
 TEST(AuditConcurrency, VaryingAllocFreeRatios) {
-    for (int ratio : {10, 50, 90}) {  // % alloc ops
+    for (int ratio : {10, 50, 90}) { // % alloc ops
         std::atomic<int64_t> live{0};
         std::atomic<uint64_t> fails{0};
         std::vector<std::thread> ts;
@@ -200,13 +222,25 @@ TEST(AuditConcurrency, VaryingAllocFreeRatios) {
                     bool do_alloc = (static_cast<int>(rng() % 100) < ratio) || mine.empty();
                     if (do_alloc) {
                         void* p = fast_malloc(1 + rng() % 2048);
-                        if (p) { mine.push_back(p); ++live; } else ++fails;
-                    } else { fast_free(mine.back()); mine.pop_back(); --live; }
+                        if (p) {
+                            mine.push_back(p);
+                            ++live;
+                        } else
+                            ++fails;
+                    } else {
+                        fast_free(mine.back());
+                        mine.pop_back();
+                        --live;
+                    }
                 }
-                for (void* p : mine) { fast_free(p); --live; }
+                for (void* p : mine) {
+                    fast_free(p);
+                    --live;
+                }
             });
         }
-        for (auto& th : ts) th.join();
+        for (auto& th : ts)
+            th.join();
         EXPECT_EQ(fails.load(), 0u) << "ratio=" << ratio;
         EXPECT_EQ(live.load(), 0) << "live blocks leaked, ratio=" << ratio;
     }
@@ -228,22 +262,27 @@ TEST(AuditConcurrency, LongDuration10MTotalOps) {
         ts.emplace_back([&, t] {
             std::mt19937 rng(0x10C6u + static_cast<unsigned>(t));
             std::vector<void*> mine;
-            for (int i = 0; i < 1250000; ++i) {  // 10M total
-                if (!mine.empty() && (rng() % 100) < 70) {  // free 70%
+            for (int i = 0; i < 1250000; ++i) {            // 10M total
+                if (!mine.empty() && (rng() % 100) < 70) { // free 70%
                     std::size_t idx = rng() % mine.size();
                     fast_free(mine[idx]);
                     mine[idx] = mine.back();
                     mine.pop_back();
                 } else {
                     void* p = fast_malloc(1 + rng() % 8176);
-                    if (p) mine.push_back(p); else ++fails;
+                    if (p)
+                        mine.push_back(p);
+                    else
+                        ++fails;
                 }
                 ++total;
             }
-            for (void* p : mine) fast_free(p);
+            for (void* p : mine)
+                fast_free(p);
         });
     }
-    for (auto& th : ts) th.join();
+    for (auto& th : ts)
+        th.join();
     EXPECT_EQ(fails.load(), 0u);
     EXPECT_GE(total.load(), 10000000u);
 }
@@ -260,20 +299,26 @@ TEST(AuditConcurrency, ShortLivedThreadStorm) {
 #endif
     std::atomic<uint64_t> fails{0};
     auto spawn = [&]() {
-        for (int i = 0; i < 1000; ++i) {  // 3000 threads total across 3 spawners
+        for (int i = 0; i < 1000; ++i) { // 3000 threads total across 3 spawners
             std::thread t([&]() {
                 std::size_t ts = 1 + static_cast<std::size_t>(i * 37 % 4096);
                 void* p = fast_malloc(ts);
-                if (!p) { ++fails; return; }
-                auto* c = static_cast<unsigned char*>(p);  // touch first+last byte
-                c[0] = 0x12; c[ts - 1] = 0x34;             // (never past the end)
+                if (!p) {
+                    ++fails;
+                    return;
+                }
+                auto* c = static_cast<unsigned char*>(p); // touch first+last byte
+                c[0] = 0x12;
+                c[ts - 1] = 0x34; // (never past the end)
                 fast_free(p);
             });
-            t.join();  // create -> allocate -> exit, repeatedly (cache recycling)
+            t.join(); // create -> allocate -> exit, repeatedly (cache recycling)
         }
     };
     std::thread a(spawn), b(spawn), c(spawn);
-    a.join(); b.join(); c.join();
+    a.join();
+    b.join();
+    c.join();
     EXPECT_EQ(fails.load(), 0u);
     FastAllocStats st = fast_alloc_stats();
     EXPECT_GE(st.thread_caches_created, st.thread_caches_destroyed)
@@ -282,17 +327,18 @@ TEST(AuditConcurrency, ShortLivedThreadStorm) {
 
 // ---- Pending accounting: after full purge nothing stays stuck -----------------
 TEST(AuditConcurrency, PendingQueueAccountingBalance) {
-    FastAllocStats t0 = fast_alloc_stats();  // this test's own balance only
+    FastAllocStats t0 = fast_alloc_stats(); // this test's own balance only
     for (int round = 0; round < 300; ++round) {
         std::thread t([&] {
             for (int k = 0; k < 40; ++k) {
                 void* p = fast_malloc(24);
-                if (p) fast_free(p);   // thread exits with cached bins -> deferred
+                if (p)
+                    fast_free(p); // thread exits with cached bins -> deferred
             }
         });
         t.join();
     }
-    fast_alloc_purge();  // drains every pending queue (dequeue side)
+    fast_alloc_purge(); // drains every pending queue (dequeue side)
     FastAllocStats after = fast_alloc_stats();
     EXPECT_EQ(after.current_live_blocks, t0.current_live_blocks)
         << "this test's blocks stuck in pending lists after purge (leak)";
@@ -309,13 +355,16 @@ TEST(AuditConcurrency, ManyProducersOneConsumerMPSC) {
     for (int i = 0; i < producers; ++i) {
         ts.emplace_back([&, i] {
             std::mt19937 rng(0xD00Du + static_cast<unsigned>(i));
-            while (go.load() == 0) { }
+            while (go.load() == 0) {
+            }
             for (int k = 0; k < 3000; ++k) {
-                void* p = fast_malloc(1 + rng() % 8176);  // blocks freed by consumer
-                if (!p) continue;
+                void* p = fast_malloc(1 + rng() % 8176); // blocks freed by consumer
+                if (!p)
+                    continue;
                 *static_cast<uintptr_t*>(p) = reinterpret_cast<uintptr_t>(p);
-                ++produced;  // (kept live; freed later to bound memory)
-                if (produced.load() > 20000) break;  // 4GB-RAM box: cap live set
+                ++produced; // (kept live; freed later to bound memory)
+                if (produced.load() > 20000)
+                    break; // 4GB-RAM box: cap live set
             }
         });
     }
@@ -323,12 +372,14 @@ TEST(AuditConcurrency, ManyProducersOneConsumerMPSC) {
         uint64_t seen = 0;
         while (seen < producers * 3000) {
             void* p = fast_malloc(64);
-            if (p) fast_free(p);
+            if (p)
+                fast_free(p);
             ++seen;
         }
     });
     go.store(1);
-    for (auto& t : ts) t.join();
+    for (auto& t : ts)
+        t.join();
     consumer.join();
     EXPECT_GT(produced.load(), 0u);
     // release the storm's live set via stats-driven purge

@@ -52,7 +52,10 @@ inline unsigned fast_ctzll(unsigned long long v) {
 #elif defined(_MSC_VER)
     unsigned long i = 0;
     unsigned long lo = static_cast<unsigned long>(v);
-    if (lo) { _BitScanForward(&i, lo); return static_cast<unsigned>(i); }
+    if (lo) {
+        _BitScanForward(&i, lo);
+        return static_cast<unsigned>(i);
+    }
     _BitScanForward(&i, static_cast<unsigned long>(v >> 32));
     return static_cast<unsigned>(i) + 32u;
 #else
@@ -116,12 +119,13 @@ inline const char* fast_getenv(const char* name) {
 namespace FastAlloc {
 
 // Configuration constants for the allocator
-constexpr std::size_t PAGE_SIZE = 4096;   // Minimum/typical OS page size (fallback).
-                                          // Runtime page size is queried from OSMemory::GetPageSize().
-constexpr std::size_t MAX_SLAB_SIZE = 8192;   // Allocations above this size bypass TLS/Slabs
-constexpr std::size_t ALIGNMENT = 16;         // 16-byte alignment
-constexpr std::size_t USER_OFFSET = 16;       // Block header in front of the user data
-constexpr std::size_t MAX_ALIGNMENT = 4096;   // Largest alignment fast_aligned_alloc provides
+constexpr std::size_t PAGE_SIZE =
+    4096; // Minimum/typical OS page size (fallback).
+          // Runtime page size is queried from OSMemory::GetPageSize().
+constexpr std::size_t MAX_SLAB_SIZE = 8192; // Allocations above this size bypass TLS/Slabs
+constexpr std::size_t ALIGNMENT = 16;       // 16-byte alignment
+constexpr std::size_t USER_OFFSET = 16;     // Block header in front of the user data
+constexpr std::size_t MAX_ALIGNMENT = 4096; // Largest alignment fast_aligned_alloc provides
 
 // Effective maximum request size served by the slab path
 constexpr std::size_t MAX_SMALL_REQUEST = MAX_SLAB_SIZE - USER_OFFSET; // 8176
@@ -159,14 +163,12 @@ inline void NoteHeapMapping(const void* base, std::size_t size) {
     const std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(base);
     const std::uintptr_t end = begin + size;
     std::uintptr_t seen = g_heap_address_range.floor.load(std::memory_order_relaxed);
-    while (begin < seen &&
-           !g_heap_address_range.floor.compare_exchange_weak(
-               seen, begin, std::memory_order_relaxed)) {
+    while (begin < seen && !g_heap_address_range.floor.compare_exchange_weak(
+                               seen, begin, std::memory_order_relaxed)) {
     }
     seen = g_heap_address_range.ceiling.load(std::memory_order_relaxed);
-    while (end > seen &&
-           !g_heap_address_range.ceiling.compare_exchange_weak(
-               seen, end, std::memory_order_relaxed)) {
+    while (end > seen && !g_heap_address_range.ceiling.compare_exchange_weak(
+                             seen, end, std::memory_order_relaxed)) {
     }
 }
 
@@ -188,8 +190,7 @@ inline std::uintptr_t HeapAddressCeiling() {
 // that fails is not the allocator's, and nothing is read through it.
 inline bool IsPlausibleHeapPtr(const void* p) {
     const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(p);
-    return v >= HeapAddressFloor() && v < HeapAddressCeiling() &&
-           (v & (std::uintptr_t)0xF) == 0;
+    return v >= HeapAddressFloor() && v < HeapAddressCeiling() && (v & (std::uintptr_t)0xF) == 0;
 }
 
 // Validates whether a pointer can be a FastAlloc user pointer: it passes
@@ -208,7 +209,8 @@ constexpr std::size_t NUM_SIZE_CLASSES = MAX_SLAB_SIZE / ALIGNMENT;
 
 // Map requested size to size class index (0-based)
 inline std::size_t SizeToClassIndex(std::size_t size) {
-    if (size == 0) return 0;
+    if (size == 0)
+        return 0;
     return (size - 1) >> 4;
 }
 
@@ -233,7 +235,9 @@ inline std::size_t RequestToClass(std::size_t size) {
 inline std::size_t UsableSize(std::size_t class_index) {
     return ClassIndexToSize(class_index) - USER_OFFSET - RED_ZONE_RESERVE;
 }
-inline std::size_t MaxSmallRequest() { return MAX_SLAB_SIZE - USER_OFFSET - RED_ZONE_RESERVE; }
+inline std::size_t MaxSmallRequest() {
+    return MAX_SLAB_SIZE - USER_OFFSET - RED_ZONE_RESERVE;
+}
 #else
 inline std::size_t RequestToClass(std::size_t size) {
     return SizeToClassIndex(size + USER_OFFSET);
@@ -241,19 +245,27 @@ inline std::size_t RequestToClass(std::size_t size) {
 inline std::size_t UsableSize(std::size_t class_index) {
     return ClassIndexToSize(class_index) - USER_OFFSET;
 }
-inline std::size_t MaxSmallRequest() { return MAX_SLAB_SIZE - USER_OFFSET; }
+inline std::size_t MaxSmallRequest() {
+    return MAX_SLAB_SIZE - USER_OFFSET;
+}
 #endif
 
 constexpr std::array<uint32_t, NUM_SIZE_CLASSES> ComputeCacheLimits() {
     std::array<uint32_t, NUM_SIZE_CLASSES> limits{};
     for (std::size_t i = 0; i < NUM_SIZE_CLASSES; ++i) {
         std::size_t size = (i + 1) * ALIGNMENT;
-        if (size <= 64) limits[i] = 16384;
-        else if (size <= 256) limits[i] = 8192;
-        else if (size <= 1024) limits[i] = 4096;
-        else if (size <= 4096) limits[i] = 1024;
-        else if (size <= 8192) limits[i] = 512;
-        else limits[i] = 128;
+        if (size <= 64)
+            limits[i] = 16384;
+        else if (size <= 256)
+            limits[i] = 8192;
+        else if (size <= 1024)
+            limits[i] = 4096;
+        else if (size <= 4096)
+            limits[i] = 1024;
+        else if (size <= 8192)
+            limits[i] = 512;
+        else
+            limits[i] = 128;
     }
     return limits;
 }
@@ -278,7 +290,8 @@ static constexpr std::size_t NUM_LARGE_CLASSES = 64;
 static constexpr std::size_t LARGE_CLASS_BASE = 12; // 4096 bytes (page size)
 
 inline std::size_t LargeSizeToClass(std::size_t size) {
-    if (size <= (1ULL << LARGE_CLASS_BASE)) return 0;
+    if (size <= (1ULL << LARGE_CLASS_BASE))
+        return 0;
     unsigned long clz = 0;
 #if defined(_MSC_VER)
 #if defined(_WIN64)
@@ -297,12 +310,12 @@ inline std::size_t LargeSizeToClass(std::size_t size) {
 // Debug patterns & magic values
 // ============================================================================
 namespace debug {
-    constexpr uint32_t FRONT_CANARY     = 0xC8C8C8C8u; // written at alloc, checked at free (underflow)
-    constexpr uint64_t SLAB_MAGIC       = 0x5A8B0D5A8B0D0001ull; // validates slab provenance
-    constexpr uint64_t LARGE_MAGIC      = kLargeLiveMagic; // validates large header
-    constexpr unsigned char RED_ZONE    = 0xBB; // rear red-zone fill (overflow)
-    constexpr unsigned char POISON_FREE = 0xDD; // freed-block fill (UAF write detection)
-    constexpr unsigned char FRESH       = 0xCD; // never-touched block fill
+constexpr uint32_t FRONT_CANARY = 0xC8C8C8C8u; // written at alloc, checked at free (underflow)
+constexpr uint64_t SLAB_MAGIC = 0x5A8B0D5A8B0D0001ull; // validates slab provenance
+constexpr uint64_t LARGE_MAGIC = kLargeLiveMagic;      // validates large header
+constexpr unsigned char RED_ZONE = 0xBB;               // rear red-zone fill (overflow)
+constexpr unsigned char POISON_FREE = 0xDD;            // freed-block fill (UAF write detection)
+constexpr unsigned char FRESH = 0xCD;                  // never-touched block fill
 } // namespace debug
 
 } // namespace FastAlloc

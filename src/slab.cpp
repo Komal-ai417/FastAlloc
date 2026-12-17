@@ -23,7 +23,7 @@ uint64_t Mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-}  // namespace
+} // namespace
 
 uint32_t MakeStateStampKey() {
     // Nothing here is secret on its own: the clock, the placement of the
@@ -32,8 +32,8 @@ uint32_t MakeStateStampKey() {
     // blind writer a value it could compute; the low bit is set so the key
     // is never the value that means "not made yet".
     int on_stack = 0;
-    uint64_t bits = static_cast<uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t bits =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     bits = Mix(bits ^ reinterpret_cast<uintptr_t>(&state_stamp_key));
     bits = Mix(bits ^ reinterpret_cast<uintptr_t>(&on_stack));
     return static_cast<uint32_t>(bits >> 32) | 1u;
@@ -44,17 +44,15 @@ void Slab::GiveUpFreeList(const char* reason) {
     const void* node = free_list;
     // Blocks not carved yet remain this slab's to hand out; the dropped
     // list does not.
-    const std::size_t uncarved =
-        total_blocks > next_new ? total_blocks - next_new : 0;
-    const std::size_t dropped =
-        free_blocks > uncarved ? free_blocks - uncarved : 0;
+    const std::size_t uncarved = total_blocks > next_new ? total_blocks - next_new : 0;
+    const std::size_t dropped = free_blocks > uncarved ? free_blocks - uncarved : 0;
     free_list = nullptr;
     free_blocks = uncarved;
     ReportCorruptSlabFreeList(this, node, reason, dropped);
 }
 
-void ReportCorruptSlabFreeList(const Slab* slab, const void* node,
-                               const char* reason, std::size_t dropped) {
+void ReportCorruptSlabFreeList(const Slab* slab, const void* node, const char* reason,
+                               std::size_t dropped) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
@@ -64,14 +62,13 @@ void ReportCorruptSlabFreeList(const Slab* slab, const void* node,
                      "block(s) stay unused for the life of the slab, which "
                      "keeps serving the blocks it still owns. Allocator state "
                      "is protected.\n",
-                     static_cast<const void*>(slab), slab->class_idx,
-                     slab->arena_index, node, reason, dropped);
+                     static_cast<const void*>(slab), slab->class_idx, slab->arena_index, node,
+                     reason, dropped);
         std::fflush(stderr);
     }
 }
 
-void ReportForeignSlab(const char* where, const void* block, const void* slab,
-                       const char* reason) {
+void ReportForeignSlab(const char* where, const void* block, const void* slab, const char* reason) {
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
@@ -98,7 +95,8 @@ void Slab::assert_fast(bool cond, const char* msg) {
 }
 #endif
 
-Slab* Slab::Create(void* memory, std::size_t memory_size, std::size_t block_size, uint32_t arena_index) {
+Slab* Slab::Create(void* memory, std::size_t memory_size, std::size_t block_size,
+                   uint32_t arena_index) {
     // Geometry preconditions (public static entry point - internal callers
     // always satisfy these, but a foreign/hostile caller must not reach the
     // division or the eager debug wiring):
@@ -158,8 +156,8 @@ Slab* Slab::Create(void* memory, std::size_t memory_size, std::size_t block_size
         // the link occupies block+16..24, canary lives at block+12.
         block->canary = 0;
         if (block_size > sizeof(FreeBlock)) {
-            std::memset(reinterpret_cast<char*>(block) + sizeof(FreeBlock),
-                        debug::FRESH, block_size - sizeof(FreeBlock));
+            std::memset(reinterpret_cast<char*>(block) + sizeof(FreeBlock), debug::FRESH,
+                        block_size - sizeof(FreeBlock));
         }
     }
 #else

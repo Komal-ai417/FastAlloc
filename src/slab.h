@@ -11,13 +11,12 @@ struct Slab;
 
 // Diagnostic for a slab whose free list could not be trusted at its head
 // (see Slab::Allocate): reported once per process.
-void ReportCorruptSlabFreeList(const Slab* slab, const void* node,
-                               const char* reason, std::size_t dropped);
+void ReportCorruptSlabFreeList(const Slab* slab, const void* node, const char* reason,
+                               std::size_t dropped);
 
 // Diagnostic for a returned block whose header names a slab that does not
 // own it (see BlockSlabProblem): reported once per process.
-void ReportForeignSlab(const char* where, const void* block, const void* slab,
-                       const char* reason);
+void ReportForeignSlab(const char* where, const void* block, const void* slab, const char* reason);
 
 // Release-only live/free state stamps, carried in the canary dword.
 // Comparing double frees against only the CURRENT freelist head lets a
@@ -47,16 +46,19 @@ inline uint32_t StateStampKey() {
     if (FAST_UNLIKELY(key == 0)) {
         const uint32_t made = MakeStateStampKey();
         uint32_t expected = 0;
-        key = state_stamp_key.compare_exchange_strong(expected, made,
-                                                      std::memory_order_relaxed)
+        key = state_stamp_key.compare_exchange_strong(expected, made, std::memory_order_relaxed)
                   ? made
                   : expected;
     }
     return key;
 }
 
-inline uint32_t BlockLiveStamp() { return StateStampKey() ^ 0xF7EEF7EEu; }
-inline uint32_t BlockFreeStamp() { return StateStampKey() ^ 0x5BEE5BEEu; }
+inline uint32_t BlockLiveStamp() {
+    return StateStampKey() ^ 0xF7EEF7EEu;
+}
+inline uint32_t BlockFreeStamp() {
+    return StateStampKey() ^ 0x5BEE5BEEu;
+}
 #endif
 
 /**
@@ -106,8 +108,8 @@ struct Slab {
     std::size_t first_block_offset; // offset of block 0 from 'this'
     std::size_t next_new;           // bump cursor: virgin blocks wired so far
     uint32_t arena_index;
-    uint32_t class_idx;             // cached class index for lazy carving
-    uint64_t magic;                 // marks the header as that of a slab
+    uint32_t class_idx; // cached class index for lazy carving
+    uint64_t magic;     // marks the header as that of a slab
 
     /**
      * @brief Formats a raw memory buffer into a Slab.
@@ -118,7 +120,8 @@ struct Slab {
      * @param arena_index The arena that owns this slab.
      * @return Pointer to the initialized Slab.
      */
-    static Slab* Create(void* memory, std::size_t memory_size, std::size_t block_size, uint32_t arena_index);
+    static Slab* Create(void* memory, std::size_t memory_size, std::size_t block_size,
+                        uint32_t arena_index);
 
     /**
      * @brief Why 'node' cannot be the head of this slab's free list.
@@ -130,8 +133,7 @@ struct Slab {
      * @return The reason, or nullptr when 'node' is a free block of this slab.
      */
     inline const char* FreeListHeadProblem(const void* node) const {
-        const std::uintptr_t first =
-            reinterpret_cast<std::uintptr_t>(this) + first_block_offset;
+        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(this) + first_block_offset;
         const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(node);
         if (at < first || at - first >= total_blocks * block_size) {
             return "the address lies outside the block area of the slab";
@@ -160,8 +162,7 @@ struct Slab {
         if (block->class_index != class_idx) {
             return "the block is of another class than the slab";
         }
-        const std::uintptr_t first =
-            reinterpret_cast<std::uintptr_t>(this) + first_block_offset;
+        const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(this) + first_block_offset;
         const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(block);
         if (at < first || at - first >= total_blocks * block_size) {
             return "the block lies outside the block area of the slab";
@@ -212,7 +213,7 @@ struct Slab {
 #if FASTALLOC_DEBUG_ENABLED
             block->canary = 0;
 #else
-            block->canary = BlockFreeStamp();  // enters free-container space
+            block->canary = BlockFreeStamp(); // enters free-container space
 #endif
             next_new++;
             free_blocks--;
@@ -241,8 +242,8 @@ struct Slab {
         free_blocks++;
     }
 
-    bool IsFull() const { return free_blocks == 0; }
-    bool IsEmpty() const { return free_blocks == total_blocks; }
+    [[nodiscard]] bool IsFull() const { return free_blocks == 0; }
+    [[nodiscard]] bool IsEmpty() const { return free_blocks == total_blocks; }
 
     /**
      * @brief Gives up what is left of the free list after its head failed

@@ -66,26 +66,33 @@ int FileCalls() {
 int ExerciseTheAllocator() {
     for (int i = 0; i < 5000; ++i) {
         void* p = fast_malloc(200);
-        if (p == nullptr) return 1;
+        if (p == nullptr)
+            return 1;
         fast_free(p);
-        if (i % 1000 == 999) fast_alloc_purge_thread_cache();
+        if (i % 1000 == 999)
+            fast_alloc_purge_thread_cache();
     }
     void* big = fast_malloc(3u << 20);
-    if (big == nullptr) return 1;
+    if (big == nullptr)
+        return 1;
     big = fast_realloc(big, 5u << 20);
-    if (big == nullptr) return 1;
+    if (big == nullptr)
+        return 1;
     fast_free(big);
 
     void* over_aligned = fast_aligned_alloc(4096, 1000);
-    if (over_aligned == nullptr) return 1;
+    if (over_aligned == nullptr)
+        return 1;
     fast_free(over_aligned);
 
     void* zeroed = fast_calloc(64, 300);
-    if (zeroed == nullptr) return 1;
+    if (zeroed == nullptr)
+        return 1;
     fast_free(zeroed);
 
     void* regrown = fast_realloc(fast_malloc(9000), 2000);
-    if (regrown == nullptr) return 1;
+    if (regrown == nullptr)
+        return 1;
     fast_free(regrown);
 
     bool thread_failed = false;
@@ -100,10 +107,12 @@ int ExerciseTheAllocator() {
         }
     });
     worker.join();
-    if (thread_failed) return 1;
+    if (thread_failed)
+        return 1;
 
     void* live = fast_malloc(64);
-    if (live == nullptr) return 1;
+    if (live == nullptr)
+        return 1;
     fast_free(nullptr);
     fast_free(reinterpret_cast<void*>(0x10));
     fast_free(static_cast<char*>(live) + 8);
@@ -133,8 +142,7 @@ int CasePagingCapability() {
     fast_free(high);
     fast_free_sized(high, 64);
     errno = 0;
-    const int rejected =
-        (fast_realloc(high, 128) == nullptr && errno == EINVAL) ? 1 : 0;
+    const int rejected = (fast_realloc(high, 128) == nullptr && errno == EINVAL) ? 1 : 0;
 
     // The process is still in working order afterwards.
     void* ordinary = std::malloc(64);
@@ -147,15 +155,18 @@ int CasePagingCapability() {
 }
 
 int RunCase(const std::string& name) {
-    if (name == "io") return CaseNoFile();
-    if (name == "paging") return CasePagingCapability();
+    if (name == "io")
+        return CaseNoFile();
+    if (name == "paging")
+        return CasePagingCapability();
     return 2;
 }
 
 std::string SelfPath() {
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return std::string();
+    if (n <= 0)
+        return std::string();
     buf[n] = '\0';
     return std::string(buf);
 }
@@ -164,15 +175,16 @@ std::string SelfPath() {
 int RunChild(const std::string& name) {
     const std::string self = SelfPath();
     const pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0)
+        return -1;
     if (pid == 0) {
-        execl(self.c_str(), self.c_str(), "--child", name.c_str(),
-              static_cast<char*>(nullptr));
+        execl(self.c_str(), self.c_str(), "--child", name.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
+        if (errno != EINTR)
+            return -1;
     }
     return status;
 }
@@ -192,7 +204,9 @@ std::string DescribeStatus(int status) {
 // A case that ends by a signal has to show up as a failed test, not leave a
 // core dump behind.
 void NoCoreDumps() {
-    struct rlimit limit {0, 0};
+    struct rlimit limit {
+        0, 0
+    };
     setrlimit(RLIMIT_CORE, &limit);
 }
 
@@ -211,8 +225,7 @@ std::FILE* __wrap_fopen(const char* path, const char* mode) {
     g_fopen_calls.fetch_add(1, std::memory_order_relaxed);
     if (g_answer_cpuinfo.load(std::memory_order_relaxed) &&
         std::strcmp(path, "/proc/cpuinfo") == 0) {
-        return fmemopen(const_cast<char*>(kFiveLevelCpuInfo),
-                        sizeof(kFiveLevelCpuInfo) - 1, "r");
+        return fmemopen(const_cast<char*>(kFiveLevelCpuInfo), sizeof(kFiveLevelCpuInfo) - 1, "r");
     }
     return __real_fopen(path, mode);
 }

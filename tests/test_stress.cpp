@@ -32,16 +32,18 @@ struct LiveBlock {
     std::size_t seed;
 };
 
-void StressRound(unsigned base_seed, int ops, std::size_t max_live,
-                 std::size_t max_size, int realloc_prob) {
+void StressRound(unsigned base_seed, int ops, std::size_t max_live, std::size_t max_size,
+                 int realloc_prob) {
     std::mt19937 rng(base_seed);
     std::vector<LiveBlock> live;
     live.reserve(max_live);
 
     for (int op = 0; op < ops; ++op) {
         int action = static_cast<int>(rng() % 100);
-        if (live.size() >= max_live) action = 90; // force free/verify
-        if (live.empty()) action = 0;             // must allocate
+        if (live.size() >= max_live)
+            action = 90; // force free/verify
+        if (live.empty())
+            action = 0; // must allocate
 
         if (action < 60) {
             std::size_t s = 1 + rng() % max_size;
@@ -49,7 +51,8 @@ void StressRound(unsigned base_seed, int ops, std::size_t max_live,
             ASSERT_NE(p, nullptr);
             std::size_t seed = rng();
             unsigned char* c = static_cast<unsigned char*>(p);
-            for (std::size_t i = 0; i < s; ++i) c[i] = PatternByte(seed, i);
+            for (std::size_t i = 0; i < s; ++i)
+                c[i] = PatternByte(seed, i);
             live.push_back({p, s, seed});
         } else if (action < 60 + realloc_prob) {
             std::size_t idx = rng() % live.size();
@@ -61,12 +64,14 @@ void StressRound(unsigned base_seed, int ops, std::size_t max_live,
             unsigned char* c = static_cast<unsigned char*>(np);
             std::size_t check = b.size < ns ? b.size : ns;
             for (std::size_t i = 0; i < check; ++i) {
-                ASSERT_EQ(c[i], PatternByte(b.seed, i))
-                    << "realloc pattern broken at " << i;
+                ASSERT_EQ(c[i], PatternByte(b.seed, i)) << "realloc pattern broken at " << i;
             }
             std::size_t nseed = rng();
-            for (std::size_t i = 0; i < ns; ++i) c[i] = PatternByte(nseed, i);
-            b.ptr = np; b.size = ns; b.seed = nseed;
+            for (std::size_t i = 0; i < ns; ++i)
+                c[i] = PatternByte(nseed, i);
+            b.ptr = np;
+            b.size = ns;
+            b.seed = nseed;
         } else {
             std::size_t idx = rng() % live.size();
             LiveBlock b = live[idx];
@@ -81,7 +86,8 @@ void StressRound(unsigned base_seed, int ops, std::size_t max_live,
             fast_free(b.ptr);
         }
     }
-    for (LiveBlock b : live) fast_free(b.ptr);
+    for (LiveBlock b : live)
+        fast_free(b.ptr);
 }
 
 } // namespace
@@ -115,15 +121,21 @@ TEST(StressTest, MultithreadedSoak) {
         live.reserve(256);
         for (int op = 0; op < 20000; ++op) {
             int action = static_cast<int>(rng() % 100);
-            if (live.size() >= 256) action = 90;
-            if (live.empty()) action = 0;
+            if (live.size() >= 256)
+                action = 90;
+            if (live.empty())
+                action = 0;
             if (action < 60) {
                 std::size_t s = 1 + rng() % 8176;
                 void* p = fast_malloc(s);
-                if (!p) { ++failures; continue; }
+                if (!p) {
+                    ++failures;
+                    continue;
+                }
                 std::size_t sd = rng();
                 unsigned char* c = static_cast<unsigned char*>(p);
-                for (std::size_t i = 0; i < s; ++i) c[i] = PatternByte(sd, i);
+                for (std::size_t i = 0; i < s; ++i)
+                    c[i] = PatternByte(sd, i);
                 live.push_back({p, s, sd});
             } else {
                 std::size_t idx = rng() % live.size();
@@ -133,20 +145,26 @@ TEST(StressTest, MultithreadedSoak) {
                 unsigned char* c = static_cast<unsigned char*>(b.ptr);
                 bool ok = true;
                 for (std::size_t i = 0; i < b.size; ++i) {
-                    if (c[i] != PatternByte(b.seed, i)) { ok = false; break; }
+                    if (c[i] != PatternByte(b.seed, i)) {
+                        ok = false;
+                        break;
+                    }
                 }
-                if (!ok) ++failures;
+                if (!ok)
+                    ++failures;
                 fast_free(b.ptr);
             }
         }
-        for (LiveBlock b : live) fast_free(b.ptr);
+        for (LiveBlock b : live)
+            fast_free(b.ptr);
     };
 
     std::vector<std::thread> threads;
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back(worker, 0x1000u + static_cast<unsigned>(i));
     }
-    for (auto& t : threads) t.join();
+    for (auto& t : threads)
+        t.join();
 
     EXPECT_EQ(failures.load(), 0);
 }
@@ -202,7 +220,9 @@ struct TagRng {
 
 // The first eight bytes of a block, written and read without assuming that
 // the block is eight bytes aligned.
-void WriteTag(void* p, std::uint64_t tag) { std::memcpy(p, &tag, sizeof(tag)); }
+void WriteTag(void* p, std::uint64_t tag) {
+    std::memcpy(p, &tag, sizeof(tag));
+}
 
 std::uint64_t ReadTag(const void* p) {
     std::uint64_t tag = 0;
@@ -229,7 +249,8 @@ TEST(StressTest, RandomizedTaggedChurnSingleThread) {
     // Gives the block of a slot back, after checking its tag.
     auto release = [&](std::size_t i, std::size_t step) {
         void* p = slots[i];
-        if (!p) return;
+        if (!p)
+            return;
         ASSERT_EQ(ReadTag(p), tag_of(i)) << "slot " << i << " at step " << step;
         fast_free(p);
         slots[i] = nullptr;
@@ -292,7 +313,8 @@ TEST(StressTest, RandomizedTaggedChurnSingleThread) {
             sizes[i] = size;
         }
     }
-    for (std::size_t i = 0; i < kSlots; ++i) release(i, kSteps);
+    for (std::size_t i = 0; i < kSlots; ++i)
+        release(i, kSteps);
 }
 
 TEST(StressTest, InterleavedReallocChains) {
@@ -334,7 +356,8 @@ TEST(StressTest, InterleavedReallocChains) {
             sizes[i] = next;
         }
     }
-    for (unsigned char* p : blocks) fast_free(p);
+    for (unsigned char* p : blocks)
+        fast_free(p);
 }
 
 TEST(StressTest, ExtremeSizeSweep) {
@@ -342,14 +365,16 @@ TEST(StressTest, ExtremeSizeSweep) {
     // to 4 MiB. Every byte of every block is written and read back.
     TagRng rng(0xABCD);
     std::vector<std::size_t> sizes;
-    for (std::size_t size = 1; size <= 65536; size += 37) sizes.push_back(size);
+    for (std::size_t size = 1; size <= 65536; size += 37)
+        sizes.push_back(size);
     for (int k = 0; k < 64; ++k) {
         sizes.push_back(65536 + static_cast<std::size_t>(rng.below(4 * 1024 * 1024)));
     }
     for (std::size_t size : sizes) {
         unsigned char* p = static_cast<unsigned char*>(fast_malloc(size));
         ASSERT_NE(p, nullptr) << "size " << size;
-        for (std::size_t i = 0; i < size; ++i) p[i] = static_cast<unsigned char>(i & 0xFF);
+        for (std::size_t i = 0; i < size; ++i)
+            p[i] = static_cast<unsigned char>(i & 0xFF);
         for (std::size_t i = 0; i < size; ++i) {
             ASSERT_EQ(p[i], static_cast<unsigned char>(i & 0xFF))
                 << "size " << size << " byte " << i;
@@ -377,7 +402,8 @@ TEST(StressTest, BurstThenFreeStorm) {
         for (std::size_t k = ptrs.size(); k-- > 0;) {
             ASSERT_EQ(ReadTag(ptrs[k]), k) << "block " << k;
         }
-        for (unsigned char* p : ptrs) fast_free(p);
+        for (unsigned char* p : ptrs)
+            fast_free(p);
     }
     {
         std::vector<unsigned char*> ptrs;
@@ -390,7 +416,8 @@ TEST(StressTest, BurstThenFreeStorm) {
             ptrs.push_back(p);
         }
         std::vector<std::size_t> order(kBurst);
-        for (std::size_t i = 0; i < kBurst; ++i) order[i] = i;
+        for (std::size_t i = 0; i < kBurst; ++i)
+            order[i] = i;
         TagRng rng(0xFEED);
         for (std::size_t i = order.size(); i-- > 1;) {
             const std::size_t j = static_cast<std::size_t>(rng.below(i + 1));
@@ -449,8 +476,10 @@ TEST(StressTest, MultiThreadedStressWithTags) {
     };
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) threads.emplace_back(worker, t);
-    for (std::thread& th : threads) th.join();
+    for (int t = 0; t < kThreads; ++t)
+        threads.emplace_back(worker, t);
+    for (std::thread& th : threads)
+        th.join();
     EXPECT_EQ(failures.load(), 0);
 
     std::size_t freed = 0;

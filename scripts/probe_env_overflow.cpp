@@ -24,15 +24,16 @@ using namespace FastAlloc;
 namespace {
 
 constexpr std::size_t kDefaultLimit = 64u * 1024 * 1024;
-constexpr std::size_t kMinSpanPages = 16;   // 64 KB spans on a 4 KB page
+constexpr std::size_t kMinSpanPages = 16; // 64 KB spans on a 4 KB page
 constexpr std::size_t kMaxSpanPages = 63;
 constexpr std::size_t kPerBinBytes = 2u * 1024 * 1024;
 
-}  // namespace
+} // namespace
 
 int main(int argc, char** argv) {
     const char* val = argc > 1 ? argv[1] : nullptr;
-    if (val) setenv("FASTALLOC_PAGE_CACHE_MB", val, 1);
+    if (val)
+        setenv("FASTALLOC_PAGE_CACHE_MB", val, 1);
 
     // For every span size: take more spans than the thread cache and the
     // page-cache bin of that size keep together, then give all of them back.
@@ -43,15 +44,23 @@ int main(int argc, char** argv) {
         const std::size_t bin_cap = span ? kPerBinBytes / span : 0;
         const std::size_t count = 2 * bin_cap + 4;
         void** hold = static_cast<void**>(std::malloc(count * sizeof(void*)));
-        if (!hold) { std::printf("SETUP-FAIL: out of memory\n"); return 1; }
+        if (!hold) {
+            std::printf("SETUP-FAIL: out of memory\n");
+            return 1;
+        }
         std::size_t got = 0;
         for (; got < count; ++got) {
             hold[got] = fast_malloc(span > 16 ? span - 16 : 16);
-            if (!hold[got]) break;
+            if (!hold[got])
+                break;
         }
-        for (std::size_t i = 0; i < got; ++i) fast_free(hold[i]);
+        for (std::size_t i = 0; i < got; ++i)
+            fast_free(hold[i]);
         std::free(hold);
-        if (got != count) { std::printf("SETUP-FAIL: cannot allocate %zu spans\n", count); return 1; }
+        if (got != count) {
+            std::printf("SETUP-FAIL: cannot allocate %zu spans\n", count);
+            return 1;
+        }
     }
 
     const std::size_t cached = FastAllocTestPageCacheBytes();
@@ -70,8 +79,8 @@ int main(int argc, char** argv) {
         ++failures;
     }
     if (cached > kDefaultLimit) {
-        std::printf("FAIL: %zu bytes parked, above the default limit of %zu\n",
-                    cached, kDefaultLimit);
+        std::printf("FAIL: %zu bytes parked, above the default limit of %zu\n", cached,
+                    kDefaultLimit);
         ++failures;
     }
 

@@ -54,7 +54,9 @@ struct alignas(32) WideElem {
 // together with its delete. A volatile store of the pointer keeps it real.
 void* volatile Published = nullptr;
 
-struct ConstructionAborted { int index; };
+struct ConstructionAborted {
+    int index;
+};
 
 struct alignas(64) Tracked {
     char payload[64];
@@ -63,11 +65,14 @@ struct alignas(64) Tracked {
     Tracked(const Tracked&) = delete;
     Tracked& operator=(const Tracked&) = delete;
 
-    static int live;        // constructed and not yet destroyed
-    static int next_value;  // what the next constructor uses
+    static int live;       // constructed and not yet destroyed
+    static int next_value; // what the next constructor uses
     static const int kThrowsAt = 1;
 
-    static void Reset(int first_value) { live = 0; next_value = first_value; }
+    static void Reset(int first_value) {
+        live = 0;
+        next_value = first_value;
+    }
 };
 
 int Tracked::live = 0;
@@ -84,15 +89,20 @@ Tracked::Tracked() {
     ++live;
 }
 
-Tracked::~Tracked() { --live; }
+Tracked::~Tracked() {
+    --live;
+}
 
 // New handlers for the tests: the first never makes memory available, so an
 // allocator that keeps consulting it for a request it cannot serve hangs the
 // program; the second gives up by throwing on its third call.
 int NewHandlerCalls = 0;
-void CountingNewHandler() { ++NewHandlerCalls; }
+void CountingNewHandler() {
+    ++NewHandlerCalls;
+}
 void GivingUpNewHandler() {
-    if (++NewHandlerCalls >= 3) throw std::bad_alloc();
+    if (++NewHandlerCalls >= 3)
+        throw std::bad_alloc();
 }
 
 // FastAllocStats is flushed when fast_alloc_stats() is called, so a
@@ -118,11 +128,9 @@ std::size_t AllocCount() {
 void ExpectOneBlockTakenAndReturned(const FastAlloc::FastAllocStats& before,
                                     const FastAlloc::FastAllocStats& after) {
     const std::size_t before_moves =
-        before.small_allocs + before.small_frees +
-        before.large_allocs + before.large_frees;
+        before.small_allocs + before.small_frees + before.large_allocs + before.large_frees;
     const std::size_t after_moves =
-        after.small_allocs + after.small_frees +
-        after.large_allocs + after.large_frees;
+        after.small_allocs + after.small_frees + after.large_allocs + after.large_frees;
     EXPECT_GE(after_moves, before_moves + 2);
     EXPECT_LE(after.current_live_blocks, before.current_live_blocks);
 }
@@ -143,7 +151,7 @@ TEST(OverrideNew, PlainNewDeleteRoutesThroughFastAlloc) {
     EXPECT_NE(p, nullptr);
     EXPECT_GE(AllocCount(), before + 1);
     FillAndVerify(p, sizeof(CacheLine), 0xA5);
-    delete p;  // plain delete on a FastAlloc block: must route back
+    delete p; // plain delete on a FastAlloc block: must route back
 }
 
 TEST(OverrideNew, NothrowNewPlusPlainDeleteIsConsistent) {
@@ -153,9 +161,9 @@ TEST(OverrideNew, NothrowNewPlusPlainDeleteIsConsistent) {
     const std::size_t before = AllocCount();
     CacheLine* p = new (std::nothrow) CacheLine;
     ASSERT_NE(p, nullptr);
-    EXPECT_GE(AllocCount(), before + 1);  // allocated by FastAlloc, not by another allocator
+    EXPECT_GE(AllocCount(), before + 1); // allocated by FastAlloc, not by another allocator
     FillAndVerify(p, sizeof(CacheLine), 0x5C);
-    delete p;  // the matching release for the nothrow allocation
+    delete p; // the matching release for the nothrow allocation
 
     // The allocator still hands out distinct, writable blocks of the same
     // class afterwards.
@@ -169,13 +177,14 @@ TEST(OverrideNew, NothrowNewPlusPlainDeleteIsConsistent) {
             }
         }
     }
-    for (auto* q : live) FillAndVerify(q, sizeof(CacheLine), 0x33);
-    for (auto* q : live) delete q;
+    for (auto* q : live)
+        FillAndVerify(q, sizeof(CacheLine), 0x33);
+    for (auto* q : live)
+        delete q;
 }
 
 TEST(OverrideNew, NothrowNewReturnsNullOnImpossibleSize) {
-    void* p = ::operator new(static_cast<std::size_t>(-1),
-                             std::nothrow);
+    void* p = ::operator new(static_cast<std::size_t>(-1), std::nothrow);
     EXPECT_EQ(p, nullptr);
     p = ::operator new[](static_cast<std::size_t>(-1), std::nothrow);
     EXPECT_EQ(p, nullptr);
@@ -183,12 +192,12 @@ TEST(OverrideNew, NothrowNewReturnsNullOnImpossibleSize) {
 
 TEST(OverrideNew, AlignedNewDeleteFamilyRoutesThroughFastAlloc) {
     const std::size_t before = AllocCount();
-    auto* p = new CacheLine;  // selects operator new(size, align_val_t{64})
+    auto* p = new CacheLine; // selects operator new(size, align_val_t{64})
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 64u, 0u);
     EXPECT_GE(AllocCount(), before + 1);
     FillAndVerify(p, sizeof(CacheLine), 0xC3);
-    delete p;  // selects aligned delete -> fast_free stash path
+    delete p; // selects aligned delete -> fast_free stash path
 
     auto* arr = new CacheLine[3];
     ASSERT_NE(arr, nullptr);
@@ -212,8 +221,8 @@ TEST(OverrideNew, AlignedNothrowNewReleasesThroughFastAllocWhenTheConstructorThr
     const FastAlloc::FastAllocStats before = FastAlloc::fast_alloc_stats();
     int caught = 0;
     try {
-        auto* p = new (std::nothrow) Tracked;  // the constructor throws
-        delete p;                              // not reached
+        auto* p = new (std::nothrow) Tracked; // the constructor throws
+        delete p;                             // not reached
         FAIL() << "the constructor did not throw";
     } catch (const ConstructionAborted&) {
         ++caught;
@@ -302,7 +311,8 @@ TEST(OverrideNew, AlignedArrayWithElementCountRoundTrips) {
                 << "array " << k << " element " << i;
         }
     }
-    for (auto* r : again) delete[] r;
+    for (auto* r : again)
+        delete[] r;
     EXPECT_EQ(Tracked::live, 0);
 }
 
@@ -310,7 +320,9 @@ TEST(OverrideNew, UnsupportedAlignmentThrowsWithoutRunningTheNewHandler) {
     // The new handler exists to make memory available. An alignment the
     // allocator does not provide cannot be obtained by running it, so the
     // throwing forms report the failure at once.
-    struct alignas(8192) LargeAlign { char payload[8192]; };
+    struct alignas(8192) LargeAlign {
+        char payload[8192];
+    };
     const std::new_handler previous = std::set_new_handler(CountingNewHandler);
     NewHandlerCalls = 0;
     int caught = 0;
@@ -337,11 +349,10 @@ TEST(OverrideNew, UnsupportedAlignmentThrowsWithoutRunningTheNewHandler) {
     EXPECT_EQ(NewHandlerCalls, 0);
 
     // The nothrow forms return nullptr for the same request.
-    void* q = ::operator new(sizeof(LargeAlign),
-                             std::align_val_t(alignof(LargeAlign)), std::nothrow);
+    void* q =
+        ::operator new(sizeof(LargeAlign), std::align_val_t(alignof(LargeAlign)), std::nothrow);
     EXPECT_EQ(q, nullptr);
-    q = ::operator new[](sizeof(LargeAlign),
-                         std::align_val_t(alignof(LargeAlign)), std::nothrow);
+    q = ::operator new[](sizeof(LargeAlign), std::align_val_t(alignof(LargeAlign)), std::nothrow);
     EXPECT_EQ(q, nullptr);
 
     // The handler is still consulted for a request that fails for lack of
@@ -367,9 +378,8 @@ TEST(OverrideNew, VectorOfOverAlignedElements) {
     const std::size_t before = AllocCount();
     std::vector<WideElem> v;
     for (int i = 0; i < 256; ++i) {
-        v.push_back(WideElem{
-            static_cast<std::uint64_t>(i), 0x0F0F0F0F0F0F0F0Full,
-            static_cast<std::uint64_t>(~i), 0xF00DF00DF00DF00Dull});
+        v.push_back(WideElem{static_cast<std::uint64_t>(i), 0x0F0F0F0F0F0F0F0Full,
+                             static_cast<std::uint64_t>(~i), 0xF00DF00DF00DF00Dull});
     }
     EXPECT_EQ(v.size(), 256u);
     EXPECT_GE(AllocCount(), before + 1);
@@ -410,14 +420,17 @@ TEST(OverrideNew, VecGrowthAndDataIntegrity) {
     // old block back. Shrinking hands the surplus back as well.
     std::vector<std::uint64_t> v;
     v.reserve(16);
-    for (std::uint64_t i = 0; i < 100000; ++i) v.push_back(i);
+    for (std::uint64_t i = 0; i < 100000; ++i)
+        v.push_back(i);
     ASSERT_EQ(v.size(), 100000u);
-    for (std::size_t i = 0; i < v.size(); ++i) ASSERT_EQ(v[i], i) << "element " << i;
+    for (std::size_t i = 0; i < v.size(); ++i)
+        ASSERT_EQ(v[i], i) << "element " << i;
 
     v.resize(50000);
     v.shrink_to_fit();
     ASSERT_EQ(v.size(), 50000u);
-    for (std::size_t i = 0; i < v.size(); ++i) ASSERT_EQ(v[i], i) << "element " << i;
+    for (std::size_t i = 0; i < v.size(); ++i)
+        ASSERT_EQ(v[i], i) << "element " << i;
 }
 
 TEST(OverrideNew, HashmapAndCollections) {
@@ -425,8 +438,7 @@ TEST(OverrideNew, HashmapAndCollections) {
     // table is another one and the nodes of the ordered map a third kind.
     std::unordered_map<std::uint64_t, std::vector<unsigned char>> table;
     for (std::uint64_t i = 0; i < 1000; ++i) {
-        table[i].assign(static_cast<std::size_t>(i % 300),
-                        static_cast<unsigned char>(i & 0xFF));
+        table[i].assign(static_cast<std::size_t>(i % 300), static_cast<unsigned char>(i & 0xFF));
     }
     ASSERT_EQ(table.size(), 1000u);
     for (const auto& entry : table) {
@@ -454,7 +466,8 @@ TEST(OverrideNew, HashmapAndCollections) {
     std::deque<std::uint64_t> queue;
     for (std::uint64_t i = 0; i < 10000; ++i) {
         queue.push_back(i);
-        if (i % 3 == 0) queue.pop_front();
+        if (i % 3 == 0)
+            queue.pop_front();
     }
     ASSERT_EQ(queue.size(), 6666u);
     std::uint64_t expected = 3334;
@@ -494,7 +507,8 @@ TEST(OverrideNew, ChannelsAndThreads) {
     };
 
     std::vector<std::thread> producers;
-    for (int t = 0; t < kProducers; ++t) producers.emplace_back(producer);
+    for (int t = 0; t < kProducers; ++t)
+        producers.emplace_back(producer);
 
     std::size_t received = 0;
     for (;;) {
@@ -505,7 +519,8 @@ TEST(OverrideNew, ChannelsAndThreads) {
                 return !queue.empty() ||
                        producers_done.load(std::memory_order_acquire) == kProducers;
             });
-            if (queue.empty()) break;
+            if (queue.empty())
+                break;
             message = std::move(queue.back());
             queue.pop_back();
         }
@@ -515,7 +530,8 @@ TEST(OverrideNew, ChannelsAndThreads) {
             ASSERT_EQ(message[k], 0x11) << "message " << received << " byte " << k;
         }
     }
-    for (std::thread& t : producers) t.join();
+    for (std::thread& t : producers)
+        t.join();
 
     EXPECT_EQ(received, static_cast<std::size_t>(kProducers) * kPerProducer);
     EXPECT_TRUE(queue.empty());
@@ -535,7 +551,8 @@ TEST(OverrideNew, ZeroSizedAndOddSizes) {
         char* p = new char[n];
         ASSERT_NE(p, nullptr) << "n=" << n;
         std::memset(p, static_cast<int>(n), n);
-        for (std::size_t i = 0; i < n; ++i) ASSERT_EQ(p[i], static_cast<char>(n));
+        for (std::size_t i = 0; i < n; ++i)
+            ASSERT_EQ(p[i], static_cast<char>(n));
         delete[] p;
     }
 
@@ -553,15 +570,18 @@ TEST(OverrideNew, LeakAndReclaim) {
     {
         std::uint64_t* p = new std::uint64_t[4096];
         ASSERT_NE(p, nullptr);
-        for (std::size_t i = 0; i < 4096; ++i) p[i] = 0xAB;
+        for (std::size_t i = 0; i < 4096; ++i)
+            p[i] = 0xAB;
         leaked = p;
     }
     // Blocks of the same size come and go in between.
     for (int round = 0; round < 8; ++round) {
         std::vector<std::uint64_t> churn(4096, 0xCD);
-        for (std::uint64_t value : churn) ASSERT_EQ(value, 0xCDu);
+        for (std::uint64_t value : churn)
+            ASSERT_EQ(value, 0xCDu);
     }
-    for (std::size_t i = 0; i < 4096; ++i) ASSERT_EQ(leaked[i], 0xABu) << "element " << i;
+    for (std::size_t i = 0; i < 4096; ++i)
+        ASSERT_EQ(leaked[i], 0xABu) << "element " << i;
     delete[] leaked;
 
     auto* again = new std::uint64_t(42);
@@ -591,13 +611,11 @@ TEST(OverrideNew, StdlibSmokeAfterEverything) {
     // The pieces of the standard library a program leans on all the time,
     // once the churn above is over: a mutex, the clock and a path.
     std::mutex m;
-    {
-        std::lock_guard<std::mutex> lock(m);
-    }
+    { std::lock_guard<std::mutex> lock(m); }
 
     const auto now = std::chrono::system_clock::now();
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-        now.time_since_epoch()).count();
+    const auto seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
     const std::string stamped = std::to_string(seconds);
     EXPECT_FALSE(stamped.empty());
     EXPECT_EQ(stamped.find_first_not_of("0123456789"), std::string::npos);

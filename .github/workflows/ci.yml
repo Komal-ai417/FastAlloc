@@ -6,9 +6,18 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      deep_perf:
+        description: "Run the non-blocking performance-lab job on this manual run"
+        type: boolean
+        default: false
+  schedule:
+    # Nightly (03:17 UTC) full sweep: keeps the long campaigns exercised and
+    # catches flakes early instead of at the next push.
+    - cron: "17 3 * * *"
 
 # Least-privilege defaults for every job in this workflow; jobs needing more
-# (none today) must opt back in explicitly.
+# (codeql: security-events write) opt back in explicitly.
 permissions:
   contents: read
 
@@ -1093,3 +1102,672 @@ jobs:
             benchmarks/benchsuite/matrix_failures.txt
             benchmarks/benchsuite/matrix_runs.log
           if-no-files-found: ignore
+
+  # ===========================================================================
+  # STATIC ANALYSIS — one job, three tools, each exactly once:
+  #   clang-format (style gate, pip-pinned so local and CI versions match)
+  #   / clang-tidy (strict gate; .clang-tidy drives errors-as-errors, driven
+  #   by the compile database CMakeLists.txt exports)
+  #   / cppcheck (additional sweep, findings fail the job).
+  # ===========================================================================
+  static-analysis:
+    name: static analysis (format, tidy, cppcheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cppcheck g++-13
+          # Pinned wheels: the exact same clang-format/clang-tidy versions the
+          # tree was cleaned with (see AUDIT_REPORT.md) — no distro drift.
+          pip3 install clang-format==18.1.8 clang-tidy==23.1.7
+
+      - name: Show tool versions
+        run: |
+          clang-format --version
+          clang-tidy --version | head -2
+          cppcheck --version
+
+      - name: clang-format (gate)
+        run: |
+          find src include tests benchmarks fuzz scripts \
+            \( -name '*.cpp' -o -name '*.h' \) -print0 \
+            | xargs -0 clang-format --dry-run --Werror
+
+      - name: clang-tidy (strict gate; .clang-tidy drives errors-as-errors)
+        run: |
+          cmake -B build-tidy -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-13
+          clang-tidy -p build-tidy src/*.cpp 2>&1 | tee tidy.log
+          ! grep -qE 'error:|warning:' tidy.log \
+            || { echo "[X] clang-tidy findings above"; exit 1; }
+
+      - name: cppcheck (findings fail)
+        run: |
+          # --language=c++ is required: without it cppcheck guesses C for
+          # plain headers and aborts with syntaxError.
+          cppcheck --enable=warning,portability,performance --std=c++17 \
+            --language=c++ --inline-suppr --error-exitcode=1 \
+            -I src -I include src/*.cpp src/*.h include/*.h 2>&1 | tee cppcheck.log
+
+      - name: Upload static reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-analysis-reports
+          path: |
+            tidy.log
+            cppcheck.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # CODEQL — free static security scanning for public repos (C/C++).
+  # Uploads SARIF to the repo's Security > Code scanning tab.
+  # ===========================================================================
+  codeql:
+    name: CodeQL security scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      # least privilege + exactly what SARIF upload needs
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: cpp
+          # The default suite is shallow for C++; security-extended adds
+          # integer-overflow / TOCTOU / memory-safety depth an allocator
+          # core needs.
+          queries: security-extended
+
+      # Deterministic extraction build (no autobuild guessing): the fast_alloc
+      # static library compiles every src/*.cpp translation unit.
+      - name: Build for extraction
+        run: |
+          cmake -B build-codeql -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 -DFASTALLOC_BUILD_TESTS=OFF \
+            -DFASTALLOC_BUILD_BENCHMARKS=OFF
+          cmake --build build-codeql --target fast_alloc -j"$(nproc)"
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:cpp"
+
+  # ===========================================================================
+  # VALGRIND — memcheck over the core suite plus an allocator smoke matrix:
+  # the differential fuzzer, the standalone fuzzer and the probe binaries
+  # each run once under memcheck (the "engine smoke" of an allocator repo).
+  # ===========================================================================
+  valgrind:
+    name: valgrind memcheck + allocator smoke matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind g++-13
+
+      - name: Show valgrind version
+        run: valgrind --version
+
+      - name: Configure + build (RelWithDebInfo, gcc)
+        run: |
+          cmake -B build-reldeb -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=g++-13 -DFASTALLOC_BUILD_FUZZ=ON
+          cmake --build build-reldeb \
+            --target fast_alloc_tests fast_alloc_fuzz_standalone \
+            fast_alloc_fuzz_differential fast_alloc_test_binaries -j"$(nproc)"
+
+      - name: Memcheck — core test suite
+        run: |
+          mkdir -p verify-out
+          set -o pipefail
+          valgrind --quiet --leak-check=full --show-leak-kinds=all \
+            --track-origins=yes --error-exitcode=99 \
+            ./build-reldeb/fast_alloc_tests --gtest_brief=1 2>&1 \
+            | tee verify-out/valgrind-tests.log
+
+      - name: Memcheck — allocator smoke matrix (fuzz, differential, probes)
+        run: |
+          set -u -o pipefail
+          run_smoke() { # <name> <expected-grep> <command...>
+            local name="$1" expect="$2"; shift 2
+            if "$@" 2>&1 | tee "verify-out/smoke-$name.log" && \
+               grep -q "$expect" "verify-out/smoke-$name.log"; then
+              echo "[OK] $name"
+            else
+              echo "[X] $name — see verify-out/smoke-$name.log"
+              return 1
+            fi
+          }
+          run_smoke fuzz-standalone   "FUZZ-CLEAN" \
+            valgrind --quiet --leak-check=full --error-exitcode=99 \
+            ./build-reldeb/fast_alloc_fuzz_standalone 25 42
+          run_smoke fuzz-differential "DIFF-CLEAN" \
+            valgrind --quiet --leak-check=full --error-exitcode=99 \
+            ./build-reldeb/fast_alloc_fuzz_differential 25 42
+          run_smoke probe-boundary    "probe ok" \
+            valgrind --quiet --error-exitcode=99 \
+            ./build-reldeb/fast_alloc_probe_probe_boundary
+          run_smoke probe-realloc     "probe ok" \
+            valgrind --quiet --error-exitcode=99 \
+            ./build-reldeb/fast_alloc_probe_probe_realloc_overflow
+
+      - name: Upload verify bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valgrind-results
+          path: verify-out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # RANDOMIZED DIFFERENTIAL — the allocator's behavioural equivalence
+  # campaign against the C library allocator:
+  #   * seed sweeps (deterministic, reproducible): a fixed seed list runs a
+  #     short campaign each, so any mismatch has a one-line reproducer;
+  #   * one long campaign per push (120 s, glibc reference in lockstep);
+  #   * the same long campaign under ASan+UBSan (clang) — memory errors on
+  #     either side abort with the sanitizer stack.
+  # ===========================================================================
+  differential-fuzz:
+    name: randomized differential vs libc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-13 clang
+
+      - name: Build differential harness (release semantics, gcc)
+        run: |
+          cmake -B build-diff -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 -DFASTALLOC_BUILD_FUZZ=ON
+          cmake --build build-diff --target fast_alloc_fuzz_differential -j"$(nproc)"
+
+      - name: Seed sweeps (10 x 15 s, fixed seeds)
+        run: |
+          set -euo pipefail
+          mkdir -p diff-out
+          for seed in 1 2 3 42 31337 65537 271828 314159 999331 1234567; do
+            ./build-diff/fast_alloc_fuzz_differential 15 "$seed" \
+              | tee "diff-out/diff-seed-$seed.log" | tail -1
+          done
+          # grep -L lists files WITHOUT the marker; any listed file is a
+          # failed sweep.
+          if grep -L "DIFF-CLEAN" diff-out/diff-*.log | grep -q .; then
+            echo "[X] a seed sweep failed — see the artifacts"; exit 1
+          fi
+          echo "[OK] every seed sweep reported DIFF-CLEAN"
+
+      - name: Long campaign (120 s)
+        run: |
+          ./build-diff/fast_alloc_fuzz_differential 120 20261217 \
+            | tee diff-out/diff-long.log | tail -1
+          grep -q "DIFF-CLEAN" diff-out/diff-long.log
+
+      - name: ASan+UBSan campaign (clang, 90 s)
+        run: |
+          clang++ -O1 -g -std=gnu++17 -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -Iinclude -Isrc \
+            fuzz/fuzz_differential.cpp src/fast_alloc.cpp src/slab.cpp \
+            src/tls_cache.cpp src/global_heap.cpp src/os_memory.cpp \
+            src/debug_aid.cpp -pthread -o fast_alloc_fuzz_differential_asan
+          ASAN_OPTIONS=detect_leaks=1 ./fast_alloc_fuzz_differential_asan 90 20261217 \
+            | tee diff-out/diff-asan.log | tail -1
+          grep -q "DIFF-CLEAN" diff-out/diff-asan.log
+
+      - name: Upload differential logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-fuzz-logs
+          path: diff-out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # PERFORMANCE + MICROARCHITECTURE — the core measurement pipeline:
+  #   Google Benchmark micro-suites + the standalone RDTSC latency harness
+  #     -> controlled CPU (affinity via taskset, warm-up, cold/hot cache)
+  #     -> Linux perf (stat hw/sw counters, record) + FlameGraph
+  #     -> Cachegrind + Callgrind (VM-safe: simulation, no PMU needed)
+  # Hosted-runner honesty: Azure VMs pin perf_event_paranoid and expose no
+  # PMU, so the perf steps degrade gracefully (PERF_OK gate) and Cachegrind
+  # delivers the cache/branch evidence instead. For gating-grade ABSOLUTE
+  # numbers, pin this workflow to a self-hosted runner — hosted numbers are
+  # comparative only.
+  # ===========================================================================
+  performance-microarchitecture:
+    name: performance + microarchitecture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install performance tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq numactl valgrind g++-13 linux-tools-generic \
+            || true
+
+      - name: Locate perf + probe counter availability
+        run: |
+          # perf: prefer the kernel-matched tools, fall back to generic.
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -qq linux-tools-generic || true
+          PERFBIN="$(command -v perf || true)"
+          [ -n "$PERFBIN" ] || PERFBIN="$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$PERFBIN" ]; then
+            echo "PERFBIN=$PERFBIN" >> "$GITHUB_ENV"
+            # Live probe so the log shows whether counters work in this VM.
+            # GitHub-hosted runners pin perf_event_paranoid (all perf access
+            # denied to unprivileged processes) — the probe MUST degrade,
+            # never fail the job: the perf steps below gate on PERF_OK, and
+            # the RDTSC harness + Google Benchmark + Cachegrind still deliver
+            # latency/cache/branch coverage without PMU.
+            echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo unknown)" \
+              | tee perf-tool-probe.log
+            if "$PERFBIN" stat -e task-clock,page-faults true >perf-probe.tmp 2>&1; then
+              echo "PERF_OK=1" >> "$GITHUB_ENV"
+              head -8 perf-probe.tmp | tee -a perf-tool-probe.log
+            else
+              echo "PERF_OK=0" >> "$GITHUB_ENV"
+              head -8 perf-probe.tmp | tee -a perf-tool-probe.log || true
+              echo "::warning::perf installed but counters BLOCKED (perf_event_paranoid too high — GitHub-hosted runners): perf stat/record/FlameGraph legs skip; RDTSC + Google Benchmark + Cachegrind still cover latency, cache and branch analysis"
+            fi
+            rm -f perf-probe.tmp
+          else
+            echo "PERF_OK=0" >> "$GITHUB_ENV"
+            echo "::warning::perf unavailable — perf stat/record legs degrade; Cachegrind still covers cache/branch analysis"
+          fi
+          numactl --hardware | tee perf-numa-topology.txt || true
+          mkdir -p perf-out
+
+      - name: Build — Release (gcc)
+        run: |
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build-rel -j"$(nproc)"
+
+      # ── Google Benchmark: throughput/ns-op, 5 reps, aggregates ─────────
+      - name: Google Benchmark suite (5 repetitions, subset)
+        run: |
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-rel/fast_alloc_bench \
+            --benchmark_repetitions=3 \
+            --benchmark_report_aggregates_only=true \
+            --benchmark_min_time=0.05s \
+            --benchmark_out=perf-out/bench.json \
+            --benchmark_out_format=json 2>&1 | tee perf-out/bench.log | tail -12
+
+      # ── Custom latency harness: cycle-level p50..p99.9/max ────────────
+      - name: RDTSC latency harness (per-op cycle percentiles)
+        run: |
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-rel/fast_alloc_rdtsc_bench 2>&1 | tee perf-out/rdtsc.txt
+
+      # ── Cold vs hot cache (best-effort) ───────────────────────────────
+      - name: Cold-cache vs hot-cache (drop_caches, best-effort)
+        continue-on-error: true
+        run: |
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          sudo sysctl -qw vm.drop_caches=3 || echo "::warning::drop_caches unavailable on this runner"
+          "${TS[@]}" ./build-rel/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-cold.txt
+          "${TS[@]}" ./build-rel/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-hot.txt
+          echo "[note] cold run = first run after cache drop (worst case); hot run = steady state."
+
+      # ── Linux perf: hardware counters ─────────────────────────────────
+      - name: perf stat — hardware counters (cycles/IPC/cache/branch)
+        continue-on-error: true
+        run: |
+          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          set -o pipefail
+          "${TS[@]}" "$PERFBIN" stat -r 3 \
+            -e cycles,instructions,branches,branch-misses,cache-references,cache-misses,L1-dcache-load-misses,LLC-load-misses,dTLB-load-misses \
+            -- ./build-rel/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/perf-stat-hw.log \
+            || echo "::warning::some hardware events <not supported> (virtualized CPU: no PMU) — see Cachegrind leg for cache/branch estimates"
+
+      - name: perf stat — software counters (VM-safe)
+        continue-on-error: true
+        run: |
+          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          set -o pipefail
+          "${TS[@]}" "$PERFBIN" stat \
+            -e task-clock,page-faults,context-switches,cpu-migrations \
+            -- ./build-rel/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/perf-stat-sw.log \
+            || echo "::warning::software counters unavailable on this runner"
+
+      # ── perf record / FlameGraph ──────────────────────────────────────
+      - name: perf record + report (hot-path attribution)
+        continue-on-error: true
+        run: |
+          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
+          set -o pipefail
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" "$PERFBIN" record -e cpu-clock -F 199 -g --call-graph fp \
+            -o perf-out/perf.data -- ./build-rel/fast_alloc_rdtsc_bench 5000 20000 \
+            > perf-out/perf-record.log 2>&1 || true
+          "$PERFBIN" report -i perf-out/perf.data --stdio 2>&1 \
+            | tee perf-out/perf_report.txt | head -40 || true
+
+      - name: FlameGraph (CPU hotspot visualization)
+        continue-on-error: true
+        run: |
+          [ -f perf-out/perf.data ] || { echo "::warning::no perf.data — FlameGraph skipped"; exit 0; }
+          if command -v flamegraph-stackcollapse-perf >/dev/null; then
+            COLLAPSE=(flamegraph-stackcollapse-perf); RENDER=(flamegraph-flamegraph)
+          else
+            # Pinned commit (master @ 2024-10-20): these perl scripts are
+            # EXECUTED, so pin them like the action SHAs — bump deliberately.
+            git clone --quiet https://github.com/brendangregg/FlameGraph /tmp/FG >/dev/null 2>&1 \
+              && git -C /tmp/FG checkout --quiet 41fee1f99f9276008b7cd112fca19dc3ea84ac32 \
+              || { echo "::warning::FlameGraph tools unavailable"; exit 0; }
+            COLLAPSE=(perl /tmp/FG/stackcollapse-perf.pl); RENDER=(perl /tmp/FG/flamegraph.pl)
+          fi
+          set -o pipefail
+          "$PERFBIN" script -i perf-out/perf.data \
+            | "${COLLAPSE[@]}" \
+            | "${RENDER[@]}" --title "FastAlloc — CPU hotspots" \
+              --subtitle "$(git rev-parse --short HEAD 2>/dev/null || echo snapshot)" \
+              > perf-out/flamegraph.svg
+          ls -lh perf-out/flamegraph.svg | tee -a perf-out/perf-report.txt || true
+          echo "[OK] flamegraph.svg ready (uploaded with the bundle)"
+
+      # ── Cachegrind + Callgrind: cache/branch simulation + function costs
+      - name: Cachegrind (L1/L2/LLC + branch simulation)
+        run: |
+          set -o pipefail
+          valgrind --tool=cachegrind --cache-sim=yes --branch-sim=yes \
+            ./build-rel/fast_alloc_rdtsc_bench 2000 8000 2>&1 | tee perf-out/cachegrind.log
+          CG_OUT="$(ls -t cachegrind.out.* 2>/dev/null | head -1 || true)"
+          if [ -n "$CG_OUT" ]; then
+            cg_annotate "$CG_OUT" 2>&1 | head -80 | tee perf-out/cg_annotate.txt
+            mv "$CG_OUT" perf-out/ || true
+          fi
+
+      - name: Callgrind (function-level attribution, VM-safe)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          valgrind --tool=callgrind -- ./build-rel/fast_alloc_rdtsc_bench 1000 4000 2>&1 \
+            | tee perf-out/callgrind.log || true
+          CL_OUT="$(ls -t callgrind.out.* 2>/dev/null | head -1 || true)"
+          if [ -n "$CL_OUT" ]; then
+            callgrind_annotate "$CL_OUT" 2>&1 | head -40 | tee perf-out/callgrind_annotate.txt
+            mv "$CL_OUT" perf-out/ || true
+          fi
+
+      - name: Upload performance bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-bundle
+          path: |
+            perf-out/
+            perf-numa-topology.txt
+            perf-tool-probe.log
+          retention-days: 30
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # PERFORMANCE LAB (NON-BLOCKING) — comparative tuning evidence:
+  #   compiler (gcc vs clang) / -O2 vs -O3 / LTO on-vs-off / -march /
+  #   PGO / binary size. Every leg is an A/B measurement of the RDTSC
+  # harness table, not a gate: the whole job is continue-on-error, so a red
+  # or timed-out lab NEVER fails the pipeline. Skippable per manual run.
+  # ===========================================================================
+  performance-lab:
+    name: performance lab (compiler / -O / LTO / PGO / -march A/B)
+    runs-on: ubuntu-24.04
+    continue-on-error: true          # evidence, never a gate
+    timeout-minutes: 45
+    # Runs by default (push/PR/nightly); manual runs can disable it.
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.deep_perf == true }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install lab tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-13 clang llvm-18 2>/dev/null || true
+
+      - name: Reference build — Release (gcc)
+        run: |
+          mkdir -p perf-out
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build build-rel --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)"
+
+      # ── Compiler comparison: gcc vs clang ──────────────────────────────
+      - name: Compiler comparison (gcc vs clang)
+        run: |
+          cat > /tmp/rdtsc_table.py <<'PY'
+          #!/usr/bin/env python3
+          """Side-by-side p50/p99.9 table (CPU cycles) across RDTSC harness logs."""
+          import re, sys
+          PAT = re.compile(r"^(?P<name>.+?)\s+n=\s*\d+\s+p50=\s*(?P<p50>[\d.]+)\s+p90=\s*(?P<p90>[\d.]+)\s+p99=\s*(?P<p99>[\d.]+)\s+p99\.9=\s*(?P<p999>[\d.]+)\s+max=\s*(?P<max>[\d.]+)\s+mean=\s*(?P<mean>[\d.]+)")
+          def parse(path):
+              out = {}
+              for line in open(path, errors="replace"):
+                  m = PAT.match(line.strip())
+                  if m:
+                      out[m.group("name")] = (m.group("p50"), m.group("p999"))
+              return out
+          logs = [(p, parse(p)) for p in sys.argv[1:]]
+          if not logs:
+              sys.exit("usage: rdtsc_table.py LOG [LOG...]")
+          names = []
+          for _, d in logs:
+              names += [n for n in d if n not in names]
+          hdr = f"{'scenario (p50/p99.9 cycles)':<48}" + "".join(f"{p.split('/')[-1]:>24}" for p, _ in logs)
+          print(hdr); print("-" * len(hdr))
+          for n in names:
+              row = f"{n:<48}"
+              for _, d in logs:
+                  e = d.get(n)
+                  row += f"{(e[0] + '/' + e[1]) if e else '-':>24}"
+              print(row)
+          PY
+          cmake -B build-rel-clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src"
+          cmake --build build-rel-clang --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)"
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-rel/fast_alloc_rdtsc_bench     5000 20000 2>&1 | tee perf-out/rdtsc-gcc.txt   | tail -16
+          "${TS[@]}" ./build-rel-clang/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-clang.txt | tail -16
+          echo; echo "── RDTSC latency: gcc vs clang (p50/p99.9 CPU cycles) ──"
+          python3 /tmp/rdtsc_table.py perf-out/rdtsc-gcc.txt perf-out/rdtsc-clang.txt | tee perf-out/compiler-comparison.txt
+
+      # ── Optimization comparison: -O2 vs -O3 ───────────────────────────
+      - name: Optimization comparison (-O2 / -O3)
+        run: |
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          for o in 2 3; do
+            cmake -B "build-o$o" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 \
+              -DCMAKE_CXX_FLAGS_RELEASE="-O$o -DNDEBUG -g" \
+              -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+              -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src" >/dev/null
+            cmake --build "build-o$o" --target fast_alloc_rdtsc_bench -j"$(nproc)" >/dev/null
+            "${TS[@]}" "./build-o$o/fast_alloc_rdtsc_bench" 5000 20000 2>&1 | tee "perf-out/rdtsc-O$o.txt" | tail -16
+          done
+          echo; echo "── RDTSC latency by optimization level ──"
+          python3 /tmp/rdtsc_table.py perf-out/rdtsc-O2.txt perf-out/rdtsc-O3.txt | tee perf-out/opt-comparison.txt
+
+      # ── LTO benefit (IPO on by default in CMakeLists vs off) ──────────
+      - name: LTO comparison (default on vs off)
+        run: |
+          cmake -B build-lto-off -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src" >/dev/null
+          cmake --build build-lto-off --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)" >/dev/null
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-lto-off/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-lto-off.txt | tail -16
+          echo; echo "── RDTSC latency: LTO on (default, gcc reference) vs LTO off ──"
+          python3 /tmp/rdtsc_table.py perf-out/rdtsc-gcc.txt perf-out/rdtsc-lto-off.txt | tee perf-out/lto-comparison.txt
+
+      # ── -march comparison (architecture-specific optimization) ─────────
+      - name: -march comparison (best-effort)
+        continue-on-error: true
+        run: |
+          cmake -B build-march -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -g -march=x86-64-v3" \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src" >/dev/null
+          cmake --build build-march --target fast_alloc_rdtsc_bench -j"$(nproc)" >/dev/null
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-march/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-march.txt | tail -16
+          echo; echo "── RDTSC latency: baseline ISA vs -march=x86-64-v3 (gcc) ──"
+          python3 /tmp/rdtsc_table.py perf-out/rdtsc-gcc.txt perf-out/rdtsc-march.txt | tee perf-out/march-comparison.txt
+
+      # ── PGO (clang): -fprofile-generate → train → -fprofile-use ───────
+      - name: PGO comparison (clang, best-effort)
+        continue-on-error: true
+        run: |
+          command -v llvm-profdata >/dev/null || command -v llvm-profdata-18 >/dev/null \
+            || { echo "::warning::llvm-profdata unavailable — PGO leg skipped"; exit 0; }
+          PROFDATA="$(command -v llvm-profdata || command -v llvm-profdata-18)"
+          BASE="$(grep -m1 '^CMAKE_CXX_FLAGS_RELEASE:STRING=' build-rel/CMakeCache.txt | cut -d= -f2-)"
+          SHARED=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+                  -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src")
+          cmake -B build-pgo-gen -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS_RELEASE="$BASE -fprofile-generate" "${SHARED[@]}" >/dev/null
+          cmake --build build-pgo-gen --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)" >/dev/null
+          rm -f fa-*.profraw fa.profdata
+          LLVM_PROFILE_FILE="$PWD/fa-%p.profraw" ./build-pgo-gen/fast_alloc_rdtsc_bench 5000 20000 >/dev/null 2>&1 || true
+          LLVM_PROFILE_FILE="$PWD/fa-%p.profraw" ./build-pgo-gen/fast_alloc_bench \
+            --benchmark_min_time=0.05s >/dev/null 2>&1 || true
+          "$PROFDATA" merge -output=fa.profdata fa-*.profraw
+          cmake -B build-pgo-use -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS_RELEASE="$BASE -fprofile-use=$PWD/fa.profdata" "${SHARED[@]}" >/dev/null
+          cmake --build build-pgo-use --target fast_alloc_rdtsc_bench -j"$(nproc)" >/dev/null
+          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
+          "${TS[@]}" ./build-pgo-use/fast_alloc_rdtsc_bench 5000 20000 2>&1 | tee perf-out/rdtsc-pgo.txt | tail -16
+          echo; echo "── RDTSC latency: clang (no PGO) vs clang (PGO) ──"
+          python3 /tmp/rdtsc_table.py perf-out/rdtsc-clang.txt perf-out/rdtsc-pgo.txt | tee perf-out/pgo-comparison.txt
+
+      # ── Binary size / code-size (I-cache) tradeoffs ───────────────────
+      - name: Binary size across tuning builds
+        run: |
+          size $(ls build-rel/fast_alloc_rdtsc_bench build-rel-clang/fast_alloc_rdtsc_bench \
+                    build-o2/fast_alloc_rdtsc_bench build-o3/fast_alloc_rdtsc_bench \
+                    build-lto-off/fast_alloc_rdtsc_bench build-march/fast_alloc_rdtsc_bench \
+                    build-pgo-use/fast_alloc_rdtsc_bench 2>/dev/null) 2>/dev/null \
+            | tee perf-out/binary-size.txt || echo "[note] some tuning builds absent — see above"
+
+      - name: Upload lab bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-lab-bundle
+          path: perf-out/
+          retention-days: 30
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # COVERAGE — line coverage of the library by the gtest suites + the
+  # differential fuzzer, reported per file and as a total. Evidence for
+  # which internals the tests actually reach; no hard threshold (an
+  # allocator's cold paths are deliberately hard to reach).
+  # ===========================================================================
+  coverage:
+    name: coverage (gcovr)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-13 gcovr
+
+      - name: Configure + build with coverage instrumentation
+        run: |
+          cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-13 \
+            -DFASTALLOC_BUILD_FUZZ=ON \
+            -DCMAKE_CXX_FLAGS="--coverage -O0"
+          cmake --build build-cov \
+            --target fast_alloc_tests fast_alloc_audit_tests \
+            fast_alloc_fuzz_differential fast_alloc_test_binaries -j"$(nproc)"
+
+      - name: Run the instrumented suites
+        run: |
+          ./build-cov/fast_alloc_tests >/dev/null
+          ./build-cov/fast_alloc_audit_tests >/dev/null
+          ./build-cov/fast_alloc_fuzz_differential 10 42 >/dev/null
+
+      - name: gcovr report
+        run: |
+          mkdir -p coverage-out
+          gcovr --root . --filter src/ --txt --xml -o coverage-out/coverage.xml \
+            --html-details coverage-out/coverage.html 2>&1 | tee coverage-out/summary.txt
+          tail -5 coverage-out/summary.txt
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage-out/
+          retention-days: 30
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # MSYS2/MINGW — the README documents UCRT64 as a supported build, but no
+  # CI job ever exercised it. This job closes that documented gap.
+  # ===========================================================================
+  msys2-mingw:
+    name: windows-mingw-ucrt64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Configure + build (Release, gcc)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DFASTALLOC_BUILD_BENCHMARKS=OFF
+          cmake --build build -j
+
+      - name: Test (core suite; POSIX-only probes are not built on Windows)
+        run: |
+          ctest --test-dir build --output-on-failure

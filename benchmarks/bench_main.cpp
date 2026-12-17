@@ -100,9 +100,7 @@ public:
         }
     }
 
-    bool ShouldAudit() {
-        return audits_.fetch_add(1, std::memory_order_relaxed) < 3;
-    }
+    bool ShouldAudit() { return audits_.fetch_add(1, std::memory_order_relaxed) < 3; }
 
 private:
     bool ShouldPrint() {
@@ -133,24 +131,23 @@ private:
 // ---------------------------------------------------------------------------
 class GuardedSlots {
 public:
-    explicit GuardedSlots(int capacity)
-        : capacity_(capacity) {
+    explicit GuardedSlots(int capacity) : capacity_(capacity) {
         page_ = PlatformPageSize();
         // One page of pointers must hold the batch (500 x 8 = 4000 bytes).
         if (page_ < static_cast<std::size_t>(capacity_) * sizeof(void*)) {
             page_ = static_cast<std::size_t>(capacity_) * sizeof(void*);
         }
 #ifdef _WIN32
-        region_ = static_cast<char*>(
-            VirtualAlloc(nullptr, 3 * page_, MEM_COMMIT, PAGE_READWRITE));
+        region_ = static_cast<char*>(VirtualAlloc(nullptr, 3 * page_, MEM_COMMIT, PAGE_READWRITE));
         data_ = region_ ? reinterpret_cast<void**>(region_ + page_) : nullptr;
 #else
-        void* mapping = mmap(nullptr, 3 * page_, PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapping =
+            mmap(nullptr, 3 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         region_ = (mapping != MAP_FAILED) ? static_cast<char*>(mapping) : nullptr;
         data_ = region_ ? reinterpret_cast<void**>(region_ + page_) : nullptr;
 #endif
-        if (data_) SetGuardPages();
+        if (data_)
+            SetGuardPages();
         if (data_) {
             fastalloc_bench::crash_reporter::RegisterTrapRegion(
                 data_, reinterpret_cast<char*>(data_) + page_);
@@ -158,7 +155,8 @@ public:
     }
 
     ~GuardedSlots() {
-        if (!data_) return;
+        if (!data_)
+            return;
         fastalloc_bench::crash_reporter::UnregisterTrapRegion(data_);
 #ifdef _WIN32
         VirtualFree(region_, 0, MEM_RELEASE);
@@ -225,7 +223,7 @@ private:
     int capacity_ = 0;
 };
 
-#else // fallback: plain heap storage, store-time + witness checks still armed
+#else  // fallback: plain heap storage, store-time + witness checks still armed
 class GuardedSlots {
 public:
     explicit GuardedSlots(int capacity)
@@ -240,6 +238,7 @@ public:
     const void* audit_hi() const { return nullptr; }
     void FreezeWrites() {}
     void UnfreezeWrites() {}
+
 private:
     void** storage_;
 };
@@ -302,7 +301,8 @@ static void BM_MallocFree_FastAlloc(benchmark::State& state) {
         for (int i = 0; i < batch; ++i) {
             void* p = slots.load(i);
             // nullptr = a legitimate OOM return (skipped).
-            if (p == nullptr) continue;
+            if (p == nullptr)
+                continue;
             void* w = (i < static_cast<int>(witness.size())) ? witness[i] : nullptr;
 
             // Witness-match guard: verify that the pointer loaded from slots matches

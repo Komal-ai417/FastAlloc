@@ -34,9 +34,8 @@ std::size_t PageCacheTotalLimit() {
     // "0 disables the cache" is NOT the contract (docs/api_reference.md):
     // the documented default of 64 MB applies to every value that is not
     // accepted.
-    static const std::size_t limit =
-        detail::PageCacheLimitBytes<std::size_t>(
-            fast_getenv("FASTALLOC_PAGE_CACHE_MB"), std::size_t(64));
+    static const std::size_t limit = detail::PageCacheLimitBytes<std::size_t>(
+        fast_getenv("FASTALLOC_PAGE_CACHE_MB"), std::size_t(64));
     return limit;
 }
 
@@ -45,8 +44,8 @@ struct PageNode {
 };
 struct PageBin {
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
-    PageNode* head = nullptr;   // guarded by 'lock'
-    std::size_t count = 0;      // guarded by 'lock'
+    PageNode* head = nullptr; // guarded by 'lock'
+    std::size_t count = 0;    // guarded by 'lock'
 };
 std::array<PageBin, MAX_CACHED_PAGES + 1> page_bins_{};
 
@@ -68,12 +67,11 @@ inline std::size_t FirstNonEmptyAbove(std::size_t pages) {
     // The indexing is only in-bounds thanks to the +64 slack in the array
     // bound; pin that coupling with a static_assert and make the 'no bin
     // above the last one' case explicit.
-    static_assert(
-        (MAX_CACHED_PAGES + 1 + 63) / 64 <=
-            std::tuple_size<decltype(page_nonempty_)>::value,
-        "page_nonempty_ must cover every bit index through "
-        "MAX_CACHED_PAGES + 1");
-    if (pages >= MAX_CACHED_PAGES) return 0;
+    static_assert((MAX_CACHED_PAGES + 1 + 63) / 64 <= std::tuple_size_v<decltype(page_nonempty_)>,
+                  "page_nonempty_ must cover every bit index through "
+                  "MAX_CACHED_PAGES + 1");
+    if (pages >= MAX_CACHED_PAGES)
+        return 0;
     std::size_t need = pages + 1;
     std::size_t w = need >> 6;
     std::uint64_t word = page_nonempty_[w].load(std::memory_order_relaxed) & (~0ull << (need & 63));
@@ -81,10 +79,12 @@ inline std::size_t FirstNonEmptyAbove(std::size_t pages) {
         const std::size_t words = page_nonempty_.size();
         for (++w; w < words; ++w) {
             word = page_nonempty_[w].load(std::memory_order_relaxed);
-            if (word != 0) break;
+            if (word != 0)
+                break;
         }
     }
-    if (word == 0) return 0;
+    if (word == 0)
+        return 0;
     std::size_t p = (w << 6) + (std::size_t)fast_ctzll(word);
     return (p <= MAX_CACHED_PAGES && p > pages) ? p : 0;
 }
@@ -140,7 +140,8 @@ void* PageHeapAllocate(std::size_t size) {
                 PageNode* node = bin.head;
                 bin.head = node->next;
                 bin.count--;
-                if (!bin.head) MarkMaybeEmpty(pages);
+                if (!bin.head)
+                    MarkMaybeEmpty(pages);
                 bin.lock.clear(std::memory_order_release);
                 page_cache_total_bytes.fetch_sub(size, std::memory_order_relaxed);
                 stats::CountPageCacheHit();
@@ -174,7 +175,8 @@ void* PageHeapAllocate(std::size_t size) {
                 PageNode* node = bin.head;
                 bin.head = node->next;
                 bin.count--;
-                if (!bin.head) MarkMaybeEmpty(p);
+                if (!bin.head)
+                    MarkMaybeEmpty(p);
                 std::size_t span_bytes = p * page_size;
                 page_cache_total_bytes.fetch_sub(span_bytes, std::memory_order_relaxed);
                 // The full popped span leaves the cache (the split tail
@@ -196,8 +198,8 @@ void* PageHeapAllocate(std::size_t size) {
                     bool parked = false;
                     AcquireBinLock(rbin.lock);
                     if (rbin.count < BinRetentionCount(rem_pages)) {
-                        PageNode* rem = reinterpret_cast<PageNode*>(
-                            reinterpret_cast<char*>(node) + size);
+                        PageNode* rem =
+                            reinterpret_cast<PageNode*>(reinterpret_cast<char*>(node) + size);
                         rem->next = rbin.head;
                         rbin.head = rem;
                         rbin.count++;
@@ -221,9 +223,8 @@ void* PageHeapAllocate(std::size_t size) {
                         // Retention cap full: the tail never parks, so it
                         // owes no bytes (the whole span's bytes were
                         // subtracted above) - release the pages to the OS.
-                        OSMemory::FreePages(
-                            reinterpret_cast<char*>(node) + size,
-                            rem_pages * page_size);
+                        OSMemory::FreePages(reinterpret_cast<char*>(node) + size,
+                                            rem_pages * page_size);
                         stats::CountPageCacheBypass();
                     }
                 }
@@ -266,8 +267,8 @@ void PageHeapFree(void* ptr, std::size_t size) {
         std::size_t total = page_cache_total_bytes.load(std::memory_order_relaxed);
         bool admitted = false;
         while (total + size <= PageCacheTotalLimit()) {
-            if (page_cache_total_bytes.compare_exchange_weak(
-                    total, total + size, std::memory_order_relaxed)) {
+            if (page_cache_total_bytes.compare_exchange_weak(total, total + size,
+                                                             std::memory_order_relaxed)) {
                 admitted = true;
                 break;
             }
@@ -312,8 +313,7 @@ std::size_t PurgePageCacheLocked() {
         // detached spans as retained budget. The munmap itself stays
         // outside the bin lock.
         if (detached > 0) {
-            page_cache_total_bytes.fetch_sub(detached * p * page_size,
-                                             std::memory_order_relaxed);
+            page_cache_total_bytes.fetch_sub(detached * p * page_size, std::memory_order_relaxed);
         }
         bin.lock.clear(std::memory_order_release);
         while (node) {
@@ -346,16 +346,14 @@ GlobalHeap& GlobalHeap::GetInstance() {
 GlobalHeap::GlobalHeap() : next_arena_(0) {
     // Mark shutdown at process exit so TLSCache destructors skip
     // reflushing memory into the global heap.
-    std::atexit([]() {
-        GlobalHeap::GetInstance().shutting_down_.store(true, std::memory_order_release);
-    });
+    std::atexit(
+        []() { GlobalHeap::GetInstance().shutting_down_.store(true, std::memory_order_release); });
 }
 
 bool GlobalHeap::ShouldFailAllocationForTest() {
     int left = g_oom_fail_countdown.load(std::memory_order_relaxed);
     while (left > 0) {
-        if (g_oom_fail_countdown.compare_exchange_weak(left, left - 1,
-                                                       std::memory_order_relaxed)) {
+        if (g_oom_fail_countdown.compare_exchange_weak(left, left - 1, std::memory_order_relaxed)) {
             return true;
         }
     }
@@ -382,14 +380,18 @@ std::size_t FastAllocTestPurgePageCache() {
 static void PushSlab(Slab*& head, Slab* slab) {
     slab->next = head;
     slab->prev = nullptr;
-    if (head) head->prev = slab;
+    if (head)
+        head->prev = slab;
     head = slab;
 }
 
 static void RemoveSlab(Slab*& head, Slab* slab) {
-    if (slab->prev) slab->prev->next = slab->next;
-    else head = slab->next;
-    if (slab->next) slab->next->prev = slab->prev;
+    if (slab->prev)
+        slab->prev->next = slab->next;
+    else
+        head = slab->next;
+    if (slab->next)
+        slab->next->prev = slab->prev;
     slab->next = nullptr;
     slab->prev = nullptr;
 }
@@ -397,12 +399,16 @@ static void RemoveSlab(Slab*& head, Slab* slab) {
 Slab* GlobalHeap::AllocateNewSlab(std::size_t class_index, uint32_t arena_index) {
     std::size_t block_size = ClassIndexToSize(class_index);
     std::size_t target_blocks = 256;
-    if (block_size >= 1024) target_blocks = 128;
-    if (block_size >= 4096) target_blocks = 32;
+    if (block_size >= 1024)
+        target_blocks = 128;
+    if (block_size >= 4096)
+        target_blocks = 32;
 
     std::size_t target_size = block_size * target_blocks;
-    if (target_size < 65536) target_size = 65536;
-    if (target_size > 2 * 1024 * 1024) target_size = 2 * 1024 * 1024;
+    if (target_size < 65536)
+        target_size = 65536;
+    if (target_size > 2 * 1024 * 1024)
+        target_size = 2 * 1024 * 1024;
 
     std::size_t page_size = OSMemory::GetPageSize();
     std::size_t memory_size = (target_size + page_size - 1) & ~(page_size - 1);
@@ -413,7 +419,8 @@ Slab* GlobalHeap::AllocateNewSlab(std::size_t class_index, uint32_t arena_index)
     }
 
     void* memory = PageHeapAllocate(memory_size);
-    if (!memory) return nullptr;
+    if (!memory)
+        return nullptr;
 
     stats::CountOsAlloc(memory_size);
 
@@ -426,8 +433,8 @@ Slab* GlobalHeap::AllocateNewSlab(std::size_t class_index, uint32_t arena_index)
         return nullptr;
     }
 #if FASTALLOC_LOGGING_ENABLED
-    LogEvent(LogLevel::Debug, "slab-create", "slab=%p size=%zu class=%zu arena=%u",
-             (void*)slab, memory_size, class_index, arena_index);
+    LogEvent(LogLevel::Debug, "slab-create", "slab=%p size=%zu class=%zu arena=%u", (void*)slab,
+             memory_size, class_index, arena_index);
 #endif
     return slab;
 }
@@ -443,12 +450,12 @@ namespace {
 // A link that fails the plausibility check (inside the allocator's address
 // range, 16-aligned) is treated as the end of the list and dropped to
 // prevent corrupt traversals.
-inline bool WalkLinkPlausible(FreeBlock* node, const char* where,
-                               std::size_t class_index) {
-    if (node == nullptr) return true; // list end: fine
-    if (IsPlausibleHeapPtr(node)) return true;
-    ReportWildFreelistLink(where, class_index,
-                           reinterpret_cast<std::uintptr_t>(node));
+inline bool WalkLinkPlausible(FreeBlock* node, const char* where, std::size_t class_index) {
+    if (node == nullptr)
+        return true; // list end: fine
+    if (IsPlausibleHeapPtr(node))
+        return true;
+    ReportWildFreelistLink(where, class_index, reinterpret_cast<std::uintptr_t>(node));
     return false;
 }
 
@@ -464,13 +471,10 @@ inline bool BlockSlabUsable(const FreeBlock* node, const char* where) {
 #if FASTALLOC_DEBUG_ENABLED
     // Readable while the violation handler runs; the handler does not return.
     char site[160];
-    std::snprintf(site, sizeof(site),
-                  "%s: block %p names %p as its slab, but %s", where,
-                  static_cast<const void*>(node),
-                  static_cast<const void*>(node->slab), problem);
+    std::snprintf(site, sizeof(site), "%s: block %p names %p as its slab, but %s", where,
+                  static_cast<const void*>(node), static_cast<const void*>(node->slab), problem);
     ViolationInfo info{};
-    info.kind = NamesNoSlab(node) ? Violation::BadSlabMagic
-                                  : Violation::BadBlockHeader;
+    info.kind = NamesNoSlab(node) ? Violation::BadSlabMagic : Violation::BadBlockHeader;
     info.ptr = const_cast<FreeBlock*>(node);
     info.size = 0;
     info.where = site;
@@ -485,20 +489,20 @@ inline bool BlockSlabUsable(const FreeBlock* node, const char* where) {
 
 } // namespace
 
-void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index, FreeBlock* pending) {
-    if (!pending) return;
+void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index,
+                                          FreeBlock* pending) {
+    if (!pending)
+        return;
     Arena& arena = arenas_[arena_index];
     while (pending) {
         // A link that cannot be read ends the list here: nothing behind it
         // is reachable. A block whose header cannot be trusted is dropped on
         // its own; the blocks behind it are not implicated.
-        if (FAST_UNLIKELY(!WalkLinkPlausible(pending, "ProcessPendingList",
-                                             class_index))) {
+        if (FAST_UNLIKELY(!WalkLinkPlausible(pending, "ProcessPendingList", class_index))) {
             return;
         }
         FreeBlock* next = pending->next;
-        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessPendingList(next)",
-                                             class_index))) {
+        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessPendingList(next)", class_index))) {
             next = nullptr;
         }
         if (FAST_UNLIKELY(!BlockSlabUsable(pending, "ProcessPendingList(slab)"))) {
@@ -527,9 +531,12 @@ void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t clas
 
 void GlobalHeap::DrainPendingReturns(uint32_t arena_index, std::size_t class_index) {
     Arena& arena = arenas_[arena_index];
-    if (arena.pending_returns_[class_index].head.load(std::memory_order_relaxed) == nullptr) return;
-    FreeBlock* pending = arena.pending_returns_[class_index].head.exchange(nullptr, std::memory_order_acquire);
-    if (!pending) return;
+    if (arena.pending_returns_[class_index].head.load(std::memory_order_relaxed) == nullptr)
+        return;
+    FreeBlock* pending =
+        arena.pending_returns_[class_index].head.exchange(nullptr, std::memory_order_acquire);
+    if (!pending)
+        return;
     ProcessPendingListLocked(arena_index, class_index, pending);
 }
 
@@ -564,7 +571,9 @@ void* GlobalHeap::AllocateBlock(std::size_t class_index, uint32_t arena_index) {
     return ptr;
 }
 
-FreeBlock* GlobalHeap::ExtractBlocksFromSlab(Slab* slab, std::size_t class_index, std::size_t target_count, std::size_t& actual_count, uint32_t arena_index) {
+FreeBlock* GlobalHeap::ExtractBlocksFromSlab(Slab* slab, std::size_t class_index,
+                                             std::size_t target_count, std::size_t& actual_count,
+                                             uint32_t arena_index) {
     FreeBlock* head = nullptr;
     FreeBlock* tail = nullptr;
 
@@ -594,11 +603,13 @@ FreeBlock* GlobalHeap::ExtractBlocksFromSlab(Slab* slab, std::size_t class_index
         PushSlab(arenas_[arena_index].full_slabs_[class_index], slab);
     }
 
-    if (tail) tail->next = nullptr;
+    if (tail)
+        tail->next = nullptr;
     return head;
 }
 
-FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target_count, std::size_t& actual_count, uint32_t arena_index) {
+FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target_count,
+                                     std::size_t& actual_count, uint32_t arena_index) {
     actual_count = 0;
     Arena& arena = arenas_[arena_index];
     FreeBlock* result = nullptr;
@@ -625,8 +636,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
             // Validate popped pending head before dereferencing; reject invalid
             // pointers to prevent traversing corrupted queues.
             if (FAST_UNLIKELY(!IsPlausibleHeapPtr(pending))) {
-                ReportWildFreelistLink("AllocateBatch(pending head)",
-                                       class_index,
+                ReportWildFreelistLink("AllocateBatch(pending head)", class_index,
                                        reinterpret_cast<std::uintptr_t>(pending));
                 pending = nullptr;
             }
@@ -638,8 +648,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                 // Validate link before chasing it to ensure list integrity.
                 FreeBlock* nxt = split->next;
                 if (FAST_UNLIKELY(!IsPlausibleHeapPtr(nxt))) {
-                    ReportWildFreelistLink("AllocateBatch(feed walk)",
-                                           class_index,
+                    ReportWildFreelistLink("AllocateBatch(feed walk)", class_index,
                                            reinterpret_cast<std::uintptr_t>(nxt));
                     break;
                 }
@@ -647,8 +656,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                 ++taken;
             }
             FreeBlock* rest_head = split->next;
-            if (FAST_UNLIKELY(rest_head != nullptr &&
-                              !IsPlausibleHeapPtr(rest_head))) {
+            if (FAST_UNLIKELY(rest_head != nullptr && !IsPlausibleHeapPtr(rest_head))) {
                 rest_head = nullptr; // wild tail: cut here, drop the rest
             }
             split->next = nullptr;
@@ -660,8 +668,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                 std::size_t len = 1;
                 while (tail->next && len < kFeedMaxList) {
                     if (FAST_UNLIKELY(!IsPlausibleHeapPtr(tail->next))) {
-                        ReportWildFreelistLink("AllocateBatch(remainder walk)",
-                                               class_index,
+                        ReportWildFreelistLink("AllocateBatch(remainder walk)", class_index,
                                                reinterpret_cast<std::uintptr_t>(tail->next));
                         break;
                     }
@@ -673,9 +680,8 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                     FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
                     do {
                         tail->next = old_head;
-                    } while (!pl.head.compare_exchange_weak(old_head, rest_head,
-                                                             std::memory_order_release,
-                                                             std::memory_order_relaxed));
+                    } while (!pl.head.compare_exchange_weak(
+                        old_head, rest_head, std::memory_order_release, std::memory_order_relaxed));
                 } else {
                     // Over-long: drain into the slabs (warm free lists).
                     ProcessPendingListLocked(arena_index, class_index, rest_head);
@@ -696,13 +702,13 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
             for (uint32_t off = 1; off < NUM_ARENAS && actual_count < target_count; ++off) {
                 uint32_t a2 = (arena_index + off) % NUM_ARENAS;
                 auto& lk = arenas_[a2].class_locks_[class_index];
-                if (lk.test_and_set(std::memory_order_acquire)) continue; // busy: skip
+                if (lk.test_and_set(std::memory_order_acquire))
+                    continue; // busy: skip
                 PendingList& pl2 = arenas_[a2].pending_returns_[class_index];
                 FreeBlock* p2 = pl2.head.exchange(nullptr, std::memory_order_acquire);
                 if (p2) {
                     if (FAST_UNLIKELY(!IsPlausibleHeapPtr(p2))) {
-                        ReportWildFreelistLink("AllocateBatch(steal head)",
-                                               class_index,
+                        ReportWildFreelistLink("AllocateBatch(steal head)", class_index,
                                                reinterpret_cast<std::uintptr_t>(p2));
                         p2 = nullptr;
                     }
@@ -713,8 +719,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                     while (actual_count + taken2 < target_count && split2->next) {
                         FreeBlock* nxt2 = split2->next;
                         if (FAST_UNLIKELY(!IsPlausibleHeapPtr(nxt2))) {
-                            ReportWildFreelistLink("AllocateBatch(steal walk)",
-                                                   class_index,
+                            ReportWildFreelistLink("AllocateBatch(steal walk)", class_index,
                                                    reinterpret_cast<std::uintptr_t>(nxt2));
                             break;
                         }
@@ -722,8 +727,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                         ++taken2;
                     }
                     FreeBlock* rest2 = split2->next;
-                    if (FAST_UNLIKELY(rest2 != nullptr &&
-                                      !IsPlausibleHeapPtr(rest2))) {
+                    if (FAST_UNLIKELY(rest2 != nullptr && !IsPlausibleHeapPtr(rest2))) {
                         rest2 = nullptr; // wild tail: cut, drop the rest
                     }
                     split2->next = nullptr;
@@ -735,9 +739,9 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                         FreeBlock* tailr = result;
                         while (tailr->next) {
                             if (FAST_UNLIKELY(!IsPlausibleHeapPtr(tailr->next))) {
-                                ReportWildFreelistLink("AllocateBatch(append walk)",
-                                                       class_index,
-                                                       reinterpret_cast<std::uintptr_t>(tailr->next));
+                                ReportWildFreelistLink(
+                                    "AllocateBatch(append walk)", class_index,
+                                    reinterpret_cast<std::uintptr_t>(tailr->next));
                                 break;
                             }
                             tailr = tailr->next;
@@ -769,15 +773,19 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
         if (!result) {
             while (!result) {
                 Slab* slab = arena.partial_slabs_[class_index];
-                if (!slab) break;
-                result = ExtractBlocksFromSlab(slab, class_index, target_count, actual_count, arena_index);
-                if (!result && arena.partial_slabs_[class_index] == slab) break;
+                if (!slab)
+                    break;
+                result = ExtractBlocksFromSlab(slab, class_index, target_count, actual_count,
+                                               arena_index);
+                if (!result && arena.partial_slabs_[class_index] == slab)
+                    break;
             }
             if (!result) {
                 Slab* new_slab = AllocateNewSlab(class_index, arena_index);
                 if (new_slab) {
                     PushSlab(arena.partial_slabs_[class_index], new_slab);
-                    result = ExtractBlocksFromSlab(new_slab, class_index, target_count, actual_count, arena_index);
+                    result = ExtractBlocksFromSlab(new_slab, class_index, target_count,
+                                                   actual_count, arena_index);
                 }
             }
         }
@@ -809,7 +817,10 @@ void GlobalHeap::DeallocateBlock(Slab* slab, void* ptr) {
 // unnecessary because the class is known.
 // ---------------------------------------------------------------------------
 void GlobalHeap::SplitListByArena(FreeBlock* head, FreeBlock** heads, FreeBlock** tails) {
-    for (uint32_t i = 0; i < NUM_ARENAS; ++i) { heads[i] = nullptr; tails[i] = nullptr; }
+    for (uint32_t i = 0; i < NUM_ARENAS; ++i) {
+        heads[i] = nullptr;
+        tails[i] = nullptr;
+    }
     while (head) {
         // A link that cannot be read ends the list here: nothing behind it
         // is reachable. A block whose header cannot be trusted is dropped on
@@ -839,14 +850,16 @@ void GlobalHeap::SplitListByArena(FreeBlock* head, FreeBlock** heads, FreeBlock*
 }
 
 void GlobalHeap::DeferBinToPending(std::size_t class_index, FreeBlock* head) {
-    if (!head) return;
+    if (!head)
+        return;
     FreeBlock* heads[NUM_ARENAS];
     FreeBlock* tails[NUM_ARENAS];
     SplitListByArena(head, heads, tails);
 
     for (uint32_t i = 0; i < NUM_ARENAS; ++i) {
         FreeBlock* list = heads[i];
-        if (!list) continue;
+        if (!list)
+            continue;
         FreeBlock* tail = tails[i];
         // Lock-free MPSC hand-off (same protocol as the contended path of
         // DeallocateBatch; established by the TSan soak evidence).
@@ -854,22 +867,23 @@ void GlobalHeap::DeferBinToPending(std::size_t class_index, FreeBlock* head) {
         FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
         do {
             tail->next = old_head;
-        } while (!pl.head.compare_exchange_weak(old_head, list,
-                                                std::memory_order_release,
+        } while (!pl.head.compare_exchange_weak(old_head, list, std::memory_order_release,
                                                 std::memory_order_relaxed));
         stats::CountPendingPush();
     }
 }
 
 void GlobalHeap::DeallocateBatchClass(std::size_t class_index, FreeBlock* head) {
-    if (!head) return;
+    if (!head)
+        return;
     FreeBlock* heads[NUM_ARENAS];
     FreeBlock* tails[NUM_ARENAS];
     SplitListByArena(head, heads, tails);
 
     for (uint32_t i = 0; i < NUM_ARENAS; ++i) {
         FreeBlock* list = heads[i];
-        if (!list) continue;
+        if (!list)
+            continue;
         Arena& arena = arenas_[i];
 
         if (arena.class_locks_[class_index].test_and_set(std::memory_order_acquire)) {
@@ -879,8 +893,7 @@ void GlobalHeap::DeallocateBatchClass(std::size_t class_index, FreeBlock* head) 
             FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
             do {
                 tail->next = old_head;
-            } while (!pl.head.compare_exchange_weak(old_head, list,
-                                                    std::memory_order_release,
+            } while (!pl.head.compare_exchange_weak(old_head, list, std::memory_order_release,
                                                     std::memory_order_relaxed));
             stats::CountPendingPush();
         } else {
@@ -897,20 +910,19 @@ void GlobalHeap::DeallocateBatchClass(std::size_t class_index, FreeBlock* head) 
 // metadata. Routing tables are stack-resident (NUM_ARENAS * 2 pointers)
 // plus a per-arena 512-entry bucket pass without heap allocation.
 // ---------------------------------------------------------------------------
-void GlobalHeap::ProcessBatchLocked(uint32_t arena_index, std::size_t class_index, FreeBlock* list) {
+void GlobalHeap::ProcessBatchLocked(uint32_t arena_index, std::size_t class_index,
+                                    FreeBlock* list) {
     Arena& arena = arenas_[arena_index];
     FreeBlock* curr = list;
     while (curr) {
         // A link that cannot be read ends the list here: nothing behind it
         // is reachable. A block whose header cannot be trusted is dropped on
         // its own; the blocks behind it are not implicated.
-        if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "ProcessBatchLocked",
-                                             class_index))) {
+        if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "ProcessBatchLocked", class_index))) {
             return;
         }
         FreeBlock* next = curr->next;
-        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessBatchLocked(next)",
-                                             class_index))) {
+        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessBatchLocked(next)", class_index))) {
             next = nullptr;
         }
         if (FAST_UNLIKELY(!BlockSlabUsable(curr, "ProcessBatchLocked(slab)"))) {
@@ -938,7 +950,8 @@ void GlobalHeap::ProcessBatchLocked(uint32_t arena_index, std::size_t class_inde
 }
 
 void GlobalHeap::DeallocateBatch(FreeBlock* head) {
-    if (!head) return;
+    if (!head)
+        return;
 
     // Phase 1: split into per-arena lists (stack tables, no allocation).
     std::array<FreeBlock*, NUM_ARENAS> arena_heads{};
@@ -971,7 +984,8 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
     // then push each class run to the pending queue or process directly
     // if the class lock is free.
     for (uint32_t i = 0; i < NUM_ARENAS; ++i) {
-        if (!arena_heads[i]) continue;
+        if (!arena_heads[i])
+            continue;
 
         std::array<FreeBlock*, NUM_SIZE_CLASSES> cls_heads{};
         std::array<FreeBlock*, NUM_SIZE_CLASSES> cls_tails{};
@@ -1014,11 +1028,12 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
             if (arena.class_locks_[class_index].test_and_set(std::memory_order_acquire)) {
                 // Contended: lock-free MPSC handoff (unchanged protocol).
                 FreeBlock* tail = cls_tails[class_index];
-                FreeBlock* old_head = arena.pending_returns_[class_index].head.load(std::memory_order_relaxed);
+                FreeBlock* old_head =
+                    arena.pending_returns_[class_index].head.load(std::memory_order_relaxed);
                 do {
                     tail->next = old_head;
                 } while (!arena.pending_returns_[class_index].head.compare_exchange_weak(
-                             old_head, list, std::memory_order_release, std::memory_order_relaxed));
+                    old_head, list, std::memory_order_release, std::memory_order_relaxed));
                 stats::CountPendingPush();
             } else {
                 ProcessBatchLocked(i, class_index, list);
@@ -1031,7 +1046,8 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
 void* GlobalHeap::AllocateLarge(std::size_t size) {
     std::size_t page_size = OSMemory::GetPageSize();
     std::size_t alloc_size = (size + page_size - 1) & ~(page_size - 1);
-    if (FAST_UNLIKELY(ShouldFailAllocationForTest())) return nullptr;
+    if (FAST_UNLIKELY(ShouldFailAllocationForTest()))
+        return nullptr;
     void* p = PageHeapAllocate(alloc_size);
     if (p) {
         stats::CountOsAlloc(alloc_size);
@@ -1096,17 +1112,18 @@ std::size_t GlobalHeap::AuditPointers(const void* lo, const void* hi) {
             const Slab* partial = arena.partial_slabs_[c];
             if (reinterpret_cast<std::uintptr_t>(partial) >= low &&
                 reinterpret_cast<std::uintptr_t>(partial) < high) {
-                std::fprintf(stderr,
-                             "[fastalloc-audit] arena %u class %zu partial_slabs head=%p -> IN RANGE\n",
-                             a, c, const_cast<Slab*>(partial));
+                std::fprintf(
+                    stderr,
+                    "[fastalloc-audit] arena %u class %zu partial_slabs head=%p -> IN RANGE\n", a,
+                    c, const_cast<Slab*>(partial));
                 ++hits;
             }
             const Slab* full = arena.full_slabs_[c];
             if (reinterpret_cast<std::uintptr_t>(full) >= low &&
                 reinterpret_cast<std::uintptr_t>(full) < high) {
-                std::fprintf(stderr,
-                             "[fastalloc-audit] arena %u class %zu full_slabs head=%p -> IN RANGE\n",
-                             a, c, const_cast<Slab*>(full));
+                std::fprintf(
+                    stderr, "[fastalloc-audit] arena %u class %zu full_slabs head=%p -> IN RANGE\n",
+                    a, c, const_cast<Slab*>(full));
                 ++hits;
             }
             const FreeBlock* pending =
@@ -1124,9 +1141,8 @@ std::size_t GlobalHeap::AuditPointers(const void* lo, const void* hi) {
         const PageNode* node = page_bins_[p].head;
         if (reinterpret_cast<std::uintptr_t>(node) >= low &&
             reinterpret_cast<std::uintptr_t>(node) < high) {
-            std::fprintf(stderr,
-                         "[fastalloc-audit] page bin %zu head=%p -> IN RANGE\n",
-                         p, static_cast<void*>(const_cast<PageNode*>(node)));
+            std::fprintf(stderr, "[fastalloc-audit] page bin %zu head=%p -> IN RANGE\n", p,
+                         static_cast<void*>(const_cast<PageNode*>(node)));
             ++hits;
         }
     }

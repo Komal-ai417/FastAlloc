@@ -40,7 +40,8 @@ struct FailureLog {
     std::vector<std::string> errors;
     void Fail(const std::string& msg) {
         std::lock_guard<std::mutex> lock(m);
-        if (errors.size() < 32) errors.push_back(msg);
+        if (errors.size() < 32)
+            errors.push_back(msg);
     }
 };
 } // namespace
@@ -59,11 +60,13 @@ TEST(ConcurrencyTest, CrossThreadFreeSinglePair) {
             // Mixed sizes to touch many classes and slab configurations.
             std::size_t s = 1 + (static_cast<std::size_t>(i * 131) % 8176);
             void* p = fast_malloc(s);
-            if (p) std::memset(p, 0x5C, s <= 32 ? s : 32);
+            if (p)
+                std::memset(p, 0x5C, s <= 32 ? s : 32);
             {
                 std::lock_guard<std::mutex> lock(m);
                 channel.push_back(p);
-                if ((i % 512) == 0) cv.notify_one();
+                if ((i % 512) == 0)
+                    cv.notify_one();
             }
         }
         {
@@ -82,7 +85,10 @@ TEST(ConcurrencyTest, CrossThreadFreeSinglePair) {
 
     // Free everything the other thread allocated (cross-thread path).
     for (void* p : channel) {
-        if (p) { fast_free(p); ++freed; }
+        if (p) {
+            fast_free(p);
+            ++freed;
+        }
     }
     EXPECT_EQ(freed, static_cast<std::size_t>(kBlocks));
 }
@@ -106,7 +112,10 @@ TEST(ConcurrencyTest, CrossThreadFreeProducerConsumer) {
         for (int i = 0; i < kItemsPerProducer; ++i) {
             std::size_t s = 1 + rng() % 8176;
             void* p = fast_malloc(s);
-            if (!p) { failures.Fail("producer OOM"); continue; }
+            if (!p) {
+                failures.Fail("producer OOM");
+                continue;
+            }
             std::memset(p, 0x5C, std::min<std::size_t>(s, 32));
             {
                 std::lock_guard<std::mutex> lock(qm);
@@ -122,7 +131,8 @@ TEST(ConcurrencyTest, CrossThreadFreeProducerConsumer) {
             {
                 std::unique_lock<std::mutex> lock(qm);
                 cv.wait(lock, [&] { return !queue.empty() || producers_done; });
-                if (queue.empty() && producers_done) return;
+                if (queue.empty() && producers_done)
+                    return;
                 if (!queue.empty()) {
                     p = queue.back();
                     queue.pop_back();
@@ -136,17 +146,21 @@ TEST(ConcurrencyTest, CrossThreadFreeProducerConsumer) {
     };
 
     std::vector<std::thread> threads;
-    for (int i = 0; i < kProducers; ++i) threads.emplace_back(producer, i);
+    for (int i = 0; i < kProducers; ++i)
+        threads.emplace_back(producer, i);
     std::vector<std::thread> consumers;
-    for (int i = 0; i < kConsumers; ++i) consumers.emplace_back(consumer);
+    for (int i = 0; i < kConsumers; ++i)
+        consumers.emplace_back(consumer);
 
-    for (auto& t : threads) t.join();
+    for (auto& t : threads)
+        t.join();
     {
         std::lock_guard<std::mutex> lock(qm);
         producers_done = true;
     }
     cv.notify_all();
-    for (auto& t : consumers) t.join();
+    for (auto& t : consumers)
+        t.join();
 
     EXPECT_TRUE(failures.errors.empty()) << failures.errors.front();
     EXPECT_EQ(freed_count.load(), kProducers * kItemsPerProducer);
@@ -169,7 +183,8 @@ TEST(ConcurrencyTest, ThreadExitFlushesCaches) {
             for (int i = 0; i < 20000; ++i) {
                 std::size_t s = 1 + (static_cast<std::size_t>(i * 7) % 8176);
                 void* p = fast_malloc(s);
-                if (p) std::memset(p, 0x11, std::min<std::size_t>(s, 16));
+                if (p)
+                    std::memset(p, 0x11, std::min<std::size_t>(s, 16));
                 // Deliberately never freed: exercise the destructor flush.
             }
         });
@@ -214,7 +229,10 @@ TEST(ConcurrencyTest, HighContentionChurn) {
             if (op < 55 || live.empty()) {
                 std::size_t s = 1 + rng() % 2048;
                 void* p = fast_malloc(s);
-                if (!p) { failures.Fail("OOM under churn"); continue; }
+                if (!p) {
+                    failures.Fail("OOM under churn");
+                    continue;
+                }
                 std::memset(p, 0x22, std::min<std::size_t>(s, 16));
                 live.push_back(p);
             } else {
@@ -224,12 +242,15 @@ TEST(ConcurrencyTest, HighContentionChurn) {
                 live.pop_back();
             }
         }
-        for (void* p : live) fast_free(p);
+        for (void* p : live)
+            fast_free(p);
     };
 
     std::vector<std::thread> threads;
-    for (int i = 0; i < n_threads; ++i) threads.emplace_back(worker, i);
-    for (auto& t : threads) t.join();
+    for (int i = 0; i < n_threads; ++i)
+        threads.emplace_back(worker, i);
+    for (auto& t : threads)
+        t.join();
 
     EXPECT_TRUE(failures.errors.empty()) << failures.errors.front();
 }
@@ -246,7 +267,10 @@ TEST(ConcurrencyTest, CrossThreadRealloc) {
         for (int i = 0; i < kBlocks; ++i) {
             std::size_t s = 1 + static_cast<std::size_t>(i * 17) % 4096;
             void* p = fast_malloc(s);
-            if (!p) { failures.Fail("producer OOM"); continue; }
+            if (!p) {
+                failures.Fail("producer OOM");
+                continue;
+            }
             std::memset(p, 0x3C, std::min<std::size_t>(s, 32));
             blocks.push_back(p);
         }
@@ -256,13 +280,17 @@ TEST(ConcurrencyTest, CrossThreadRealloc) {
     std::thread consumer([&] {
         for (void*& p : blocks) {
             void* q = fast_realloc(p, 8192);
-            if (!q) { failures.Fail("realloc failed"); continue; }
+            if (!q) {
+                failures.Fail("realloc failed");
+                continue;
+            }
             p = q;
         }
     });
     consumer.join();
 
-    for (void* p : blocks) fast_free(p);
+    for (void* p : blocks)
+        fast_free(p);
     EXPECT_TRUE(failures.errors.empty());
 }
 
@@ -282,12 +310,15 @@ TEST(ConcurrencyTest, ReallocOfSplitMappingWhileOthersAllocate) {
     const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     {
         unsigned char* probe = static_cast<unsigned char*>(fast_malloc(4 * page));
-        const bool can_split = probe != nullptr &&
+        const bool can_split =
+            probe != nullptr &&
             mprotect(reinterpret_cast<unsigned char*>(
                          (reinterpret_cast<std::uintptr_t>(probe) + 2 * page) & ~(page - 1)),
                      page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-        if (probe) fast_free(probe);
-        if (!can_split) GTEST_SKIP() << "mprotect cannot change a single page here";
+        if (probe)
+            fast_free(probe);
+        if (!can_split)
+            GTEST_SKIP() << "mprotect cannot change a single page here";
     }
     const std::size_t pages = 600;
     const std::size_t split = (pages / 2) * page;
@@ -325,8 +356,8 @@ TEST(ConcurrencyTest, ReallocOfSplitMappingWhileOthersAllocate) {
     // mprotect needs a page-aligned address; the block itself starts 16
     // bytes after one (its header comes first).
     const auto split_page = [page, split](unsigned char* block) {
-        return reinterpret_cast<unsigned char*>(
-            (reinterpret_cast<std::uintptr_t>(block) + split) & ~(page - 1));
+        return reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(block) + split) &
+                                                ~(page - 1));
     };
     // Every round asks for more than the round before, so that no span
     // released earlier can serve the request: each block is a new mapping.
@@ -363,7 +394,8 @@ TEST(ConcurrencyTest, ReallocOfSplitMappingWhileOthersAllocate) {
     }
 
     stop.store(true, std::memory_order_relaxed);
-    for (std::thread& th : others) th.join();
+    for (std::thread& th : others)
+        th.join();
 
     EXPECT_TRUE(failures.errors.empty())
         << (failures.errors.empty() ? std::string() : failures.errors.front());
@@ -381,13 +413,15 @@ TEST(ConcurrencyTest, PendingQueuePushesAreCounted) {
     std::thread producer([&] {
         for (int i = 0; i < 4000; ++i) {
             void* p = fast_malloc(64);
-            if (p) blocks.push_back(p);
+            if (p)
+                blocks.push_back(p);
         }
     });
     producer.join();
 
     std::thread consumer([&] {
-        for (void* p : blocks) fast_free(p);
+        for (void* p : blocks)
+            fast_free(p);
     });
     consumer.join();
 
@@ -439,7 +473,8 @@ TEST(ConcurrencyTest, ThreadLifecycleStorm) {
             }
         });
     }
-    for (std::thread& th : threads) th.join();
+    for (std::thread& th : threads)
+        th.join();
 
     EXPECT_EQ(null_allocs.load(), 0);
     EXPECT_TRUE(failures.errors.empty())
@@ -468,7 +503,8 @@ TEST(ConcurrencyTest, ContendedSameClassChurn) {
         threads.emplace_back([&failures, &go, t] {
             constexpr int kBlocksPerThread = 5000;
             constexpr std::size_t kSize = 48;
-            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
             std::vector<void*> live;
             live.reserve(kBlocksPerThread);
             for (int i = 0; i < kBlocksPerThread; ++i) {
@@ -491,7 +527,8 @@ TEST(ConcurrencyTest, ContendedSameClassChurn) {
         });
     }
     go.store(true, std::memory_order_release);
-    for (std::thread& th : threads) th.join();
+    for (std::thread& th : threads)
+        th.join();
 
     EXPECT_TRUE(failures.errors.empty())
         << (failures.errors.empty() ? std::string() : failures.errors.front());
@@ -524,7 +561,9 @@ TEST(ConcurrencyTest, MixedSizeContendedChurn) {
         std::vector<void*> slots(kSlots, nullptr);
         std::vector<std::size_t> sizes(kSlots, 0);
         const std::uint64_t thread_tag = static_cast<std::uint64_t>(t) << 32;
-        auto expected_tag = [&](std::size_t i) { return thread_tag | static_cast<std::uint64_t>(i); };
+        auto expected_tag = [&](std::size_t i) {
+            return thread_tag | static_cast<std::uint64_t>(i);
+        };
         auto read_tag = [](void* p) {
             std::uint64_t tag = 0;
             std::memcpy(&tag, p, sizeof(tag));
@@ -532,10 +571,11 @@ TEST(ConcurrencyTest, MixedSizeContendedChurn) {
         };
         auto check_and_free = [&](std::size_t i) {
             void* p = slots[i];
-            if (!p) return;
+            if (!p)
+                return;
             if (read_tag(p) != expected_tag(i)) {
                 failures.Fail("a live block was handed out twice or changed");
-                slots[i] = nullptr;   // the pointer is not trusted any more
+                slots[i] = nullptr; // the pointer is not trusted any more
                 return;
             }
             fast_free_sized(p, sizes[i]);
@@ -552,16 +592,19 @@ TEST(ConcurrencyTest, MixedSizeContendedChurn) {
                 continue;
             }
             const std::uint64_t tag = expected_tag(i);
-            std::memcpy(p, &tag, sizeof(tag));   // the size is at least 16
+            std::memcpy(p, &tag, sizeof(tag)); // the size is at least 16
             slots[i] = p;
             sizes[i] = size;
         }
-        for (std::size_t i = 0; i < kSlots; ++i) check_and_free(i);
+        for (std::size_t i = 0; i < kSlots; ++i)
+            check_and_free(i);
     };
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) threads.emplace_back(worker, t);
-    for (std::thread& th : threads) th.join();
+    for (int t = 0; t < kThreads; ++t)
+        threads.emplace_back(worker, t);
+    for (std::thread& th : threads)
+        th.join();
 
     EXPECT_EQ(ooms.load(), 0);
     EXPECT_TRUE(failures.errors.empty())
@@ -578,7 +621,8 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
 
     auto worker = [&](int t) {
         auto fill = [t](unsigned char* p, std::size_t from, std::size_t to) {
-            for (std::size_t i = from; i < to; ++i) p[i] = static_cast<unsigned char>((t + i) & 0xFF);
+            for (std::size_t i = from; i < to; ++i)
+                p[i] = static_cast<unsigned char>((t + i) & 0xFF);
         };
         unsigned char* p = static_cast<unsigned char*>(fast_malloc(16));
         if (!p) {
@@ -589,7 +633,8 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
         fill(p, 0, current);
         for (int step = 0; step < 64 && current < kCap; ++step) {
             std::size_t next = current + (current >> 1) + 16;
-            if (next > kCap) next = kCap;
+            if (next > kCap)
+                next = kCap;
             unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, next));
             if (!q) {
                 failures.Fail("a realloc in a chain failed");
@@ -622,8 +667,10 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
     };
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < 4; ++t) threads.emplace_back(worker, t);
-    for (std::thread& th : threads) th.join();
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back(worker, t);
+    for (std::thread& th : threads)
+        th.join();
 
     EXPECT_TRUE(failures.errors.empty())
         << (failures.errors.empty() ? std::string() : failures.errors.front());

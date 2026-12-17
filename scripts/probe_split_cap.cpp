@@ -19,13 +19,14 @@
 namespace FastAlloc {
 std::size_t FastAllocTestPageCacheBytes();
 std::size_t FastAllocTestPurgePageCache();
-}
+} // namespace FastAlloc
 
 using namespace FastAlloc;
 
 int main(int argc, char** argv) {
     const char* val = argc > 1 ? argv[1] : nullptr;
-    if (val) setenv("FASTALLOC_PAGE_CACHE_MB", val, 1);
+    if (val)
+        setenv("FASTALLOC_PAGE_CACHE_MB", val, 1);
     const std::size_t limit_mb = val ? std::strtoull(val, nullptr, 10) : 64;
     const std::size_t limit = limit_mb * 1024 * 1024;
     int failures = 0;
@@ -34,9 +35,13 @@ int main(int argc, char** argv) {
     void* spans[8];
     for (int i = 0; i < 8; ++i) {
         spans[i] = fast_malloc(2 * 1024 * 1024 - 64);
-        if (!spans[i]) { std::printf("SETUP-FAIL: cannot allocate a 2 MB block\n"); return 1; }
+        if (!spans[i]) {
+            std::printf("SETUP-FAIL: cannot allocate a 2 MB block\n");
+            return 1;
+        }
     }
-    for (int i = 0; i < 8; ++i) fast_free(spans[i]);
+    for (int i = 0; i < 8; ++i)
+        fast_free(spans[i]);
     const std::size_t parked = FastAllocTestPageCacheBytes();
     std::printf("parked after 2MB frees: %zu (limit %zu)\n", parked, limit);
     if (parked > limit) {
@@ -49,12 +54,15 @@ int main(int argc, char** argv) {
     int n = 0;
     for (int i = 0; i < 4096; ++i) {
         small[n] = fast_malloc(60000);
-        if (!small[n]) { std::printf("SETUP-FAIL: cannot allocate 60000 bytes\n"); return 1; }
+        if (!small[n]) {
+            std::printf("SETUP-FAIL: cannot allocate 60000 bytes\n");
+            return 1;
+        }
         ++n;
         const std::size_t cur = FastAllocTestPageCacheBytes();
         if (cur > limit) {
-            std::printf("FAIL: %zu bytes parked after %d splits, above the limit of %zu\n",
-                        cur, n, limit);
+            std::printf("FAIL: %zu bytes parked after %d splits, above the limit of %zu\n", cur, n,
+                        limit);
             ++failures;
             break;
         }
@@ -62,7 +70,8 @@ int main(int argc, char** argv) {
     const std::size_t after = FastAllocTestPageCacheBytes();
     std::printf("after %d 64KB allocs: parked=%zu\n", n, after);
 
-    for (int i = 0; i < n; ++i) fast_free(small[i]);
+    for (int i = 0; i < n; ++i)
+        fast_free(small[i]);
     FastAllocTestPurgePageCache();
     const std::size_t final = FastAllocTestPageCacheBytes();
     std::printf("parked after purge: %zu\n", final);

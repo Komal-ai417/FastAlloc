@@ -51,14 +51,18 @@ TEST(LargeAllocTest, CacheServesMultipleSizes) {
         ASSERT_NE(p, nullptr);
         first.push_back(p);
     }
-    for (void* p : first) fast_free(p);
+    for (void* p : first)
+        fast_free(p);
 
     std::size_t reused = 0;
     for (std::size_t i = 0; i < n; ++i) {
         void* p = fast_malloc(sizes[i]);
         ASSERT_NE(p, nullptr);
         for (void* q : first) {
-            if (q == p) { ++reused; break; }
+            if (q == p) {
+                ++reused;
+                break;
+            }
         }
         fast_free(p);
     }
@@ -78,7 +82,8 @@ TEST(LargeAllocTest, ReallocGrowWithinPageSlackKeepsPointer) {
     unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, base + 16));
     ASSERT_NE(q, nullptr);
     EXPECT_EQ(q, p) << "realloc moved the block despite page slack";
-    for (std::size_t i = 0; i < base; i += 64) EXPECT_EQ(q[i], 0x66);
+    for (std::size_t i = 0; i < base; i += 64)
+        EXPECT_EQ(q[i], 0x66);
     fast_free(q);
 }
 
@@ -97,8 +102,7 @@ TEST(LargeAllocTest, ReallocGrowAcrossPagesPreservesData) {
     unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, new_size));
     ASSERT_NE(q, nullptr);
     for (std::size_t i = 0; i < old_size; ++i) {
-        ASSERT_EQ(q[i], static_cast<unsigned char>((i * 7 + 3) & 0xFF))
-            << "data lost at " << i;
+        ASSERT_EQ(q[i], static_cast<unsigned char>((i * 7 + 3) & 0xFF)) << "data lost at " << i;
     }
     // New region writable.
     std::memset(q + old_size, 0x99, new_size - old_size);
@@ -111,7 +115,8 @@ TEST(LargeAllocTest, ReallocShrinkReleasesPagesInPlace) {
     const std::size_t big = 512 * 1024;
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(big));
     ASSERT_NE(p, nullptr);
-    for (std::size_t i = 0; i < big; i += 3) p[i] = 0x42;
+    for (std::size_t i = 0; i < big; i += 3)
+        p[i] = 0x42;
 
     unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, 64 * 1024));
     ASSERT_NE(q, nullptr);
@@ -130,7 +135,8 @@ TEST(LargeAllocTest, ReallocToImpossibleSizesReturnsNull) {
     // A genuine large block (1 MiB) first.
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(1 << 20));
     ASSERT_NE(p, nullptr);
-    for (std::size_t i = 0; i < (1u << 20); i += 7) p[i] = 0x5A;
+    for (std::size_t i = 0; i < (1u << 20); i += 7)
+        p[i] = 0x5A;
 
     // Sweep the wrap window of PageRoundUp(new_size + 16):
     //   new_size + 16 wraps          for new_size in [SIZE_MAX-15,   SIZE_MAX]
@@ -142,7 +148,10 @@ TEST(LargeAllocTest, ReallocToImpossibleSizesReturnsNull) {
         errno = 0;
         void* r = fast_realloc(p, impossible);
         EXPECT_EQ(r, nullptr) << "d=" << d << ": impossible size returned success";
-        if (r != nullptr) { fast_free(r); FAIL() << "stopped at d=" << d; }
+        if (r != nullptr) {
+            fast_free(r);
+            FAIL() << "stopped at d=" << d;
+        }
     }
     // The original block must still be intact and valid after the failures.
     for (std::size_t i = 0; i < (1u << 20); i += 7) {
@@ -181,7 +190,8 @@ TEST(LargeAllocTest, HugeAllocation) {
     // 64MB allocation: touch first and last byte to prove full mapping.
     const std::size_t sz = 64ull * 1024 * 1024;
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(sz));
-    if (!p) GTEST_SKIP() << "64MB allocation unavailable in this environment";
+    if (!p)
+        GTEST_SKIP() << "64MB allocation unavailable in this environment";
     p[0] = 1;
     p[sz / 2] = 2;
     p[sz - 1] = 3;
@@ -224,7 +234,8 @@ TEST(LargeAllocTest, LargeAllocsAreDistinct) {
         ASSERT_EQ(p[0], static_cast<unsigned char>(i));
         ASSERT_EQ(p[1024 * 1024 - 1], static_cast<unsigned char>(i));
     }
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
 }
 
 TEST(LargeAllocTest, PageCacheRecyclesSpansAcrossThreads) {
@@ -238,7 +249,8 @@ TEST(LargeAllocTest, PageCacheRecyclesSpansAcrossThreads) {
     void* from_worker = nullptr;
     std::thread worker([&from_worker] {
         void* p = fast_malloc(256 * 1024);
-        if (!p) return;
+        if (!p)
+            return;
         std::memset(p, 0x33, 256 * 1024);
         fast_free(p);
         from_worker = p;
@@ -278,7 +290,8 @@ TEST(LargeAllocTest, LargeStatsMove) {
     EXPECT_EQ(mid.large_allocs, before.large_allocs + 4);
     EXPECT_EQ(mid.large_frees, before.large_frees);
 
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
     const FastAllocStats after = fast_alloc_stats();
     EXPECT_EQ(after.large_allocs, before.large_allocs + 4);
     EXPECT_EQ(after.large_frees, before.large_frees + 4);

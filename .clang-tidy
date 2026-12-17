@@ -1,0 +1,62 @@
+---
+# Static-analysis gate for src/ (CI's static-analysis job runs clang-tidy
+# with the compile database CMakeLists.txt exports).
+#
+# WarningsAsErrors '*' — everything enabled is a hard gate; the tree must be
+# clean, not merely tolerated. Excluded checks below are architectural
+# decisions of this allocator, documented next to the code they describe:
+#
+#  - bugprone-easily-swappable-parameters
+#      The public API mirrors the C allocator contract (size_t sizes and
+#      counts by design); cross-argument semantics are guarded by the
+#      differential fuzzer against the C library allocator, not by
+#      type-system noise.
+#  - bugprone-exception-escape
+#      The allocator's failure contract is nullptr + errno, never a throw;
+#      the fatal debug paths abort on purpose.
+#  - bugprone-signed-bitwise
+#      Flag/set math on uintptr_t (the stamp/rounding arithmetic layer).
+#  - bugprone-implicit-widening-of-multiplication-result
+#      Diagnostics formatting paths only (fprintf widths); allocation
+#      sizing is size_t end-to-end with checked overflow.
+#  - cppcoreguidelines-macro-usage
+#      fast_alloc_config.h is the platform/instrumentation layer by design
+#      (FAST_LIKELY/FAST_UNLIKELY/FAST_CPU_PAUSE cannot be constexpr
+#      templates portably across GCC/Clang/MSVC).
+#  - cppcoreguidelines-avoid-non-const-global-variables
+#      The statistics counters, singletons and TLS indirection are atomic
+#      state by design; an allocator cannot be a pure value-type program.
+#  - cppcoreguidelines-pro-bounds-* (array-to-pointer-decay,
+#    constant-array-index, avoid-unchecked-container-access,
+#    pointer-arithmetic)
+#      Slab/block/span layout is byte-level by design (USER_OFFSET headers,
+#      the over-aligned stash, page-rounding math, cache-line padding).
+#  - cppcoreguidelines-pro-type-reinterpret-cast / -const-cast
+#      Headers-before-user-pointer and diagnostic-only casts.
+#  - cppcoreguidelines-pro-type-vararg / performance-no-int-to-ptr
+#      fprintf/snprintf are the deliberate exception-free diagnostics;
+#      pointer-tag sentinels round-trip through integers by design.
+#  - cppcoreguidelines-avoid-magic-numbers
+#      Page sizes, cache-line widths, stamp constants and probe windows are
+#      specified in place with units.
+#  - cppcoreguidelines-owning-memory / -no-malloc
+#      An allocator's bootstrap uses placement-new on static storage and the
+#      registry deliberately uses the C-library heap (re-entrancy safety).
+#  - cppcoreguidelines-avoid-do-while
+#      CAS retry loops on atomics.
+#  - cppcoreguidelines/modernize avoid-c-arrays / macro-to-enum
+#      Bootstrap storage (kept-header page table, span-pool chunks, cache
+#      pool slots) is C-array statics by design: zero-initialized static
+#      storage, placement-new and no constructors. The platform macros of
+#      fast_alloc_config.h are the instrumentation layer.
+#  - modernize-use-trailing-return-type / -use-auto / -avoid-c-style-cast
+#      Project style: leading return types, explicit pointer types, and
+#      MSVC-portable casts.
+#  - modernize-avoid-variadic-functions
+#      LogEvent's printf-style channel is the deliberate exception-free
+#      diagnostics contract (same reasoning as the vararg exclusion above).
+Checks: 'performance-*,bugprone-*,modernize-*,cppcoreguidelines-*,-bugprone-easily-swappable-parameters,-bugprone-exception-escape,-bugprone-signed-bitwise,-bugprone-implicit-widening-of-multiplication-result,-cppcoreguidelines-macro-usage,-cppcoreguidelines-avoid-non-const-global-variables,-cppcoreguidelines-pro-bounds-*,-cppcoreguidelines-pro-type-reinterpret-cast,-cppcoreguidelines-pro-type-const-cast,-cppcoreguidelines-pro-type-vararg,-cppcoreguidelines-avoid-magic-numbers,-cppcoreguidelines-owning-memory,-cppcoreguidelines-no-malloc,-cppcoreguidelines-avoid-do-while,-cppcoreguidelines-avoid-c-arrays,-cppcoreguidelines-macro-to-enum,-modernize-avoid-c-arrays,-modernize-macro-to-enum,-modernize-use-trailing-return-type,-modernize-use-auto,-modernize-avoid-c-style-cast,-modernize-avoid-variadic-functions,-performance-no-int-to-ptr'
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'src/.*'
+FormatStyle: file
+...

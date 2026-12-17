@@ -55,7 +55,8 @@ size_t GetCurrentRSS() {
     FILE* f = fopen("/proc/self/statm", "r");
     if (f) {
         long total_pages;
-        if (fscanf(f, "%ld %ld", &total_pages, &rss) != 2) rss = 0;
+        if (fscanf(f, "%ld %ld", &total_pages, &rss) != 2)
+            rss = 0;
         fclose(f);
     }
     return (size_t)rss * (size_t)sysconf(_SC_PAGESIZE);
@@ -89,7 +90,10 @@ private:
         // The run can end while the sampler sleeps: one sample after it.
         Note(GetCurrentRSS());
     }
-    void Note(size_t value) { if (value > peak_) peak_ = value; }
+    void Note(size_t value) {
+        if (value > peak_)
+            peak_ = value;
+    }
 
     std::atomic<bool> stop_{false};
     size_t peak_ = 0;
@@ -110,8 +114,10 @@ void MemoryStress(bool use_fast, size_t num_allocs, size_t block_size) {
         }
     }
     for (void* ptr : ptrs) {
-        if (use_fast) fast_free(ptr);
-        else std::free(ptr);
+        if (use_fast)
+            fast_free(ptr);
+        else
+            std::free(ptr);
     }
 }
 
@@ -131,7 +137,8 @@ RunResult RunOne(bool use_fast, size_t num_threads, size_t allocs_per_thread, si
     for (size_t i = 0; i < num_threads; ++i) {
         threads.emplace_back(MemoryStress, use_fast, allocs_per_thread, block_size);
     }
-    for (auto& t : threads) t.join();
+    for (auto& t : threads)
+        t.join();
 
     auto end = std::chrono::high_resolution_clock::now();
     const size_t peak = sampler.Stop();
@@ -152,20 +159,30 @@ static void PrintUsage(const char* program) {
 int main(int argc, char** argv) {
     bool run_std = true, run_fast = true;
     size_t num_threads = std::thread::hardware_concurrency();
-    if (num_threads == 0) num_threads = 8;
-    if (num_threads > 16) num_threads = 16;
+    if (num_threads == 0)
+        num_threads = 8;
+    if (num_threads > 16)
+        num_threads = 16;
     size_t allocs_per_thread = 10000;
     size_t block_size = 512;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         const bool has_value = i + 1 < argc;
-        if (arg == "--std") run_fast = false;
-        else if (arg == "--fast") run_std = false;
-        else if (arg == "--threads" && has_value) num_threads = std::stoul(argv[++i]);
-        else if (arg == "--allocs" && has_value) allocs_per_thread = std::stoul(argv[++i]);
-        else if (arg == "--size" && has_value) block_size = std::stoul(argv[++i]);
-        else { PrintUsage(argv[0]); return 2; }
+        if (arg == "--std")
+            run_fast = false;
+        else if (arg == "--fast")
+            run_std = false;
+        else if (arg == "--threads" && has_value)
+            num_threads = std::stoul(argv[++i]);
+        else if (arg == "--allocs" && has_value)
+            allocs_per_thread = std::stoul(argv[++i]);
+        else if (arg == "--size" && has_value)
+            block_size = std::stoul(argv[++i]);
+        else {
+            PrintUsage(argv[0]);
+            return 2;
+        }
     }
     if (num_threads == 0 || allocs_per_thread == 0 || block_size == 0) {
         std::cout << "threads, allocs and size must be at least 1" << std::endl;
@@ -173,12 +190,11 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "FastAlloc memory stress"
-              << " (threads=" << num_threads
-              << ", allocs/thread=" << allocs_per_thread
-              << ", block=" << block_size << "B, total="
-              << (num_threads * allocs_per_thread * block_size) / (1024 * 1024) << "MB; "
-              << "peak RSS sampled every 1 ms during the run)"
-              << std::endl;
+              << " (threads=" << num_threads << ", allocs/thread=" << allocs_per_thread
+              << ", block=" << block_size
+              << "B, total=" << (num_threads * allocs_per_thread * block_size) / (1024 * 1024)
+              << "MB; "
+              << "peak RSS sampled every 1 ms during the run)" << std::endl;
 
     RunResult std_res{}, fast_res{};
     bool have_std = false, have_fast = false;
@@ -191,7 +207,8 @@ int main(int argc, char** argv) {
 #if defined(__GLIBC__) && defined(__linux__)
         // The blocks are freed; the C library may still hold them in its
         // arenas, where they would count towards the FastAlloc run.
-        if (run_fast) malloc_trim(0);
+        if (run_fast)
+            malloc_trim(0);
 #endif
     }
 
@@ -218,7 +235,8 @@ int main(int argc, char** argv) {
     if (have_std) {
         std::cout << std::setw(22) << "time (s):" << std::fixed << std::setprecision(3)
                   << std::setw(12) << std_res.seconds;
-    } else std::cout << std::setw(34) << " ";
+    } else
+        std::cout << std::setw(34) << " ";
     if (have_fast) {
         std::cout << std::setw(12) << std::fixed << std::setprecision(3) << fast_res.seconds;
     }
@@ -226,7 +244,8 @@ int main(int argc, char** argv) {
 
     if (have_std) {
         std::cout << std::setw(22) << "peak RSS (MB):" << std::setw(12) << std_res.rss_peak_mb;
-    } else std::cout << std::setw(34) << " ";
+    } else
+        std::cout << std::setw(34) << " ";
     if (have_fast) {
         std::cout << std::setw(12) << fast_res.rss_peak_mb;
     }

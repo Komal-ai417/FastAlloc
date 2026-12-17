@@ -60,8 +60,7 @@ TEST(AlignedTest, ReallocPreservesAlignment) {
 
     p = fast_realloc(p, 2000);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 256u, 0u)
-        << "realloc lost the over-alignment";
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 256u, 0u) << "realloc lost the over-alignment";
     for (int i = 0; i < 500; ++i) {
         ASSERT_EQ(static_cast<unsigned char*>(p)[i], 0x33);
     }
@@ -104,7 +103,8 @@ TEST(AlignedTest, ManyAlignedBlocks) {
         std::memset(p, 0x66, 128);
         ptrs.push_back(p);
     }
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
 }
 
 TEST(AlignedTest, MixedAlignedAndRegular) {
@@ -112,13 +112,20 @@ TEST(AlignedTest, MixedAlignedAndRegular) {
     void* b = fast_malloc(100);
     void* c = fast_aligned_alloc(64, 100);
     void* d = fast_malloc(100);
-    ASSERT_NE(a, nullptr); ASSERT_NE(b, nullptr);
-    ASSERT_NE(c, nullptr); ASSERT_NE(d, nullptr);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+    ASSERT_NE(d, nullptr);
 
-    std::memset(a, 1, 100); std::memset(b, 2, 100);
-    std::memset(c, 3, 100); std::memset(d, 4, 100);
+    std::memset(a, 1, 100);
+    std::memset(b, 2, 100);
+    std::memset(c, 3, 100);
+    std::memset(d, 4, 100);
 
-    fast_free(a); fast_free(b); fast_free(c); fast_free(d);
+    fast_free(a);
+    fast_free(b);
+    fast_free(c);
+    fast_free(d);
 
     // Allocator healthy.
     void* e = fast_malloc(100);
@@ -135,7 +142,8 @@ TEST(AlignedTest, ReallocGrowAcrossClassesPreservesAlignmentAndData) {
     unsigned char* p = static_cast<unsigned char*>(fast_aligned_alloc(kAlign, 64));
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % kAlign, 0u);
-    for (std::size_t i = 0; i < 64; ++i) p[i] = static_cast<unsigned char>(0x40 + i);
+    for (std::size_t i = 0; i < 64; ++i)
+        p[i] = static_cast<unsigned char>(0x40 + i);
 
     p = static_cast<unsigned char*>(fast_realloc(p, 1u << 20));
     ASSERT_NE(p, nullptr);

@@ -32,17 +32,17 @@
 
 namespace fuzzcore {
 
-using FastAlloc::fast_malloc;
-using FastAlloc::fast_free;
-using FastAlloc::fast_realloc;
-using FastAlloc::fast_calloc;
 using FastAlloc::fast_aligned_alloc;
+using FastAlloc::fast_calloc;
+using FastAlloc::fast_free;
 using FastAlloc::fast_free_sized;
+using FastAlloc::fast_malloc;
+using FastAlloc::fast_realloc;
 
 struct Rec {
     std::size_t size;
     std::size_t seed;
-    unsigned char fill;   // first-byte marker
+    unsigned char fill; // first-byte marker
 };
 
 // Shadow model: pointer -> record. Live allocations must be distinct and
@@ -53,38 +53,46 @@ public:
     std::size_t total_ops = 0;
 
     bool insert(void* p, std::size_t size, unsigned char marker) {
-        if (p == nullptr) return false;
-        if (live.count(p)) return false;         // aliasing: NEVER allowed
-        if (reinterpret_cast<std::uintptr_t>(p) & 15u) return false;  // alignment
-        Rec r; r.size = size; r.seed = total_ops; r.fill = marker;
+        if (p == nullptr)
+            return false;
+        if (live.count(p))
+            return false; // aliasing: NEVER allowed
+        if (reinterpret_cast<std::uintptr_t>(p) & 15u)
+            return false; // alignment
+        Rec r;
+        r.size = size;
+        r.seed = total_ops;
+        r.fill = marker;
         live[p] = r;
         return true;
     }
     bool erase(void* p) { return live.erase(p) > 0; }
     bool check_marker(void* p) const {
         auto it = live.find(p);
-        if (it == live.end()) return false;
+        if (it == live.end())
+            return false;
         // first user byte must still hold the marker we wrote
         return static_cast<const unsigned char*>(p)[0] == it->second.fill;
     }
     std::size_t bytes_live() const {
         std::size_t s = 0;
-        for (auto& kv : live) s += kv.second.size;
+        for (auto& kv : live)
+            s += kv.second.size;
         return s;
     }
 };
 
 struct Stats {
-    std::size_t allocs = 0, allocs_large = 0, aligned = 0, callocs = 0,
-                reallocs = 0, frees = 0, cross_frees = 0, churn = 0;
+    std::size_t allocs = 0, allocs_large = 0, aligned = 0, callocs = 0, reallocs = 0, frees = 0,
+                cross_frees = 0, churn = 0;
 };
 
 // Execute one byte-program against the LIVE allocator state (persistent).
 // `shadow` accumulates across calls (persistent fuzzing) unless cleared.
 // Returns false on INVARIANT VIOLATION (caller should abort the fuzzer).
-inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
-                       Stats& st, bool verbose = false) {
-    std::vector<void*> order;  // insertion order for FREE indexing
+inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow, Stats& st,
+                       bool verbose = false) {
+    std::vector<void*> order; // insertion order for FREE indexing
     order.reserve(64);
     for (std::size_t i = 0; i < size; ++i) {
         uint8_t b = data[i];
@@ -92,7 +100,7 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
         unsigned arg = b & 0x1F;
         shadow.total_ops++;
         switch (op) {
-        case 0: {  // ALLOC small
+        case 0: { // ALLOC small
             std::size_t sz = 1 + static_cast<std::size_t>(arg) * 67;
             void* p = fast_malloc(sz);
             if (p) {
@@ -107,13 +115,13 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             }
             break;
         }
-        case 1: {  // ALLOC large
+        case 1: { // ALLOC large
             std::size_t sz = 8177 + static_cast<std::size_t>(arg) * 16000;
             void* p = fast_malloc(sz);
             if (p) {
                 unsigned char m = static_cast<unsigned char>(0x80 | (arg & 0x7F));
                 static_cast<unsigned char*>(p)[0] = m;
-                static_cast<unsigned char*>(p)[sz - 1] = m;  // touch last byte
+                static_cast<unsigned char*>(p)[sz - 1] = m; // touch last byte
                 if (!shadow.insert(p, sz, m)) {
                     std::fprintf(stderr, "[FUZZ INVARIANT] alias/align @op%zu large\n", i);
                     return false;
@@ -123,7 +131,7 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             }
             break;
         }
-        case 2: {  // ALLOC_ALIGNED
+        case 2: { // ALLOC_ALIGNED
             std::size_t al = static_cast<std::size_t>(16) << (arg % 9);
             std::size_t sz = 1 + static_cast<std::size_t>(arg) * 97;
             void* p = fast_aligned_alloc(al, sz);
@@ -142,16 +150,18 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
                 st.aligned++;
             } else if (al >= 4096 && sz > 0) {
                 // valid alignment+size must not fail except under real OOM
-                st.aligned++;  // counted anyway; nullptr only under OOM
+                st.aligned++; // counted anyway; nullptr only under OOM
             }
             break;
         }
-        case 3: {  // FREE by index (arg into live window)
-            if (order.empty()) break;
+        case 3: { // FREE by index (arg into live window)
+            if (order.empty())
+                break;
             std::size_t idx = arg % order.size();
             void* p = order[idx];
             if (!shadow.check_marker(p)) {
-                std::fprintf(stderr, "[FUZZ INVARIANT] marker destroyed @op%zu (use-after-write?)\n", i);
+                std::fprintf(stderr,
+                             "[FUZZ INVARIANT] marker destroyed @op%zu (use-after-write?)\n", i);
                 return false;
             }
             if (!shadow.erase(p)) {
@@ -163,8 +173,9 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             st.frees++;
             break;
         }
-        case 4: {  // REALLOC index, mixed grow/shrink
-            if (order.empty()) break;
+        case 4: { // REALLOC index, mixed grow/shrink
+            if (order.empty())
+                break;
             std::size_t idx = arg % order.size();
             void* p = order[idx];
             std::size_t ns = 1 + static_cast<std::size_t>(arg) * 131;
@@ -172,7 +183,8 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             if (q == nullptr) {
                 // C11: realloc failure leaves p valid -> marker must survive
                 if (!shadow.check_marker(p)) {
-                    std::fprintf(stderr, "[FUZZ INVARIANT] realloc-fail disturbed block @op%zu\n", i);
+                    std::fprintf(stderr, "[FUZZ INVARIANT] realloc-fail disturbed block @op%zu\n",
+                                 i);
                     return false;
                 }
             } else {
@@ -181,10 +193,11 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
                     return false;
                 }
                 if (q != p && shadow.live.count(q)) {
-                    std::fprintf(stderr, "[FUZZ INVARIANT] realloc aliased a live block @op%zu\n", i);
+                    std::fprintf(stderr, "[FUZZ INVARIANT] realloc aliased a live block @op%zu\n",
+                                 i);
                     return false;
                 }
-                shadow.erase(p);   // p's record is superseded (moved, or same addr with new size)
+                shadow.erase(p); // p's record is superseded (moved, or same addr with new size)
                 unsigned char m = static_cast<unsigned char>(0x20 | (arg & 0x1F));
                 static_cast<unsigned char*>(q)[0] = m;
                 if (!shadow.insert(q, ns, m)) {
@@ -193,12 +206,15 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
                 }
                 // replace in order
                 for (std::size_t k = 0; k < order.size(); ++k)
-                    if (order[k] == p) { order[k] = q; break; }
+                    if (order[k] == p) {
+                        order[k] = q;
+                        break;
+                    }
             }
             st.reallocs++;
             break;
         }
-        case 5: {  // CALLOC
+        case 5: { // CALLOC
             std::size_t n = 1 + arg % 16;
             std::size_t sz = 1 + static_cast<std::size_t>(arg) * 53;
             void* p = fast_calloc(n, sz);
@@ -220,8 +236,9 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             }
             break;
         }
-        case 6: {  // CROSS_FREE via sized-free path (foreign routing)
-            if (order.empty()) break;
+        case 6: { // CROSS_FREE via sized-free path (foreign routing)
+            if (order.empty())
+                break;
             std::size_t idx = arg % order.size();
             void* p = order[idx];
             std::size_t sz = shadow.live.count(p) ? shadow.live[p].size : 0;
@@ -235,11 +252,14 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
             st.cross_frees++;
             break;
         }
-        default: {  // 7: CHURN pressure
+        default: { // 7: CHURN pressure
             for (unsigned k = 0; k <= arg % 8; ++k) {
                 std::size_t cs = 1 + static_cast<std::size_t>((arg * 31 + k * 17) % 8176);
                 void* t = fast_malloc(cs);
-                if (t) { static_cast<unsigned char*>(t)[0] = 0x7A; fast_free(t); }
+                if (t) {
+                    static_cast<unsigned char*>(t)[0] = 0x7A;
+                    fast_free(t);
+                }
             }
             st.churn++;
             break;
@@ -255,13 +275,14 @@ inline bool RunProgram(const uint8_t* data, std::size_t size, Shadow& shadow,
     }
     if (verbose)
         std::fprintf(stderr,
-                     "[fuzz] ops=%zu live=%zu bytes=%zu (a=%zu L=%zu al=%zu c=%zu r=%zu f=%zu x=%zu ch=%zu)\n",
+                     "[fuzz] ops=%zu live=%zu bytes=%zu (a=%zu L=%zu al=%zu c=%zu r=%zu f=%zu "
+                     "x=%zu ch=%zu)\n",
                      shadow.total_ops, shadow.live.size(), shadow.bytes_live(), st.allocs,
-                     st.allocs_large, st.aligned, st.callocs, st.reallocs, st.frees,
-                     st.cross_frees, st.churn);
+                     st.allocs_large, st.aligned, st.callocs, st.reallocs, st.frees, st.cross_frees,
+                     st.churn);
     return true;
 }
 
-}  // namespace fuzzcore
+} // namespace fuzzcore
 
-#endif  // FASTALLOC_FUZZ_CORE_H
+#endif // FASTALLOC_FUZZ_CORE_H

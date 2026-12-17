@@ -32,23 +32,29 @@ class TLSCache;
 extern FAST_THREAD_LOCAL TLSCache* fast_path_cache;
 
 // Diagnostic for a free the thread cache refused: reported once per process.
-void ReportRejectedFree(std::size_t class_index, const void* block,
-                        const char* reason);
+void ReportRejectedFree(std::size_t class_index, const void* block, const char* reason);
 
 // Logs diagnostic information once if a bin head contains an invalid pointer.
 void ReportBinHeadCorruption(std::size_t class_index, std::uintptr_t bad_head);
 
 // Logs diagnostic information once if a freelist link fails pointer plausibility.
-void ReportWildFreelistLink(const char* where, std::size_t class_index,
-                             std::uintptr_t bad_link);
+void ReportWildFreelistLink(const char* where, std::size_t class_index, std::uintptr_t bad_link);
 
 // Diagnostic scan: inspect calling thread's TLSCache and pool for pointers in [lo, hi).
 std::size_t AuditCurrentThreadCache(const void* lo, const void* hi);
 
 class TLSCache {
 public:
+    // Deleted special members are public so overload resolution sees them
+    // consistently (clang-tidy modernize-use-equals-delete).
+    TLSCache(const TLSCache&) = delete;
+    TLSCache& operator=(const TLSCache&) = delete;
+    TLSCache(TLSCache&&) = delete;
+    TLSCache& operator=(TLSCache&&) = delete;
+
     static inline TLSCache& GetFast() {
-        if (fast_path_cache) return *fast_path_cache;
+        if (fast_path_cache)
+            return *fast_path_cache;
         return GetSlow();
     }
     static TLSCache& GetSlow();
@@ -61,14 +67,13 @@ public:
             bin.head = block->next;
             bin.count--;
 #if !FASTALLOC_DEBUG_ENABLED
-            block->canary = live_stamp_;  // user handoff: mark live
+            block->canary = live_stamp_; // user handoff: mark live
 #endif
             return block;
         }
         if (FAST_UNLIKELY(block != nullptr)) {
             // Reset bin and route to slow path if bin head holds an invalid pointer.
-            ReportBinHeadCorruption(class_index,
-                                    reinterpret_cast<std::uintptr_t>(block));
+            ReportBinHeadCorruption(class_index, reinterpret_cast<std::uintptr_t>(block));
             bin.head = nullptr;
             bin.count = 0;
             bin.next_refill = 0;
@@ -127,7 +132,7 @@ public:
 
     // Large Allocation Cache
     void* AllocateLargeCached(std::size_t size);
-    void  DeallocateLargeCached(void* ptr, std::size_t alloc_size);
+    void DeallocateLargeCached(void* ptr, std::size_t alloc_size);
 
     // Flush every cached block and large entry back to the global heap.
     // Used by fast_alloc_purge_thread_cache() and by the destructor.
@@ -146,26 +151,31 @@ public:
     inline void CountSmallAlloc(std::size_t bytes) {
         ++stats_.small_allocs;
         stats_.small_alloc_bytes += bytes;
-        if (++stats_.ops >= kStatsFlushOps) FlushStats();
+        if (++stats_.ops >= kStatsFlushOps)
+            FlushStats();
     }
     inline void CountSmallFree(std::size_t bytes) {
         ++stats_.small_frees;
         stats_.small_free_bytes += bytes;
-        if (++stats_.ops >= kStatsFlushOps) FlushStats();
+        if (++stats_.ops >= kStatsFlushOps)
+            FlushStats();
     }
     inline void CountLargeAlloc(std::size_t bytes) {
         ++stats_.large_allocs;
         stats_.large_alloc_bytes += bytes;
-        if (++stats_.ops >= kStatsFlushOps) FlushStats();
+        if (++stats_.ops >= kStatsFlushOps)
+            FlushStats();
     }
     inline void CountLargeFree(std::size_t bytes) {
         ++stats_.large_frees;
         stats_.large_free_bytes += bytes;
-        if (++stats_.ops >= kStatsFlushOps) FlushStats();
+        if (++stats_.ops >= kStatsFlushOps)
+            FlushStats();
     }
     inline void CountRealloc() {
         ++stats_.reallocs;
-        if (++stats_.ops >= kStatsFlushOps) FlushStats();
+        if (++stats_.ops >= kStatsFlushOps)
+            FlushStats();
     }
     void FlushStats();
 
@@ -208,8 +218,10 @@ private:
         // freed blocks of 1 MB keeps four of them, 4 MB, in this cache until
         // it exits or flushes.
         std::size_t count = (2 * 1024 * 1024) / (size ? size : 1);
-        if (count < 4) return 4;
-        if (count > 64) return 64;
+        if (count < 4)
+            return 4;
+        if (count > 64)
+            return 64;
         return count;
     }
 

@@ -72,6 +72,10 @@ macro(fastalloc_stage_asan_runtime target)
 endmacro()
 
 # Compiler-specific optimizations
+# Export the compile database for clang-tidy / clangd / CodeQL (must be set
+# before the targets below are created for the Makefile generator to emit
+# compile_commands.json).
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(MSVC)
     # fopen/fscanf/getenv trigger C4996 deprecation on MSVC; under /W4 /WX
     # they become hard errors, so silence the CRT deprecation noise globally.
@@ -144,6 +148,7 @@ if(FASTALLOC_BUILD_TESTS)
         tests/test_concurrency.cpp
         tests/test_oom.cpp
         tests/test_aligned.cpp
+        tests/test_aligned_hardening.cpp
         tests/test_stress.cpp
         tests/test_env_tunables.cpp
         tests/test_stats_balance.cpp
@@ -340,6 +345,15 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     target_link_libraries(fast_alloc_bench_audit PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_bench_audit)
 
+    # Standalone cycle-accurate latency harness (RDTSCP percentiles, no
+    # Google Benchmark dependency). Powers the microarchitecture leg of the
+    # performance CI job: p50/p90/p99/p99.9/max per-op CPU cycles, ns/op and
+    # M ops/sec across every public entry point and container path.
+    add_executable(fast_alloc_rdtsc_bench benchmarks/rdtsc_bench.cpp)
+    target_compile_options(fast_alloc_rdtsc_bench PRIVATE ${WARNING_FLAGS})
+    target_link_libraries(fast_alloc_rdtsc_bench PRIVATE fast_alloc)
+    fastalloc_stage_asan_runtime(fast_alloc_rdtsc_bench)
+
     target_link_libraries(fast_alloc_bench PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_extended PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_memory PRIVATE Threads::Threads)
@@ -369,6 +383,29 @@ if(FASTALLOC_BUILD_FUZZ AND NOT MSVC)
         COMMAND fast_alloc_fuzz_standalone 20 42)
     set_tests_properties(fast_alloc_fuzz_smoke PROPERTIES
         PASS_REGULAR_EXPRESSION "FUZZ-CLEAN"
+        TIMEOUT 60)
+
+    # Randomized differential campaign vs the C library allocator: the
+    # same deterministic op stream drives FastAlloc and std::malloc in
+    # lockstep; content, liveness, zero-semantics, realloc-prefix and
+    # alignment parity are verified every op. Short CI smoke leg; the CI's
+    # differential-fuzz job runs the long campaigns and seed sweeps.
+    add_executable(fast_alloc_fuzz_differential
+        fuzz/fuzz_differential.cpp
+        src/fast_alloc.cpp
+        src/slab.cpp
+        src/tls_cache.cpp
+        src/global_heap.cpp
+        src/os_memory.cpp
+        src/debug_aid.cpp
+    )
+    target_compile_options(fast_alloc_fuzz_differential PRIVATE ${WARNING_FLAGS})
+    target_include_directories(fast_alloc_fuzz_differential PRIVATE include src)
+    target_link_libraries(fast_alloc_fuzz_differential PRIVATE Threads::Threads)
+    add_test(NAME fast_alloc_fuzz_differential_smoke
+        COMMAND fast_alloc_fuzz_differential 12 42)
+    set_tests_properties(fast_alloc_fuzz_differential_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "DIFF-CLEAN"
         TIMEOUT 60)
 endif()
 

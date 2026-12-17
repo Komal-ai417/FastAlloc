@@ -27,6 +27,7 @@ namespace FastAlloc {
 
 class ScopedSpinLock {
     std::atomic_flag& flag_;
+
 public:
     explicit ScopedSpinLock(std::atomic_flag& f) : flag_(f) {
         int spins = 0;
@@ -42,10 +43,19 @@ public:
     ~ScopedSpinLock() { flag_.clear(std::memory_order_release); }
     ScopedSpinLock(const ScopedSpinLock&) = delete;
     ScopedSpinLock& operator=(const ScopedSpinLock&) = delete;
+    ScopedSpinLock(ScopedSpinLock&&) = delete;
+    ScopedSpinLock& operator=(ScopedSpinLock&&) = delete;
 };
 
 class GlobalHeap {
 public:
+    // Deleted special members are public so overload resolution sees them
+    // consistently (clang-tidy modernize-use-equals-delete).
+    GlobalHeap(const GlobalHeap&) = delete;
+    GlobalHeap& operator=(const GlobalHeap&) = delete;
+    GlobalHeap(GlobalHeap&&) = delete;
+    GlobalHeap& operator=(GlobalHeap&&) = delete;
+
     static GlobalHeap& GetInstance();
 
     uint32_t GetNextArena() {
@@ -61,7 +71,8 @@ public:
     void* AllocateBlock(std::size_t class_index, uint32_t arena_index);
 
     // Fetch a batch of blocks to re-fill thread cache
-    FreeBlock* AllocateBatch(std::size_t class_index, std::size_t target_count, std::size_t& actual_count, uint32_t arena_index);
+    FreeBlock* AllocateBatch(std::size_t class_index, std::size_t target_count,
+                             std::size_t& actual_count, uint32_t arena_index);
 
     // Return a block directly to its slab. Declared without a definition:
     // blocks go back through DeallocateBatchClass or DeferBinToPending.
@@ -89,12 +100,14 @@ public:
 
     // Bypasses slabs for allocations > MAX_SLAB_SIZE, uses global large block cache
     void* AllocateLarge(std::size_t size);
-    void  DeallocateLarge(void* ptr, std::size_t size);
+    void DeallocateLarge(void* ptr, std::size_t size);
 
     // True once process shutdown has begun. Thread-cache destructors check
     // this and skip reflushing memory back into the global heap, avoiding
     // destruction-order conflicts with late TLS callbacks and lock-holding exits.
-    bool IsShuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsShuttingDown() const {
+        return shutting_down_.load(std::memory_order_acquire);
+    }
 
     // Return every span of the global page cache to the OS, after the
     // pending queues are drained into their slabs so that slabs emptied
@@ -115,8 +128,6 @@ public:
 private:
     GlobalHeap();
     ~GlobalHeap() = default;
-    GlobalHeap(const GlobalHeap&) = delete;
-    GlobalHeap& operator=(const GlobalHeap&) = delete;
 
     std::atomic<uint32_t> next_arena_;
     std::atomic<bool> shutting_down_{false};
@@ -135,7 +146,8 @@ private:
         std::array<PendingList, NUM_SIZE_CLASSES> pending_returns_{};
 
         Arena() {
-            for (auto& lock : class_locks_) lock.clear();
+            for (auto& lock : class_locks_)
+                lock.clear();
         }
     };
 
@@ -147,7 +159,8 @@ private:
     // Process one popped single-arena single-class pending list into its
     // slabs (the loop body of DrainPendingReturns). Also used to fold
     // over-long pending lists back into warm slab free lists.
-    void ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index, FreeBlock* pending);
+    void ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index,
+                                  FreeBlock* pending);
 
     // Split a single-class free list by each block's own slab arena.
     // heads/tails are caller-provided arrays of NUM_ARENAS entries.
@@ -156,7 +169,8 @@ private:
     Slab* AllocateNewSlab(std::size_t class_index, uint32_t arena_index);
 
     // Helper to extract blocks and advance slab pointers
-    FreeBlock* ExtractBlocksFromSlab(Slab* slab, std::size_t class_index, std::size_t target_count, std::size_t& actual_count, uint32_t arena_index);
+    FreeBlock* ExtractBlocksFromSlab(Slab* slab, std::size_t class_index, std::size_t target_count,
+                                     std::size_t& actual_count, uint32_t arena_index);
 
     // Shared logic of the two deallocation paths (locked processing of a
     // single-class, single-arena list).

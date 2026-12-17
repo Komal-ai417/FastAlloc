@@ -23,12 +23,13 @@ unsigned char PatternAt(std::size_t i) {
 
 bool ContentsIntact(const unsigned char* p, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) {
-        if (p[i] != PatternAt(i)) return false;
+        if (p[i] != PatternAt(i))
+            return false;
     }
     return true;
 }
 
-}  // namespace
+} // namespace
 
 int main() {
     const std::size_t max = static_cast<std::size_t>(-1);
@@ -36,17 +37,22 @@ int main() {
     bool old_live = true;
 
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(kOldSize));
-    if (!p) { std::printf("SETUP-FAIL: cannot allocate 1MiB\n"); return 1; }
-    for (std::size_t i = 0; i < kOldSize; ++i) p[i] = PatternAt(i);
+    if (!p) {
+        std::printf("SETUP-FAIL: cannot allocate 1MiB\n");
+        return 1;
+    }
+    for (std::size_t i = 0; i < kOldSize; ++i)
+        p[i] = PatternAt(i);
 
-    for (std::size_t over : { max, max - 1, max - 8, max - 15, max - 16, max - 17, max - 4096 }) {
+    for (std::size_t over : {max, max - 1, max - 8, max - 15, max - 16, max - 17, max - 4096}) {
         errno = 0;
         void* r = fast_realloc(p, over);
         if (r != nullptr) {
             std::printf("FAIL: realloc(1MiB, SIZE_MAX-%zu) returned %p (%s the old pointer)\n",
                         max - over, r, r == static_cast<void*>(p) ? "==" : "!=");
             ++failures;
-            if (r != p) fast_free(r);
+            if (r != p)
+                fast_free(r);
             old_live = false;
             break;
         }

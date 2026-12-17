@@ -33,10 +33,10 @@ TEST(ApiTest, FreeNullIsNoop) {
 // mapped. The allocator must ignore such pointers safely without crashing in
 // both release and debug modes.
 TEST(ApiTest, FreeNonCanonicalPointerIsDroppedNotFatal) {
-    fast_free(reinterpret_cast<void*>(0x10));           // low invalid address
+    fast_free(reinterpret_cast<void*>(0x10));          // low invalid address
     fast_free(reinterpret_cast<void*>(0x1000));        // anywhere in the null page
     fast_free_sized(reinterpret_cast<void*>(0x20), 8); // sized path, same guard
-    void* live = fast_malloc(32);                       // allocator still serviceable
+    void* live = fast_malloc(32);                      // allocator still serviceable
     ASSERT_NE(live, nullptr);
     std::memset(live, 0x5A, 32);
     fast_free(live);
@@ -80,7 +80,7 @@ TEST(ApiTest, FreeWithCorruptLargeHeaderIsDroppedNotCached) {
     unsigned char* const holder = static_cast<unsigned char*>(fast_malloc(256));
     ASSERT_NE(holder, nullptr);
     std::memcpy(holder, &kLargeLiveMagic, sizeof(kLargeLiveMagic));
-    std::memset(holder + 8, 0xDD, 8);                             // alloc_size = garbage
+    std::memset(holder + 8, 0xDD, 8); // alloc_size = garbage
     void* user = holder + 16;
     fast_free(user); // must be dropped, not cached, not crashed
 
@@ -121,8 +121,8 @@ TEST(ApiTest, ForeignPointerIsNotTakenForALargeBlock) {
     ASSERT_NE(foreign, nullptr);
     std::memset(foreign, 0xEE, holder_size);
     void* user = foreign + 32;
-    std::memset(foreign + 16, 0, 8);                              // empty slot
-    *reinterpret_cast<std::size_t*>(foreign + 24) = 16384;        // page-rounded size
+    std::memset(foreign + 16, 0, 8);                       // empty slot
+    *reinterpret_cast<std::size_t*>(foreign + 24) = 16384; // page-rounded size
     fast_free(user);
 
     // A 12000-byte request rounds to a 12288-byte span, the size class in
@@ -181,7 +181,8 @@ TEST(ApiTest, FreeNonCanonicalHighPointerIsDroppedNotFatal) {
 // ---------------------------------------------------------------------------
 TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
 #if FASTALLOC_DEBUG_ENABLED
-    GTEST_SKIP() << "debug build: an aligned address outside the allocator's memory is a fatal violation";
+    GTEST_SKIP()
+        << "debug build: an aligned address outside the allocator's memory is a fatal violation";
 #else
     // Under ASan a frame whose variables' addresses are taken may live on a
     // fake stack mapped next to the allocator's memory, inside its address
@@ -191,13 +192,15 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     [[maybe_unused]] alignas(16) unsigned char stack_object[64] = {};
     alignas(16) static unsigned char static_object[64] = {};
     const void* const outside[] = {
-        reinterpret_cast<const void*>(0x10000),  // the lowest address a mapping can have; mapped nowhere
-        reinterpret_cast<const void*>(0x00000000deadbe00ull),  // a pointer truncated to 32 bits
+        reinterpret_cast<const void*>(
+            0x10000), // the lowest address a mapping can have; mapped nowhere
+        reinterpret_cast<const void*>(0x00000000deadbe00ull), // a pointer truncated to 32 bits
         static_object,
 #if !defined(__SANITIZE_ADDRESS__)
         stack_object,
 #endif
-        reinterpret_cast<const void*>(0x0000800000000000ull),  // above every mapping where the OS keeps them below 2^47
+        reinterpret_cast<const void*>(
+            0x0000800000000000ull), // above every mapping where the OS keeps them below 2^47
     };
     // Nothing of it is taken for a free. Between the two snapshots only the
     // calls under test run, and the framework is used after the second: with
@@ -266,8 +269,8 @@ TEST(ApiTest, RangeBoundsAreRejectedAndEveryBlockLiesInside) {
     // sit there: the lowest mapping begins with a header and the highest one
     // ends with a block.
     EXPECT_TRUE(IsPlausibleHeapPtr(reinterpret_cast<const void*>(floor)));
-    for (const void* bound : {reinterpret_cast<const void*>(floor),
-                              reinterpret_cast<const void*>(ceiling)}) {
+    for (const void* bound :
+         {reinterpret_cast<const void*>(floor), reinterpret_cast<const void*>(ceiling)}) {
         EXPECT_FALSE(IsPlausibleUserPtr(bound)) << bound;
     }
 
@@ -324,9 +327,8 @@ TEST(ApiTest, FreeMisalignedPointerIsDroppedNotFatal) {
 // plausibility predicate (itself and its block header inside the allocator's
 // address range, 16-aligned) across small, large, and aligned allocation paths.
 TEST(ApiTest, AllReturnsPassFullPlausibility) {
-    const std::size_t sizes[] = {1, 8, 16, 24, 64, 100, 256, 1024, 4096,
-                                 8192, 8193, 16 * 1024, 256 * 1024,
-                                 1024 * 1024};
+    const std::size_t sizes[] = {1,    8,    16,   24,   64,        100,        256,
+                                 1024, 4096, 8192, 8193, 16 * 1024, 256 * 1024, 1024 * 1024};
     for (std::size_t size : sizes) {
         void* p = fast_malloc(size);
         ASSERT_NE(p, nullptr);
@@ -371,7 +373,8 @@ TEST(ApiTest, CallocZeroesMemory) {
     ASSERT_NE(p, nullptr);
     for (std::size_t i = 0; i < 1024; ++i) {
         EXPECT_EQ(p[i], 0u) << "byte " << i << " not zeroed";
-        if (p[i] != 0) break;
+        if (p[i] != 0)
+            break;
     }
     fast_free(p);
 }
@@ -402,12 +405,47 @@ TEST(ApiTest, ReallocZeroActsAsFree) {
 }
 
 TEST(ApiTest, Alignment16ForAllSizes) {
-    const std::size_t sizes[] = {
-        1, 2, 3, 5, 7, 8, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65,
-        100, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 1024, 1025,
-        4095, 4096, 4097, 8175, 8176, 8177, 8192, 8193, 16384, 65536,
-        1024 * 1024, 4 * 1024 * 1024 + 137
-    };
+    const std::size_t sizes[] = {1,
+                                 2,
+                                 3,
+                                 5,
+                                 7,
+                                 8,
+                                 15,
+                                 16,
+                                 17,
+                                 24,
+                                 31,
+                                 32,
+                                 33,
+                                 48,
+                                 63,
+                                 64,
+                                 65,
+                                 100,
+                                 127,
+                                 128,
+                                 129,
+                                 255,
+                                 256,
+                                 257,
+                                 511,
+                                 512,
+                                 1000,
+                                 1024,
+                                 1025,
+                                 4095,
+                                 4096,
+                                 4097,
+                                 8175,
+                                 8176,
+                                 8177,
+                                 8192,
+                                 8193,
+                                 16384,
+                                 65536,
+                                 1024 * 1024,
+                                 4 * 1024 * 1024 + 137};
     for (std::size_t s : sizes) {
         void* p = fast_malloc(s);
         ASSERT_NE(p, nullptr) << "size " << s;
@@ -423,7 +461,8 @@ TEST(ApiTest, EveryByteOfRequestedImageIsWritable) {
     for (std::size_t s = 1; s <= 512; ++s) {
         unsigned char* p = static_cast<unsigned char*>(fast_malloc(s));
         ASSERT_NE(p, nullptr) << "size " << s;
-        for (std::size_t i = 0; i < s; ++i) p[i] = static_cast<unsigned char>(i & 0xFF);
+        for (std::size_t i = 0; i < s; ++i)
+            p[i] = static_cast<unsigned char>(i & 0xFF);
         for (std::size_t i = 0; i < s; ++i) {
             ASSERT_EQ(p[i], static_cast<unsigned char>(i & 0xFF))
                 << "size " << s << " byte " << i << " corrupted";
@@ -442,7 +481,8 @@ TEST(ApiTest, UniquePointers) {
         unique.insert(p);
     }
     EXPECT_EQ(ptrs.size(), unique.size()); // no duplicates handed out
-    for (void* p : ptrs) fast_free(p);
+    for (void* p : ptrs)
+        fast_free(p);
 }
 
 TEST(ApiTest, FreeSizedMatchesFree) {
@@ -485,16 +525,20 @@ TEST(ApiTest, FreeSizedWrongHintFallsBackSafely) {
 TEST(ApiTest, ReallocGrowsAndShrinksData) {
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(64));
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 64; ++i) p[i] = static_cast<unsigned char>(i);
+    for (int i = 0; i < 64; ++i)
+        p[i] = static_cast<unsigned char>(i);
 
     p = static_cast<unsigned char*>(fast_realloc(p, 256));
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 64; ++i) EXPECT_EQ(p[i], static_cast<unsigned char>(i));
-    for (int i = 64; i < 256; ++i) p[i] = 0xCD;
+    for (int i = 0; i < 64; ++i)
+        EXPECT_EQ(p[i], static_cast<unsigned char>(i));
+    for (int i = 64; i < 256; ++i)
+        p[i] = 0xCD;
 
     p = static_cast<unsigned char*>(fast_realloc(p, 32)); // shrink
     ASSERT_NE(p, nullptr);
-    for (int i = 0; i < 32; ++i) EXPECT_EQ(p[i], static_cast<unsigned char>(i));
+    for (int i = 0; i < 32; ++i)
+        EXPECT_EQ(p[i], static_cast<unsigned char>(i));
 
     fast_free(p);
 }

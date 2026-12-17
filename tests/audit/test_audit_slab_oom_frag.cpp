@@ -25,17 +25,19 @@ void Fill(void* p, std::size_t n, std::size_t seed) {
 bool Verify(const void* p, std::size_t n, std::size_t seed) {
     auto* c = static_cast<const unsigned char*>(p);
     for (std::size_t i = 0; i < n; ++i)
-        if (c[i] != static_cast<unsigned char>((seed * 2654435761u + i * 40503u) >> 8)) return false;
+        if (c[i] != static_cast<unsigned char>((seed * 2654435761u + i * 40503u) >> 8))
+            return false;
     return true;
 }
-}  // namespace
+} // namespace
 
 // ---- slab exhaustion & new-slab creation per class ----------------------
 TEST(AuditSlab, SlabExhaustionAndNewSlabPerClass) {
     for (std::size_t c : {1u, 16u, 64u, 200u, 511u}) {
         std::size_t block = ClassIndexToSize(c);
         std::size_t req = block - 16;
-        if (req == 0) continue;
+        if (req == 0)
+            continue;
         FastAllocStats before = fast_alloc_stats();
         std::vector<void*> hold;
         std::set<void*> distinct;
@@ -60,9 +62,11 @@ TEST(AuditSlab, SlabExhaustionAndNewSlabPerClass) {
         // one batch; the per-op ASSERT_NE above is the exact serviceability check.
         EXPECT_GE(mid.small_allocs + 256, before.small_allocs + hold.size())
             << "class " << c << ": requests not served beyond batch slack";
-        for (void* p : hold) EXPECT_TRUE(Verify(p, req, 0x9A + c));
+        for (void* p : hold)
+            EXPECT_TRUE(Verify(p, req, 0x9A + c));
         // partially free: every other block -> partially occupied slabs
-        for (std::size_t i = 0; i < hold.size(); i += 2) fast_free(hold[i]);
+        for (std::size_t i = 0; i < hold.size(); i += 2)
+            fast_free(hold[i]);
         // allocate again: must reuse (page-cache/slab freelist), not leak
         for (std::size_t i = 0; i < 64; ++i) {
             void* p = fast_malloc(req);
@@ -70,7 +74,8 @@ TEST(AuditSlab, SlabExhaustionAndNewSlabPerClass) {
             std::memset(p, 0x0B, req);
             fast_free(p);
         }
-        for (std::size_t i = 1; i < hold.size(); i += 2) fast_free(hold[i]);
+        for (std::size_t i = 1; i < hold.size(); i += 2)
+            fast_free(hold[i]);
     }
 }
 
@@ -86,8 +91,10 @@ TEST(AuditSlab, EmptySlabReturnedToOs) {
     // and must be freed before the closing snapshot.
     {
         std::vector<void*> hold;
-        for (int i = 0; i < 4000; ++i) hold.push_back(fast_malloc(192));
-        for (void* p : hold) fast_free(p);   // whole slab empties at once
+        for (int i = 0; i < 4000; ++i)
+            hold.push_back(fast_malloc(192));
+        for (void* p : hold)
+            fast_free(p); // whole slab empties at once
         FastAllocTestPurgePageCache();
     }
     FastAllocStats st = fast_alloc_stats();
@@ -105,7 +112,7 @@ TEST(AuditSlab, EmptySlabReturnedToOs) {
 
 // ---- size-class transitions: correct bin (recycling exactness) -----------
 TEST(AuditSizeClass, RecyclingGoesToTrueClassBin) {
-    for (std::size_t c = 1; c < NUM_SIZE_CLASSES; c += 37) {  // sample 14 classes
+    for (std::size_t c = 1; c < NUM_SIZE_CLASSES; c += 37) { // sample 14 classes
         std::size_t block = ClassIndexToSize(c);
         void* p = fast_malloc(block - 16);
         ASSERT_NE(p, nullptr);
@@ -121,11 +128,12 @@ TEST(AuditSizeClass, UsableCapacityPerClass) {
     // Write the maximum servable request for each class, verify, free.
     for (std::size_t c = 1; c < NUM_SIZE_CLASSES; c += 29) {
         std::size_t block = ClassIndexToSize(c);
-        std::size_t req = block - 16;  // release max servable
+        std::size_t req = block - 16; // release max servable
         void* p = fast_malloc(req);
         ASSERT_NE(p, nullptr);
         auto* b = static_cast<unsigned char*>(p);
-        for (std::size_t i = 0; i < req; ++i) b[i] = static_cast<unsigned char>(i * 7);
+        for (std::size_t i = 0; i < req; ++i)
+            b[i] = static_cast<unsigned char>(i * 7);
         for (std::size_t i = 0; i < req; ++i)
             ASSERT_EQ(b[i], static_cast<unsigned char>(i * 7)) << "class " << c << " offset " << i;
         fast_free(p);
@@ -135,36 +143,49 @@ TEST(AuditSizeClass, UsableCapacityPerClass) {
 // ---- OOM during slab allocation, large allocation, mid-burst --------------
 TEST(AuditOom, OomDuringSlabAllocationRecover) {
     FastAllocTestPurgePageCache();
-    FastAllocStats t0 = fast_alloc_stats();  // this test's own balance
+    FastAllocStats t0 = fast_alloc_stats(); // this test's own balance
     // Warm the class so the OOM test is deterministic (no order dependence
     // between the class's first-touch allocation and the OOM countdown):
     // touch class of 1237 first.
-    for (int i = 0; i < 3000; ++i) { void* w = fast_malloc(1237); ASSERT_NE(w, nullptr); fast_free(w); }
-    FastAllocTestSetOOMCountdown(3);   // fail the next 3 page allocations
+    for (int i = 0; i < 3000; ++i) {
+        void* w = fast_malloc(1237);
+        ASSERT_NE(w, nullptr);
+        fast_free(w);
+    }
+    FastAllocTestSetOOMCountdown(3); // fail the next 3 page allocations
     int nulls = 0;
     // Scoped like EmptySlabReturnedToOs: under FASTALLOC_OVERRIDE_NEW the
     // vector's own buffer is a FastAlloc block and must die before the
     // closing snapshot.
     {
         std::vector<void*> hold;
-        for (int i = 0; i < 200000; ++i) {  // force fresh slabs until countdown fires
+        for (int i = 0; i < 200000; ++i) { // force fresh slabs until countdown fires
             void* p = fast_malloc(1237);
-            if (!p) { ++nulls; continue; }
+            if (!p) {
+                ++nulls;
+                continue;
+            }
             hold.push_back(p);
-            if (nulls >= 3) break;
-            if (hold.size() > 100000) break;
+            if (nulls >= 3)
+                break;
+            if (hold.size() > 100000)
+                break;
         }
         FastAllocTestSetOOMCountdown(0);
         EXPECT_GE(nulls, 1) << "OOM never fired";
         EXPECT_LE(nulls, 3);
         // previously allocated memory stays valid: verify pattern
-        for (void* p : hold) { ASSERT_NE(p, nullptr); std::memset(p, 0x77, 1237); }
+        for (void* p : hold) {
+            ASSERT_NE(p, nullptr);
+            std::memset(p, 0x77, 1237);
+        }
         // allocator recovers fully
         void* q = fast_malloc(1237);
         ASSERT_NE(q, nullptr);
         std::memset(q, 0x88, 1237);
         fast_free(q);
-        for (void* p : hold) fast_free(p);
+        for (void* p : hold)
+            fast_free(p);
     }
     FastAllocStats st = fast_alloc_stats();
     EXPECT_EQ(st.current_live_blocks, t0.current_live_blocks)
@@ -176,9 +197,9 @@ TEST(AuditOom, OomLargePathAndReallocFailure) {
     fast_alloc_purge_thread_cache();
     FastAllocTestPurgePageCache();
     FastAllocTestSetOOMCountdown(1);
-    EXPECT_EQ(fast_malloc(1 << 20), nullptr);          // large path fails
+    EXPECT_EQ(fast_malloc(1 << 20), nullptr); // large path fails
     FastAllocTestSetOOMCountdown(0);
-    void* base = fast_malloc(1 << 20);                // then succeeds
+    void* base = fast_malloc(1 << 20); // then succeeds
     ASSERT_NE(base, nullptr);
     std::memset(base, 0x99, 1 << 20);
     // realloc failure preserves the original
@@ -186,11 +207,12 @@ TEST(AuditOom, OomLargePathAndReallocFailure) {
     fast_alloc_purge_thread_cache();
     FastAllocTestPurgePageCache();
     FastAllocTestSetOOMCountdown(1);
-    void* np = fast_realloc(base, (1 << 20) + 4096);  // needs a fresh span
+    void* np = fast_realloc(base, (1 << 20) + 4096); // needs a fresh span
     FastAllocTestSetOOMCountdown(0);
-    if (np == nullptr) {  // failure path: base must remain valid & unchanged
+    if (np == nullptr) { // failure path: base must remain valid & unchanged
         auto* c = static_cast<unsigned char*>(base);
-        EXPECT_EQ(c[0], 0x99); EXPECT_EQ(c[(1 << 20) - 1], 0x99);
+        EXPECT_EQ(c[0], 0x99);
+        EXPECT_EQ(c[(1 << 20) - 1], 0x99);
     }
     fast_free(np ? np : base);
 }
@@ -198,11 +220,13 @@ TEST(AuditOom, OomLargePathAndReallocFailure) {
 // ---- 15/16 fragmentation + memory return ----------------------------------------
 static std::size_t RssKb() {
     FILE* f = fopen("/proc/self/status", "r");
-    if (!f) return 0;
+    if (!f)
+        return 0;
     char line[256];
     std::size_t rss = 0;
     while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "VmRSS: %zu kB", &rss) == 1) break;
+        if (sscanf(line, "VmRSS: %zu kB", &rss) == 1)
+            break;
     }
     fclose(f);
     return rss;
@@ -211,20 +235,21 @@ static std::size_t RssKb() {
 TEST(AuditMemoryReturn, RssReturnsAfterChurnAndPurge) {
     std::size_t rss0 = RssKb();
     std::vector<void*> hold;
-    std::size_t target = 192u * 1024 * 1024;  // ~192MB churn on a 4GB box
+    std::size_t target = 192u * 1024 * 1024; // ~192MB churn on a 4GB box
     for (std::size_t i = 0; i < target / 4096; ++i) {
         void* p = fast_malloc(4096);
         ASSERT_NE(p, nullptr);
         std::memset(p, 1, 4096);
         hold.push_back(p);
     }
-    for (void* p : hold) fast_free(p);
+    for (void* p : hold)
+        fast_free(p);
     hold.clear();
-    std::size_t rss1 = RssKb();  // after free (retention allowed)
+    std::size_t rss1 = RssKb(); // after free (retention allowed)
     fast_alloc_purge();
-    std::size_t rss2 = RssKb();  // after purge: must drop substantially
-    std::fprintf(stderr, "[rss] base=%zu peak>=%zu after-free=%zu after-purge=%zu kB\n",
-                 rss0, rss1, rss1, rss2);
+    std::size_t rss2 = RssKb(); // after purge: must drop substantially
+    std::fprintf(stderr, "[rss] base=%zu peak>=%zu after-free=%zu after-purge=%zu kB\n", rss0, rss1,
+                 rss1, rss2);
     EXPECT_LE(FastAllocTestPageCacheBytes(), 64u * 1024 * 1024);
     EXPECT_LT(rss2, rss1 + 1) << "RSS did not drop at all after purge";
     // Retention bounded: after-free RSS must not hold ~all of the churn
@@ -237,18 +262,23 @@ TEST(AuditFragmentation, InternalFragmentationPerClass) {
     // is STILL class c. To land in the class below, request max(c-1) = block-32.
     // Verify exact-bin recycling for both classes (LIFO), which is the real
     // "no internal-fragmentation spillover" observable.
-    for (std::size_t c : {2u, 43u, 84u, 125u, 166u, 207u, 248u, 289u, 330u, 371u, 412u, 453u, 494u}) {
+    for (std::size_t c :
+         {2u, 43u, 84u, 125u, 166u, 207u, 248u, 289u, 330u, 371u, 412u, 453u, 494u}) {
         std::size_t block = ClassIndexToSize(c);
-        std::size_t r_hi = block - 16;         // max servable by class c
-        std::size_t r_lo = block - 32;        // max servable by class c-1
-        if (r_lo == 0) continue;
+        std::size_t r_hi = block - 16; // max servable by class c
+        std::size_t r_lo = block - 32; // max servable by class c-1
+        if (r_lo == 0)
+            continue;
         void* a = fast_malloc(r_hi);
         void* b = fast_malloc(r_lo);
-        ASSERT_NE(a, nullptr); ASSERT_NE(b, nullptr);
-        Fill(a, r_hi, 0xC0 + c); Fill(b, r_lo, 0xC1 + c);
-        EXPECT_TRUE(Verify(a, r_hi, 0xC0 + c));   // writable+readable while live
+        ASSERT_NE(a, nullptr);
+        ASSERT_NE(b, nullptr);
+        Fill(a, r_hi, 0xC0 + c);
+        Fill(b, r_lo, 0xC1 + c);
+        EXPECT_TRUE(Verify(a, r_hi, 0xC0 + c)); // writable+readable while live
         EXPECT_TRUE(Verify(b, r_lo, 0xC1 + c));
-        fast_free(a); fast_free(b);
+        fast_free(a);
+        fast_free(b);
         // Content after recycle is NOT checked: a free block's first user
         // bytes legitimately hold the freelist link (documented design).
         // The recycling observable is exact-bin LIFO pointer identity:
@@ -256,7 +286,8 @@ TEST(AuditFragmentation, InternalFragmentationPerClass) {
         EXPECT_EQ(a2, a) << "class " << c << " hi-bin LIFO recycling broken";
         void* b2 = fast_malloc(r_lo);
         EXPECT_EQ(b2, b) << "class " << (c - 1) << " lo-bin LIFO recycling broken";
-        fast_free(a2); fast_free(b2);
+        fast_free(a2);
+        fast_free(b2);
     }
 }
 
@@ -266,16 +297,19 @@ TEST(AuditFragmentation, ExternalAlternatingPattern) {
     FastAllocStats before = fast_alloc_stats();
     for (int round = 0; round < 30; ++round) {
         std::vector<void*> keep;
-        for (int i = 0; i < 500; ++i) keep.push_back(fast_malloc(256));
+        for (int i = 0; i < 500; ++i)
+            keep.push_back(fast_malloc(256));
         for (std::size_t i = 0; i < keep.size(); ++i) {
-            if (i % 2 == 0) fast_free(keep[i]);   // alternating holes
+            if (i % 2 == 0)
+                fast_free(keep[i]); // alternating holes
         }
-        for (int i = 0; i < 250; ++i) {          // refill into holes
+        for (int i = 0; i < 250; ++i) { // refill into holes
             void* p = fast_malloc(256);
             ASSERT_NE(p, nullptr);
             fast_free(p);
         }
-        for (std::size_t i = 1; i < keep.size(); i += 2) fast_free(keep[i]);
+        for (std::size_t i = 1; i < keep.size(); i += 2)
+            fast_free(keep[i]);
     }
     FastAllocStats after = fast_alloc_stats();
     // Spans should not grow unbounded across identical rounds
@@ -285,8 +319,8 @@ TEST(AuditFragmentation, ExternalAlternatingPattern) {
 
 // ---- API misuse ---------------------------------------------------------------
 TEST(AuditMisuse, ExtremeSizesAllRejected) {
-    for (std::size_t s : {std::size_t(-1), std::size_t(-2), std::size_t(-17),
-                          std::size_t(1) << 63, (std::size_t(1) << 48) + 1}) {
+    for (std::size_t s : {std::size_t(-1), std::size_t(-2), std::size_t(-17), std::size_t(1) << 63,
+                          (std::size_t(1) << 48) + 1}) {
         EXPECT_EQ(fast_malloc(s), nullptr);
         EXPECT_EQ(fast_calloc(s, s), nullptr);
         EXPECT_EQ(fast_aligned_alloc(64, s), nullptr);
@@ -301,23 +335,23 @@ TEST(AuditMisuse, MisuseStormKeepsAllocatorHealthy) {
     [[maybe_unused]] int stack_i = 0;
     for (int i = 0; i < 500; ++i) {
 #if !FASTALLOC_DEBUG_ENABLED
-        fast_free(reinterpret_cast<void*>(0x10));     // null page: rejected, no read
-        fast_free(reinterpret_cast<void*>(0x2000));   // null page, unaligned: same
+        fast_free(reinterpret_cast<void*>(0x10));   // null page: rejected, no read
+        fast_free(reinterpret_cast<void*>(0x2000)); // null page, unaligned: same
         // A stack object lies outside the allocator's memory: rejected before
         // its header would be read, mapped or not. Under ASan a frame whose
         // variables' addresses are taken may live on a fake stack mapped next
         // to the allocator's memory, inside its address range, and the header
         // read that follows is what the sanitizer reports: probed where the
         // stack is where the operating system put it.
-# if !defined(__SANITIZE_ADDRESS__)
-        fast_free(&stack_i);                          // stack object
-# endif
+#if !defined(__SANITIZE_ADDRESS__)
+        fast_free(&stack_i); // stack object
+#endif
         fast_free_sized(nullptr, 16);
         fast_free_sized(reinterpret_cast<void*>(0x40), 8);
 #endif
         fast_realloc(nullptr, 0);
         void* p = fast_malloc(64);
-        fast_realloc(p, SIZE_MAX);                    // overflow grow -> nullptr
+        fast_realloc(p, SIZE_MAX); // overflow grow -> nullptr
         fast_free(p);
     }
     // full service check
@@ -325,7 +359,7 @@ TEST(AuditMisuse, MisuseStormKeepsAllocatorHealthy) {
         std::size_t ts = 1 + static_cast<std::size_t>(i % 8176);
         void* p = fast_malloc(ts);
         ASSERT_NE(p, nullptr);
-        std::memset(p, 0xEE, ts);   // fill exactly the block's own size
+        std::memset(p, 0xEE, ts); // fill exactly the block's own size
         fast_free(p);
     }
     SUCCEED();
