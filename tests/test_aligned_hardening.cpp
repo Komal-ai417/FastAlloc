@@ -1,5 +1,5 @@
 // ============================================================================
-// Aligned-stash hardening regression tests.
+// Aligned-stash hardening tests.
 //
 // The stash in front of an over-aligned block ([alignment][raw][MAGIC][size]
 // at ptr-32..ptr) is user-writable memory, so fast_free / fast_realloc
@@ -10,11 +10,11 @@
 //     (old_size + (ptr - raw) <= usable), not from the raw base
 //     (old_size + 32 <= usable): a forged size that fits the raw-relative
 //     bound but exceeds the aligned-relative bound must be rejected with
-//     EINVAL and no byte of the grow-copy may run. The raw-relative bound
-//     was loose by up to alignment-1 bytes (gap between the two bounds),
-//     which let a forged size aim the memcpy read past the raw block's
-//     region - into the next block, or past the slab mapping for the last
-//     block (a crash, not just an info leak).
+//     EINVAL and no byte of the grow-copy may run. The two bounds differ
+//     by up to alignment-1 bytes, and a size accepted by the looser one
+//     aims the memcpy read past the raw block's region - into the next
+//     block, or past the slab mapping for the last block (a crash, not
+//     just an info leak).
 //   * forged alignment / raw fields are rejected without any free of the
 //     forged value (the round-trip check).
 //   * legitimate aligned realloc keeps working in every direction
@@ -74,11 +74,10 @@ std::size_t RawUsable(void* aligned, bool& is_large) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// THE regression: a forged stashed size that the old raw-relative bound
-// (old_size + 32 <= usable) accepted, but the aligned-relative bound
-// (old_size + (ptr - raw) <= usable) rejects. Pre-fix behaviour: the
-// grow-copy memcpy ran with that size and read up to alignment-1 bytes past
-// the raw block's region.
+// A forged stashed size that the raw-relative bound (old_size + 32 <= usable)
+// accepts, but the aligned-relative bound (old_size + (ptr - raw) <= usable)
+// rejects. Letting it through would run the grow-copy memcpy with that size
+// and read up to alignment-1 bytes past the raw block's region.
 // ---------------------------------------------------------------------------
 TEST(AlignedStashHardening, ForgedSizeOverreadRejectedSmallRaw) {
     constexpr std::size_t alignments[] = {64, 256, 4096};
@@ -98,9 +97,10 @@ TEST(AlignedStashHardening, ForgedSizeOverreadRejectedSmallRaw) {
             bool is_large = false;
             const std::size_t usable = RawUsable(p, is_large);
             ASSERT_FALSE(is_large); // 128 + alignment + 32 stays small here
-            // The largest forged size the OLD bound admitted.
+            // The largest forged size the raw-relative bound admits...
             const std::size_t forged = usable - 32;
-            // ...and it must exceed the NEW bound, or the leg proves nothing.
+            // ...and it must exceed the aligned-relative bound, or the leg
+            // proves nothing.
             ASSERT_GT(forged + offset, usable);
             WriteStashSize(p, forged);
             errno = 0;
@@ -133,7 +133,7 @@ TEST(AlignedStashHardening, ForgedSizeOverreadRejectedLargeRaw) {
     bool is_large = false;
     const std::size_t usable = RawUsable(p, is_large);
     ASSERT_TRUE(is_large);
-    const std::size_t forged = usable - 32; // old bound's ceiling
+    const std::size_t forged = usable - 32; // raw-relative bound's ceiling
     if (forged + offset > usable) {
         WriteStashSize(p, forged);
         errno = 0;
@@ -157,7 +157,7 @@ TEST(AlignedStashHardening, ForgedSizeOverreadRejectedLargeRaw) {
 }
 
 // Every forged size beyond the true capacity must be rejected - not only the
-// old bound's ceiling.
+// raw-relative bound's ceiling.
 TEST(AlignedStashHardening, ForgedSizesBeyondCapacityAllRejected) {
     const std::size_t alignment = 256;
     void* p = fast_aligned_alloc(alignment, 64);

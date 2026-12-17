@@ -1181,7 +1181,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: cpp
           # The default suite is shallow for C++; security-extended adds
@@ -1199,7 +1199,7 @@ jobs:
           cmake --build build-codeql --target fast_alloc -j"$(nproc)"
 
       - name: Analyze
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:cpp"
 
@@ -1321,7 +1321,7 @@ jobs:
 
       - name: Long campaign (120 s)
         run: |
-          ./build-diff/fast_alloc_fuzz_differential 120 20261217 \
+          ./build-diff/fast_alloc_fuzz_differential 120 2718281 \
             | tee diff-out/diff-long.log | tail -1
           grep -q "DIFF-CLEAN" diff-out/diff-long.log
 
@@ -1332,7 +1332,7 @@ jobs:
             fuzz/fuzz_differential.cpp src/fast_alloc.cpp src/slab.cpp \
             src/tls_cache.cpp src/global_heap.cpp src/os_memory.cpp \
             src/debug_aid.cpp -pthread -o fast_alloc_fuzz_differential_asan
-          ASAN_OPTIONS=detect_leaks=1 ./fast_alloc_fuzz_differential_asan 90 20261217 \
+          ASAN_OPTIONS=detect_leaks=1 ./fast_alloc_fuzz_differential_asan 90 2718281 \
             | tee diff-out/diff-asan.log | tail -1
           grep -q "DIFF-CLEAN" diff-out/diff-asan.log
 
@@ -1486,8 +1486,8 @@ jobs:
           if command -v flamegraph-stackcollapse-perf >/dev/null; then
             COLLAPSE=(flamegraph-stackcollapse-perf); RENDER=(flamegraph-flamegraph)
           else
-            # Pinned commit (master @ 2024-10-20): these perl scripts are
-            # EXECUTED, so pin them like the action SHAs — bump deliberately.
+            # These perl scripts are EXECUTED, so the upstream commit is
+            # pinned like the action SHAs — bump deliberately.
             git clone --quiet https://github.com/brendangregg/FlameGraph /tmp/FG >/dev/null 2>&1 \
               && git -C /tmp/FG checkout --quiet 41fee1f99f9276008b7cd112fca19dc3ea84ac32 \
               || { echo "::warning::FlameGraph tools unavailable"; exit 0; }
@@ -1510,10 +1510,10 @@ jobs:
             ./build-rel/fast_alloc_rdtsc_bench 2000 8000 2>&1 | tee perf-out/cachegrind.log
           CG_OUT="$(ls -t cachegrind.out.* 2>/dev/null | head -1 || true)"
           if [ -n "$CG_OUT" ]; then
-            # Annotate to a file first, then head the file: cg_annotate is a
-            # Python script, and a Python writer whose consumer (head) closes
-            # the pipe early dies of BrokenPipeError with exit 120, which
-            # pipefail would turn into a spurious job failure.
+            # Write the full annotation to a file first, then head the
+            # file: cg_annotate is a Python script, and a Python writer
+            # whose consumer closes the pipe early dies of BrokenPipeError
+            # (exit 120), which pipefail would report as a failure.
             cg_annotate "$CG_OUT" > perf-out/cg_annotate.txt 2>&1
             head -80 perf-out/cg_annotate.txt
             mv "$CG_OUT" perf-out/ || true
@@ -1527,8 +1527,8 @@ jobs:
             | tee perf-out/callgrind.log || true
           CL_OUT="$(ls -t callgrind.out.* 2>/dev/null | head -1 || true)"
           if [ -n "$CL_OUT" ]; then
-            # Same broken-pipe hazard as Cachegrind: callgrind_annotate is a
-            # Python script; write the file first, head it afterwards.
+            # callgrind_annotate is a Python script too: same broken-pipe
+            # behavior, so the file is written in full before heading it.
             callgrind_annotate "$CL_OUT" > perf-out/callgrind_annotate.txt 2>&1
             head -40 perf-out/callgrind_annotate.txt
             mv "$CL_OUT" perf-out/ || true

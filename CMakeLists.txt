@@ -425,9 +425,8 @@ check_ipo_supported(RESULT lto_supported)
 # instrumented paths stay easy to debug. The benchmark binaries are listed
 # one by one and the list has to be complete: under Clang the library is
 # stored as bitcode, and a non-LTO link of that archive fails with
-# "file format not recognized". fast_alloc_rdtsc_bench links the library
-# too, so it belongs on the list; its absence broke the library-only
-# clang build (exit 2 at the link of fast_alloc_rdtsc_bench).
+# "file format not recognized". Every binary that links fast_alloc —
+# fast_alloc_rdtsc_bench included — must be on this list.
 if(lto_supported AND NOT FASTALLOC_SANITIZE)
     set_property(TARGET fast_alloc PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     if(FASTALLOC_BUILD_BENCHMARKS)

@@ -94,10 +94,10 @@ The counts above are from local runs of the current tree on Linux with GCC
 clang rows of CI were not run for this tree. Four observations from these
 runs are recorded here:
 
-- **ThreadSanitizer and `mremap` (resolved).** The data race reported earlier
-  in `ConcurrencyTest.ReallocFromMultipleThreads`, and the one CI reported in
-  `AuditConcurrency.MostlyLarge` (15 of 300 isolated runs of the unmodified
-  tree), is not an overlap of two live blocks. ThreadSanitizer watches `mmap`
+- **ThreadSanitizer and `mremap`.** A data race can be reported in
+  `ConcurrencyTest.ReallocFromMultipleThreads` and in
+  `AuditConcurrency.MostlyLarge` (observed in 15 of 300 isolated runs);
+  it is not an overlap of two live blocks. ThreadSanitizer watches `mmap`
   and `munmap` and drops what it recorded about a range once the kernel takes
   it back that way, but it does not intercept `mremap`. A large realloc that
   grows with a moving `mremap` leaves the records of the old range behind, and
@@ -140,13 +140,13 @@ runs are recorded here:
   `mremap`, two `munmap`). If another thread's mapping lands in the addresses
   needed for the extension, the move is repeated from the new address, up to
   three times in all.
-- **What was run on the final tree.** After the counts above were taken,
-  `ConcurrencyTest.ReallocOfSplitMappingWhileOthersAllocate` was added and
-  the ThreadSanitizer growth path was rewritten. Of the Linux rows above,
-  only the ThreadSanitizer row was run again after that, with
+- **Coverage of the counts.** The counts above predate
+  `ConcurrencyTest.ReallocOfSplitMappingWhileOthersAllocate` and the current
+  ThreadSanitizer growth path. Of the Linux rows above, only the
+  ThreadSanitizer row was re-run with both present, under
   `TSAN_OPTIONS=halt_on_error=1:allocator_may_return_null=1` as in CI: all
   123 cases passed without a report. The other Linux rows count one test
-  fewer than the final tree has, and the new case has not been run in those
+  fewer than the tree has, and that case has not been run in those
   configurations on this host.
 - **`AuditMemoryReturn.RssReturnsAfterChurnAndPurge` is sensitive to the
   host's huge-page setting.** Under ASan on this host the audit case failed
@@ -246,9 +246,9 @@ ctest --test-dir build -R "fast_alloc_probe" --output-on-failure   # 16 entries
 ```
 
 The probes are POSIX-only (fresh-process `setenv`/`fork`/`exec` semantics). The
-equivalent regression coverage lives in the gtest suite and does run on Windows:
+equivalent coverage lives in the gtest suite and does run on Windows:
 the `EnvTunablesTest.*` cases start the fresh process with `CreateProcessA` there.
-The only environment-dependent skip left in the main suite is
+The only environment-dependent skip in the main suite is
 `LargeAllocTest.HugeAllocation`, which skips when a 64 MB allocation is refused.
 
 ## 5. How to Reproduce

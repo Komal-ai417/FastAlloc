@@ -74,12 +74,12 @@ TEST(StatsBalanceTest, ReallocGrowShrinkFreeNetsToZero) {
         << " after=" << after.current_live_bytes;
 }
 
-// Regression: cross-thread batched stats must never wrap the live counters
-// or poison the peaks. Threads allocate and free in overlapping waves so
-// free batches can land before the matching alloc batches; a transient
-// wrap of g_live_bytes near SIZE_MAX must never ratchet peak_live_bytes
-// to a garbage value. Post-condition: peaks are sane (< 2^63),
-// current_live returns exactly to baseline.
+// Cross-thread batched stats must never wrap the live counters or poison
+// the peaks. Threads allocate and free in overlapping waves so free
+// batches can land before the matching alloc batches; a transient wrap of
+// g_live_bytes near SIZE_MAX must never ratchet peak_live_bytes to a
+// garbage value. Post-condition: peaks are sane (< 2^63), current_live
+// returns exactly to baseline.
 TEST(StatsBalanceTest, CrossThreadPeakSanity) {
     FastAllocStats before = fast_alloc_stats();
     // static storage duration: a static constant needs no lambda capture on

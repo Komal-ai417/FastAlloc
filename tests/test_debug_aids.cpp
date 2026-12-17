@@ -451,12 +451,12 @@ TEST(DebugAidsTest, CorruptedBlockIsDroppedAndAllocatorSurvives) {
 #endif
 }
 
-// Regression guard: the aligned in-place shrink must update BOTH the stash
-// and the registry record - skipping the registry over-reports
-// current_live_bytes by (old - new) until the block is freed. The registry
-// is the source of truth for live-bytes in debug builds, so the deltas
-// must be exact - the test is debug-only (release live-bytes are
-// approximate by contract).
+// The aligned in-place shrink must update BOTH the stash and the registry
+// record - skipping the registry over-reports current_live_bytes by
+// (old - new) until the block is freed. The registry is the source of
+// truth for live-bytes in debug builds, so the deltas must be exact -
+// the test is debug-only (release live-bytes are approximate by
+// contract).
 #if FASTALLOC_DEBUG_ENABLED && !defined(_WIN32)
 TEST(DebugAidsTest, AlignedReallocShrinkUpdatesRegistry) {
     fast_alloc_purge_thread_cache();

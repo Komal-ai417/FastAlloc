@@ -203,7 +203,7 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     };
     // The fixed literals are only valid probes where the recorded address
     // range says they are foreign. On Windows a large mapping can start low
-    // (a wine run saw VirtualAlloc return 0x100010), and the recorded
+    // (VirtualAlloc is free to place one near 0x100000), and the recorded
     // [floor, ceiling) span then covers unmapped holes: a literal inside
     // the span passes the plausibility gate, and the header read that
     // follows hits an unmapped page and faults. The span check is the
@@ -226,8 +226,8 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     // calls under test run, and the framework is used after the second: with
     // the global operator new replaced, its bookkeeping allocates through
     // this allocator as well.
-    // Sized at run time: std::size(outside) is not a constant expression, so
-    // a plain array here would be a VLA (rejected by MSVC and -Wvla).
+    // Sized at run time: std::size(outside) is not a constant expression,
+    // so an array bound by it would be a VLA.
     const std::size_t probe_count = outside.size();
     std::vector<void*> resized(probe_count, nullptr);
     std::vector<int> failure(probe_count, 0);
@@ -300,8 +300,8 @@ TEST(ApiTest, RangeBoundsAreRejectedAndEveryBlockLiesInside) {
     // The same window as above: the calls under test between the snapshots,
     // the framework after the second.
     const std::uintptr_t bounds[] = {floor, ceiling};
-    // std::size(bounds) is constexpr (C array), but keep the same sized-vector
-    // style as the foreign-pointer test above: VLA-proof under every compiler.
+    // Sized-vector style as in the foreign-pointer test above: an array
+    // bound by a run-time size would be a VLA on some compilers.
     const std::size_t bound_probe_count = std::size(bounds);
     std::vector<void*> resized(bound_probe_count, nullptr);
     std::vector<int> failure(bound_probe_count, 0);

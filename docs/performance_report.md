@@ -182,8 +182,8 @@ tcache is 64 shallow bins with a 7-entry cap — warm-up/teardown is nearly
 free. FastAlloc's 2.6x lead over jemalloc (and 1.2x over mimalloc at T=1)
 comes from the v2 thread-lifecycle work: the TLSCache recycling pool, the
 deferred lock-free exit hand-off, and direct-feed refills. The v1 → v2
-improvement was 2614 → 305 ns/pair (8.6x); today's measurement lands at
-252 ns/pair on this VM generation.
+improvement measured 2614 → 305 ns/pair (8.6x); the current tree measures
+252 ns/pair on the benchmark VM.
 
 ## In-process microbenchmarks (Google Benchmark, std vs FastAlloc)
 

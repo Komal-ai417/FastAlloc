@@ -505,8 +505,8 @@ TEST(AuditMemory, RejectedFreesAreNotCounted) {
 
 TEST(AuditMemory, NonHeadDoubleFreeGuardedByStateStamp) {
 #if !FASTALLOC_DEBUG_ENABLED
-    // Regression: double-free detection must not depend on the victim being
-    // the CURRENT freelist head. Freeing A, then B, then A again leaves A
+    // Double-free detection must not depend on the victim being the
+    // CURRENT freelist head. Freeing A, then B, then A again leaves A
     // non-head - linking A twice builds a cycle (A->B->A) and later hands
     // one block to two owners. The canary dword carries a
     // live/free state stamp, so the second free of A is dropped and
@@ -595,8 +595,8 @@ TEST(AuditMemory, StateStampIsPrivateToTheProcess) {
 
 TEST(AuditMemory, CorruptClassIndexReallocRejectedNotRead) {
 #if !FASTALLOC_DEBUG_ENABLED
-    // Regression: the realloc copy path must bounds-check class_index the
-    // way fast_free does. Computing old_size =
+    // The realloc copy path must bounds-check class_index the way
+    // fast_free does. Computing old_size =
     // UsableSize(block->class_index) unchecked lets a corrupted class_index
     // (0xFFFF) read past the size table and use out-of-bounds garbage as the
     // shrink/copy bound - it must be rejected with EINVAL instead.
@@ -1172,12 +1172,11 @@ TEST(AuditMemory, BadBlockInThePendingQueueDoesNotTakeTheRestWithIt) {
 // ---- aligned stash validation + >1 GiB aligned blocks ------------------------
 
 TEST(AuditMemory, AlignedReallocAboveOneGiBIsLegitimate) {
-    // Regression: fast_realloc's aligned branch must not cap the stashed
-    // old_size at 1 GiB - a perfectly valid fast_aligned_alloc(64,
-    // 1.5 GiB) would fail ANY subsequent realloc with EINVAL and a bogus
-    // "corrupt large header" report. The span is lazily faulted, so this
-    // costs ~no RSS: only the shrink-in-place path is exercised (stash
-    // update, no copy).
+    // fast_realloc's aligned branch must not cap the stashed old_size at
+    // 1 GiB - a perfectly valid fast_aligned_alloc(64, 1.5 GiB) would fail
+    // ANY subsequent realloc with EINVAL and a bogus "corrupt large
+    // header" report. The span is lazily faulted, so this costs ~no RSS:
+    // only the shrink-in-place path is exercised (stash update, no copy).
     const std::size_t big = (1ull << 30) + (512ull << 20); // 1.5 GiB
     void* p = fast_aligned_alloc(64, big);
     ASSERT_NE(p, nullptr);
@@ -1247,10 +1246,10 @@ TEST(AuditMemory, ForgedAlignedStashRoundTripGuarded) {
 // ---- page-cache parked-bytes accounting + per-bin budget ---------------------
 
 TEST(AuditMemory, PageCacheBytesStatTracksParking) {
-    // Regression: page_cache_bytes must track every state change, not just
-    // stores and evicts. The POP paths (exact-bin hit and best-fit split)
-    // also remove parked bytes - missing that strands bytes counted as
-    // parked forever on every store->hit cycle. The cap-bypass path must not
+    // page_cache_bytes must track every state change, not just stores and
+    // evicts. The POP paths (exact-bin hit and best-fit split) also
+    // remove parked bytes - missing that strands bytes counted as parked
+    // forever on every store->hit cycle. The cap-bypass path must not
     // subtract never-stored bytes (that drives the stat negative). And the
     // per-bin retention floor must be 1, not 2: 2 entries park up to 4 MB
     // of 2 MB spans per bin vs the documented 2 MB budget.
