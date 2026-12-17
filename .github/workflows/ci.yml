@@ -1510,7 +1510,12 @@ jobs:
             ./build-rel/fast_alloc_rdtsc_bench 2000 8000 2>&1 | tee perf-out/cachegrind.log
           CG_OUT="$(ls -t cachegrind.out.* 2>/dev/null | head -1 || true)"
           if [ -n "$CG_OUT" ]; then
-            cg_annotate "$CG_OUT" 2>&1 | head -80 | tee perf-out/cg_annotate.txt
+            # Annotate to a file first, then head the file: cg_annotate is a
+            # Python script, and a Python writer whose consumer (head) closes
+            # the pipe early dies of BrokenPipeError with exit 120, which
+            # pipefail would turn into a spurious job failure.
+            cg_annotate "$CG_OUT" > perf-out/cg_annotate.txt 2>&1
+            head -80 perf-out/cg_annotate.txt
             mv "$CG_OUT" perf-out/ || true
           fi
 
@@ -1522,7 +1527,10 @@ jobs:
             | tee perf-out/callgrind.log || true
           CL_OUT="$(ls -t callgrind.out.* 2>/dev/null | head -1 || true)"
           if [ -n "$CL_OUT" ]; then
-            callgrind_annotate "$CL_OUT" 2>&1 | head -40 | tee perf-out/callgrind_annotate.txt
+            # Same broken-pipe hazard as Cachegrind: callgrind_annotate is a
+            # Python script; write the file first, head it afterwards.
+            callgrind_annotate "$CL_OUT" > perf-out/callgrind_annotate.txt 2>&1
+            head -40 perf-out/callgrind_annotate.txt
             mv "$CL_OUT" perf-out/ || true
           fi
 

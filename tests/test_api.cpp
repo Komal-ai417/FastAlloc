@@ -226,10 +226,13 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     // calls under test run, and the framework is used after the second: with
     // the global operator new replaced, its bookkeeping allocates through
     // this allocator as well.
-    void* resized[std::size(outside)] = {};
-    int failure[std::size(outside)] = {};
+    // Sized at run time: std::size(outside) is not a constant expression, so
+    // a plain array here would be a VLA (rejected by MSVC and -Wvla).
+    const std::size_t probe_count = outside.size();
+    std::vector<void*> resized(probe_count, nullptr);
+    std::vector<int> failure(probe_count, 0);
     const FastAllocStats before = fast_alloc_stats();
-    for (std::size_t i = 0; i < std::size(outside); ++i) {
+    for (std::size_t i = 0; i < probe_count; ++i) {
         void* const p = const_cast<void*>(outside[i]);
         fast_free(p);
         fast_free_sized(p, 64);
@@ -239,7 +242,7 @@ TEST(ApiTest, FreeOfAnAddressOutsideTheAllocatorMemoryIsDroppedNotFatal) {
     }
     const FastAllocStats after = fast_alloc_stats();
 
-    for (std::size_t i = 0; i < std::size(outside); ++i) {
+    for (std::size_t i = 0; i < probe_count; ++i) {
         SCOPED_TRACE(outside[i]);
         EXPECT_EQ(resized[i], nullptr);
         EXPECT_EQ(failure[i], EINVAL);
@@ -297,10 +300,13 @@ TEST(ApiTest, RangeBoundsAreRejectedAndEveryBlockLiesInside) {
     // The same window as above: the calls under test between the snapshots,
     // the framework after the second.
     const std::uintptr_t bounds[] = {floor, ceiling};
-    void* resized[std::size(bounds)] = {};
-    int failure[std::size(bounds)] = {};
+    // std::size(bounds) is constexpr (C array), but keep the same sized-vector
+    // style as the foreign-pointer test above: VLA-proof under every compiler.
+    const std::size_t bound_probe_count = std::size(bounds);
+    std::vector<void*> resized(bound_probe_count, nullptr);
+    std::vector<int> failure(bound_probe_count, 0);
     const FastAllocStats before = fast_alloc_stats();
-    for (std::size_t i = 0; i < std::size(bounds); ++i) {
+    for (std::size_t i = 0; i < bound_probe_count; ++i) {
         void* const bound = reinterpret_cast<void*>(bounds[i]);
         fast_free(bound);
         fast_free_sized(bound, 48);
@@ -309,7 +315,7 @@ TEST(ApiTest, RangeBoundsAreRejectedAndEveryBlockLiesInside) {
         failure[i] = errno;
     }
     const FastAllocStats after = fast_alloc_stats();
-    for (std::size_t i = 0; i < std::size(bounds); ++i) {
+    for (std::size_t i = 0; i < bound_probe_count; ++i) {
         SCOPED_TRACE(reinterpret_cast<void*>(bounds[i]));
         EXPECT_EQ(resized[i], nullptr);
         EXPECT_EQ(failure[i], EINVAL);
