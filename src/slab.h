@@ -185,9 +185,16 @@ struct Slab {
      */
     inline void* Allocate() {
 #if FASTALLOC_DEBUG_ENABLED
-        // Invariant check: verify free blocks available.
-        assert_fast(free_blocks > 0 && (free_list != nullptr || next_new < total_blocks),
-                    "Allocate from exhausted slab");
+        // Invariant check: the free-block accounting must agree with the
+        // servable state. A slab may legitimately be called while FULL -
+        // the contract of this method is "nullptr if slab is full" - so the
+        // debug check must not flag that; it must flag only the cases where
+        // the counters and the servable state disagree:
+        //   - free_blocks > 0 but nothing can be served (lost blocks), or
+        //   - free_blocks == 0 but something could still be served
+        //     (over-counted / over-served state).
+        assert_fast((free_list != nullptr || next_new < total_blocks) == (free_blocks > 0),
+                    "free_blocks disagrees with the servable-block state");
 #endif
         if (FAST_UNLIKELY(free_list != nullptr)) {
             if (const char* problem = FreeListHeadProblem(free_list)) {

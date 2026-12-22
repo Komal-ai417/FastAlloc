@@ -101,8 +101,8 @@ TEST(SizeMathTest, UsableSizeAccountsForHeaderAndRedZone) {
     // formula check starts at the smallest produced class.
     for (std::size_t c = 1; c < NUM_SIZE_CLASSES; ++c) {
 #if FASTALLOC_DEBUG_ENABLED
-        EXPECT_EQ(UsableSize(c), ClassIndexToSize(c) - USER_OFFSET - RED_ZONE_RESERVE) << "class "
-                                                                                       << c;
+        EXPECT_EQ(UsableSize(c), ClassIndexToSize(c) - USER_OFFSET - RED_ZONE_RESERVE)
+            << "class " << c;
 #else
         EXPECT_EQ(UsableSize(c), ClassIndexToSize(c) - USER_OFFSET) << "class " << c;
 #endif

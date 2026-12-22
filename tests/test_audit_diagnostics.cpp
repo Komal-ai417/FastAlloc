@@ -39,8 +39,7 @@ namespace {
 // Captures everything written to stderr during 'body' and returns it. The
 // allocator reports through fprintf(stderr, ...) / fflush(stderr), so the
 // capture window around the call sees exactly the diagnostic output.
-template <class Body>
-std::string CaptureStderr(Body body) {
+template <class Body> std::string CaptureStderr(Body body) {
     const int saved = dup(2);
     if (saved < 0)
         return "<dup failed>";
@@ -81,8 +80,8 @@ TEST(AuditPointersTest, BadRangesReturnEarlyWithoutOutput) {
         fast_alloc_audit_pointers(nullptr, nullptr);
         fast_alloc_audit_pointers(nullptr, probe);
         fast_alloc_audit_pointers(probe, nullptr);
-        fast_alloc_audit_pointers(probe, probe);        // empty range
-        fast_alloc_audit_pointers(probe + 16, probe);   // reversed bounds
+        fast_alloc_audit_pointers(probe, probe);      // empty range
+        fast_alloc_audit_pointers(probe + 16, probe); // reversed bounds
     });
     EXPECT_EQ(out, std::string());
 }

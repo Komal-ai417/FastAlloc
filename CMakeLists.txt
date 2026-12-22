@@ -91,7 +91,18 @@ if(MSVC)
     add_definitions(-D_CRT_SECURE_NO_WARNINGS)
     set(WARNING_FLAGS /W4 /WX)
     if(NOT FASTALLOC_SANITIZE)
-        add_compile_options("$<$<CONFIG:Release>:/Ot>" "$<$<CONFIG:Release>:/Ox>" "$<$<CONFIG:Release>:/GL>")
+        add_compile_options("$<$<CONFIG:Release>:/Ot>" "$<$<CONFIG:Release>:/Ox>")
+        # /GL whole-program optimization goes to the library and the
+        # benchmark binaries ONLY — the same LTO policy the GCC/Clang side
+        # implements with INTERPROCEDURAL_OPTIMIZATION further below (the
+        # test binaries are deliberately excluded there). Test code must
+        # not be whole-program-optimized: MSVC /GL+/LTCG WPO across the
+        # allocator and the test TU changes observable behaviour (the
+        # instrumented/observability-heavy tests are exactly the code that
+        # must stay free of it). /LTCG stays on the LINK of every binary
+        # because every Release binary links the /GL-compiled library
+        # archive, which cannot be consumed without it.
+        set(FASTALLOC_MSVC_GL "$<$<CONFIG:Release>:/GL>")
         add_link_options("$<$<CONFIG:Release>:/LTCG>")
     endif()
 else()
@@ -129,7 +140,7 @@ add_library(fast_alloc STATIC
     src/os_memory.cpp
     src/debug_aid.cpp
 )
-target_compile_options(fast_alloc PRIVATE ${WARNING_FLAGS})
+target_compile_options(fast_alloc PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
 target_link_libraries(fast_alloc PUBLIC Threads::Threads)
 
 target_include_directories(fast_alloc PUBLIC include src)
@@ -313,17 +324,17 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     endif()
 
     add_executable(fast_alloc_bench benchmarks/bench_main.cpp)
-    target_compile_options(fast_alloc_bench PRIVATE ${WARNING_FLAGS})
+    target_compile_options(fast_alloc_bench PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     target_link_libraries(fast_alloc_bench PRIVATE fast_alloc benchmark::benchmark)
     fastalloc_stage_asan_runtime(fast_alloc_bench)
 
     add_executable(fast_alloc_bench_extended benchmarks/bench_extended.cpp)
-    target_compile_options(fast_alloc_bench_extended PRIVATE ${WARNING_FLAGS})
+    target_compile_options(fast_alloc_bench_extended PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     target_link_libraries(fast_alloc_bench_extended PRIVATE fast_alloc benchmark::benchmark)
     fastalloc_stage_asan_runtime(fast_alloc_bench_extended)
 
     add_executable(fast_alloc_bench_memory benchmarks/bench_memory.cpp)
-    target_compile_options(fast_alloc_bench_memory PRIVATE ${WARNING_FLAGS})
+    target_compile_options(fast_alloc_bench_memory PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     target_link_libraries(fast_alloc_bench_memory PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_bench_memory)
     if(WIN32)
@@ -337,7 +348,7 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     # benchmark dependency on this one: deterministic op counts + explicit
     # rep/warmup control are the methodology here.
     add_executable(bench_suite benchmarks/benchsuite/bench_suite.cpp)
-    target_compile_options(bench_suite PRIVATE ${WARNING_FLAGS})
+    target_compile_options(bench_suite PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     fastalloc_stage_asan_runtime(bench_suite)
     if(NOT WIN32)
         target_link_libraries(bench_suite PRIVATE fast_alloc ${CMAKE_DL_LIBS})
@@ -354,7 +365,7 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     # header) for local std-allocator contrast; CI runs the FastAlloc
     # variant (cross-allocator contrast comes from bench_suite preloads).
     add_executable(fast_alloc_bench_audit benchmarks/bench_audit.cpp)
-    target_compile_options(fast_alloc_bench_audit PRIVATE ${WARNING_FLAGS})
+    target_compile_options(fast_alloc_bench_audit PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     target_link_libraries(fast_alloc_bench_audit PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_bench_audit)
 
@@ -363,7 +374,7 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     # performance CI job: p50/p90/p99/p99.9/max per-op CPU cycles, ns/op and
     # M ops/sec across every public entry point and container path.
     add_executable(fast_alloc_rdtsc_bench benchmarks/rdtsc_bench.cpp)
-    target_compile_options(fast_alloc_rdtsc_bench PRIVATE ${WARNING_FLAGS})
+    target_compile_options(fast_alloc_rdtsc_bench PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
     target_link_libraries(fast_alloc_rdtsc_bench PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_rdtsc_bench)
 

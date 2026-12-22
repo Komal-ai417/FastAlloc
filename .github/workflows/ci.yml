@@ -1567,7 +1567,7 @@ jobs:
       - name: Install lab tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++-13 clang llvm-18 2>/dev/null || true
+          sudo apt-get install -y -qq g++-13 clang llvm-18
 
       - name: Reference build — Release (gcc)
         run: |
