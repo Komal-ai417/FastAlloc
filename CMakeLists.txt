@@ -162,6 +162,10 @@ if(FASTALLOC_BUILD_TESTS)
         tests/test_env_tunables.cpp
         tests/test_stats_balance.cpp
         tests/test_override_new.cpp
+        tests/test_unit_internals.cpp
+        tests/test_slab_unit.cpp
+        tests/test_audit_diagnostics.cpp
+        tests/test_correctness_gaps.cpp
     )
     target_compile_options(fast_alloc_tests PRIVATE ${WARNING_FLAGS})
     target_link_libraries(fast_alloc_tests PRIVATE fast_alloc GTest::gtest_main)
