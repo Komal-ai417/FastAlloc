@@ -149,7 +149,7 @@ TEST(SlabServiceTest, FreedHeadPassesTheFreeListHeadCheck) {
     // An address outside the block area is named as such, without any
     // dereference of it (the area check runs first).
     const void* below_area = reinterpret_cast<const unsigned char*>(slab) + 1;
-    EXPECT_EQ(slab->FreeListHeadProblem(below_area),
+    EXPECT_STREQ(slab->FreeListHeadProblem(below_area),
               "the address lies outside the block area of the slab");
 }
 
@@ -223,7 +223,7 @@ TEST(BlockSlabProblemTest, RealBlockPassesAndForgedHeadersFail) {
     // slab header: another block's user area, filled with 0x11.
     Slab* saved = a_block->slab;
     a_block->slab = reinterpret_cast<Slab*>(b);
-    EXPECT_EQ(BlockSlabProblem(a_block, 16), "the address is not the header of a slab");
+    EXPECT_STREQ(BlockSlabProblem(a_block, 16), "the address is not the header of a slab");
     EXPECT_TRUE(NamesNoSlab(a_block));
 
     // Restore before returning the block, so the free path validates it.
