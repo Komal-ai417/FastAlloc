@@ -259,10 +259,21 @@ int main(int argc, char** argv) {
             void* fa = fast_aligned_alloc(alignment, size);
 #if !defined(_WIN32)
             void* sys = nullptr;
-            FA_CHECK(posix_memalign(&sys,
-                                    alignment < sizeof(void*) * 2 ? 2 * sizeof(void*) : alignment,
-                                    size) == 0,
-                     "posix_memalign(%zu, %zu) failed", alignment, size);
+            if (size == 0) {
+                // posix_memalign(align, 0) is implementation-defined (a null
+                // pointer or a unique one on success), and memory checkers
+                // reject the call outright (memcheck: "invalid size value").
+                // The reference takes the null outcome the standard permits;
+                // the FastAlloc side must still return its unique non-null
+                // block, and with its alignment (both checked below).
+            } else {
+                FA_CHECK(posix_memalign(&sys,
+                                        alignment < sizeof(void*) * 2
+                                            ? 2 * sizeof(void*)
+                                            : alignment,
+                                        size) == 0,
+                         "posix_memalign(%zu, %zu) failed", alignment, size);
+            }
 #else
             void* sys = std::malloc(size);
             FA_CHECK(sys != nullptr, "std::malloc failed");
@@ -289,12 +300,24 @@ int main(int argc, char** argv) {
                 new_size = 0; // realloc(p, 0): the C11 free-and-return-null path
 
             void* fa = fast_realloc(pair.fa, new_size);
-            void* sys = std::realloc(pair.sys, new_size);
+            void* sys = nullptr;
+            if (new_size == 0) {
+                // realloc(p, 0) is the free-and-return-null path. The
+                // reference side frees explicitly instead of calling the
+                // libc symbol with size 0 - memory checkers reject that
+                // call itself (memcheck: "realloc() with size 0"), and the
+                // standard leaves the outcome implementation-defined. The
+                // FastAlloc side must still free and return nullptr
+                // (checked below).
+                std::free(pair.sys);
+            } else {
+                sys = std::realloc(pair.sys, new_size);
+            }
             Trace("   -> new=%zu fa=%p (old ptr %p)\n", new_size, fa, pair.fa);
             if (new_size == 0) {
-                // realloc(p, 0) == free(p): both sides must report it.
+                // realloc(p, 0) == free(p): both sides are done with the
+                // block now.
                 FA_CHECK(fa == nullptr, "fast_realloc(p, 0) did not free (returned %p)", fa);
-                FA_CHECK(sys == nullptr, "std::realloc(p, 0) did not free (returned %p)", sys);
                 live.erase(live.begin() + static_cast<std::ptrdiff_t>(idx));
                 ++reallocs;
                 continue;
