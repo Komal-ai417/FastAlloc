@@ -150,7 +150,7 @@ TEST(SlabServiceTest, FreedHeadPassesTheFreeListHeadCheck) {
     // dereference of it (the area check runs first).
     const void* below_area = reinterpret_cast<const unsigned char*>(slab) + 1;
     EXPECT_STREQ(slab->FreeListHeadProblem(below_area),
-              "the address lies outside the block area of the slab");
+                 "the address lies outside the block area of the slab");
 }
 
 TEST(SlabServiceTest, DoubleReturnOfTheHeadIsIgnoredInRelease) {
