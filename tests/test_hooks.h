@@ -44,3 +44,18 @@ std::size_t FastAllocTestKeptPageLimit(); // never more than this many
 } // namespace FastAlloc
 
 using namespace FastAlloc;
+
+// ----------------------------------------------------------------------------
+// OomCountdownGuard: restores the OOM injection hook to "off" on every exit
+// path of the test that armed it. Without it, a failing ASSERT between arming
+// and the manual reset leaves the countdown armed and every later test in the
+// same process fails its page allocations for reasons that have nothing to do
+// with its own code.
+// ----------------------------------------------------------------------------
+class OomCountdownGuard {
+public:
+    ~OomCountdownGuard() { FastAllocTestSetOOMCountdown(0); }
+    OomCountdownGuard() = default;
+    OomCountdownGuard(const OomCountdownGuard&) = delete;
+    OomCountdownGuard& operator=(const OomCountdownGuard&) = delete;
+};

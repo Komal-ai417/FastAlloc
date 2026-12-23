@@ -369,14 +369,19 @@ def phase_suite(build, allocs, threads_list, reps, ops_scale, jsonl_path,
     workloads: subset of SUITE_WORKLOADS to RUN this call (parsing covers
     everything recorded in the JSONL — chunked runs accumulate there).
     skip_run: parse-only mode (report regeneration without re-running)."""
-    binary = exe(build, "bench_suite")
-    if not binary:
+    # The binary is only needed to RUN the suite: parse-only mode must work
+    # on any machine that holds the JSONL, without a build directory.
+    binary = None if skip_run else exe(build, "bench_suite")
+    if not skip_run and not binary:
         raise SystemExit("bench_suite binary not found")
     jsonl = Path(jsonl_path)
     jsonl.parent.mkdir(parents=True, exist_ok=True)
     todo = workloads or SUITE_WORKLOADS
 
-    if not skip_run:
+    if not skip_run and allocs:
+        # (An empty allocator list would divide by zero in the rotation
+        # below; a run with nothing to run is skipped, the parsing below
+        # still covers whatever the JSONL already holds.)
         for idx, wl in enumerate(todo):
             ops = max(1000, int(DEFAULT_OPS[wl] * ops_scale))
             rot = idx % len(allocs)                # rotate start order per workload
@@ -389,6 +394,14 @@ def phase_suite(build, allocs, threads_list, reps, ops_scale, jsonl_path,
                 print()
 
     cells = {}
+    # The producer writes the checksum verdict at RECORD level
+    # ({"checksum_ok": false, ...} at the top of the JSONL line); the per-rep
+    # objects carry no such field. A record is accepted only when it is fully
+    # formed AND its record-level verdict is explicitly true: a missing or
+    # false verdict, a malformed line, or a record without repetitions is a
+    # failure that must propagate, never a result that silently counts as
+    # passing.
+    parse_failures = []
     if jsonl.exists():
         for line in jsonl.read_text().splitlines():
             line = line.strip()
@@ -396,17 +409,41 @@ def phase_suite(build, allocs, threads_list, reps, ops_scale, jsonl_path,
                 continue
             try:
                 rec = json.loads(line)
-            except Exception:
+            except Exception as exc:
+                parse_failures.append(f"malformed JSONL record: {line[:96]} ({exc})")
+                continue
+            if not isinstance(rec, dict):
+                parse_failures.append(f"JSONL record is not an object: {line[:96]}")
+                continue
+            missing = [k for k in ("workload", "threads", "label", "reps")
+                       if k not in rec]
+            if missing:
+                parse_failures.append(
+                    f"JSONL record missing field(s) {missing}: {line[:96]}")
+                continue
+            if not isinstance(rec["reps"], list) or not rec["reps"]:
+                parse_failures.append(
+                    f"JSONL record has no repetitions: {line[:96]}")
+                continue
+            if rec.get("checksum_ok") is not True:
+                parse_failures.append(
+                    f"checksum_ok is not true for {rec['label']} {rec['workload']}"
+                    f" T={rec['threads']}: record rejected")
                 continue
             key = (rec["workload"], rec["threads"], rec["label"])
             cells.setdefault(key, []).extend(rec["reps"])
+
+    for failure in parse_failures:
+        note_failure("suite parse: " + failure)
 
     parsed = {}
     for (wl, th, label), reps_list in cells.items():
         cell = {
             "ns_per_op": median_or_none([r.get("ns_per_op") for r in reps_list]),
             "ops_per_sec": median_or_none([r.get("ops_per_sec") for r in reps_list]),
-            "checksum_ok": all(r.get("checksum_ok", True) for r in reps_list),
+            # Accepted records carried an explicit record-level checksum_ok
+            # true; every rep belongs to such a record.
+            "checksum_ok": True,
         }
         if wl in PAIR_WORKLOADS and th == 1:
             cell["p50"] = median_or_none([r.get("p50") for r in reps_list])
@@ -802,6 +839,9 @@ def main():
     print(f"data written   : {args.data}")
 
     # Exit status: a failed checksum outranks a failed run, both are failures.
+    # Rejected records (failed/missing/malformed checksum or structure) are
+    # noted as run failures by phase_suite and exit non-zero; their data is
+    # excluded from the performance verdicts above.
     bad = [k for k, v in suite_cells.items() if not v.get("checksum_ok", True)]
     if bad:
         print("CHECKSUM FAILURES:", bad)

@@ -179,3 +179,20 @@ TEST(CallocContractTest, LargeCallocZeroesTheWholeSpan) {
     p[3 * (1u << 20) - 1] = 2;
     fast_free(p);
 }
+
+// The (nullptr, 0) corner resolved from the source and the header: C11 says
+// realloc(NULL, n) is malloc(n) and realloc(p, 0) frees p; combined, a null
+// pointer with a zero size is a free of nothing - a no-op that returns
+// nullptr WITHOUT allocating (a malloc(0) here would hand out a block that
+// the caller has no way to learn about: it is lost).
+TEST(ReallocZeroContractTest, NullPointerWithZeroSizeIsANoOpNotAnAllocation) {
+    const FastAllocStats before = fast_alloc_stats();
+    errno = 0;
+    void* r = fast_realloc(nullptr, 0);
+    EXPECT_EQ(r, nullptr); // C11: free(nullptr)-equivalent, returns nullptr
+    EXPECT_EQ(errno, 0);   // no error: nothing was attempted
+    // No allocation happened: the live counters did not move.
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.current_live_blocks, before.current_live_blocks);
+    EXPECT_EQ(after.current_live_bytes, before.current_live_bytes);
+}

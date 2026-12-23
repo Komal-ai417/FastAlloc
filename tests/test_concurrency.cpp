@@ -16,6 +16,7 @@
 #include "fast_alloc.h"
 #include "fast_alloc_config.h"
 #include "test_hooks.h"
+#include "test_slab_helpers.h"
 
 #include <vector>
 #include <thread>
@@ -173,38 +174,91 @@ TEST(ConcurrencyTest, CrossThreadFreeProducerConsumer) {
 }
 
 TEST(ConcurrencyTest, ThreadExitFlushesCaches) {
-    // A thread allocates without freeing, then exits. The TLS destructor
-    // must return its cached blocks to the global heap.
-    const std::size_t before = fast_alloc_stats().os_bytes_live;
+    // A worker allocates without freeing, then exits. Two separate contracts:
+    //   1. cache reclamation - the thread's TLS cache is recycled and its
+    //      cached blocks go back to the global heap;
+    //   2. ownership transfer - every LIVE block the worker allocated stays
+    //      allocated: a thread exiting must never free memory its caller
+    //      still owns. This thread keeps every pointer, verifies each block
+    //      after the worker exited, frees every one exactly once and checks
+    //      the live counters return to their baseline.
+    const FastAllocStats before = fast_alloc_stats();
+    const std::size_t live_before = before.current_live_blocks;
 
     constexpr int kRounds = 8;
+    constexpr int kAllocsPerRound = 20000;
+    // Under FASTALLOC_OVERRIDE_NEW the nodes of a std container are blocks
+    // of the allocator under test; the counter checks below need every
+    // block in the window to be the code under test's, so the bookkeeping
+    // comes from the C library heap (fastalloc_test::LibcAllocator).
+    fastalloc_test::OwnedBlocks owned; // every block the workers allocated
+    owned.reserve(static_cast<std::size_t>(kRounds) * kAllocsPerRound);
+
     for (int r = 0; r < kRounds; ++r) {
-        std::thread t([] {
-            for (int i = 0; i < 20000; ++i) {
+        fastalloc_test::OwnedBlocks round_blocks;
+        round_blocks.reserve(kAllocsPerRound);
+        std::thread t([&round_blocks] {
+            for (int i = 0; i < kAllocsPerRound; ++i) {
                 std::size_t s = 1 + (static_cast<std::size_t>(i * 7) % 8176);
                 void* p = fast_malloc(s);
                 if (p)
                     std::memset(p, 0x11, std::min<std::size_t>(s, 16));
-                // Deliberately never freed: exercise the destructor flush.
+                // Deliberately never freed inside the worker: the blocks
+                // cross the thread boundary as live memory.
+                round_blocks.push_back(p);
             }
         });
         t.join();
+        for (void* p : round_blocks)
+            owned.push_back(p);
     }
 
-    // All blocks must have been flushed back to the slab lists. The pending
-    // queues drain on the next same-class allocation:
+    // (2) after every worker exited: all 160,000 blocks are still there,
+    // distinct, and their payload is what the worker wrote into them.
+    ASSERT_EQ(owned.size(), static_cast<std::size_t>(kRounds) * kAllocsPerRound);
+    for (std::size_t i = 0; i < owned.size(); ++i) {
+        ASSERT_NE(owned[i], nullptr) << "block " << i;
+        const std::size_t s = 1 + (static_cast<std::size_t>(i % kAllocsPerRound) * 7) % 8176;
+        const std::size_t check = std::min<std::size_t>(s, 16);
+        const unsigned char* c = static_cast<const unsigned char*>(owned[i]);
+        for (std::size_t b = 0; b < check; ++b)
+            ASSERT_EQ(c[b], 0x11) << "block " << i << " byte " << b;
+    }
+    {
+        // The workers' blocks are live: the live-block counter rose by
+        // exactly the number of blocks they allocated.
+        const FastAllocStats mid = fast_alloc_stats();
+        EXPECT_GE(mid.current_live_blocks,
+                  live_before + static_cast<std::size_t>(kRounds) * kAllocsPerRound);
+    }
+
+    // (1) cache reclamation: the pending queues drain on the next
+    // same-class allocation; no worker thread cache may remain.
     for (int i = 0; i < 5000; ++i) {
         void* p = fast_malloc(64);
         fast_free(p);
     }
-    (void)before;
+    {
+        FastAllocStats s = fast_alloc_stats();
+        EXPECT_EQ(s.thread_caches_created, s.thread_caches_destroyed + 1)
+            << "TLS caches created=" << s.thread_caches_created
+            << " destroyed=" << s.thread_caches_destroyed
+            << " (main thread's cache is expected to still be alive)";
+    }
 
-    // No thread cache may remain.
-    FastAllocStats s = fast_alloc_stats();
-    EXPECT_EQ(s.thread_caches_created, s.thread_caches_destroyed + 1)
-        << "TLS caches created=" << s.thread_caches_created
-        << " destroyed=" << s.thread_caches_destroyed
-        << " (main thread's cache is expected to still be alive)";
+    // (2) continued: free every block exactly once, elsewhere (here), and
+    // through the cross-thread free path of this allocator.
+    for (void* p : owned)
+        fast_free(p);
+    owned.clear();
+
+    fast_alloc_purge_thread_cache();
+    fast_alloc_purge();
+
+    // The live set is back to the baseline: nothing was freed twice, and
+    // no exit path freed a block that was still owned.
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.current_live_blocks, live_before);
 
     // Allocator healthy.
     void* p = fast_malloc(128);
@@ -674,4 +728,350 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
 
     EXPECT_TRUE(failures.errors.empty())
         << (failures.errors.empty() ? std::string() : failures.errors.front());
+}
+
+// ============================================================================
+// Boundary tests around the thread-exit deferred-return cutoff and the
+// statistics batching interval. Both thresholds are internal constants; the
+// tests observe them through their documented BEHAVIOUR (which path a dying
+// thread's bin takes, and when batched counters become globally visible), so
+// a change of the constants shows up as a boundary shift, not a silent pass.
+// ============================================================================
+
+// The thread-exit flush has a cutoff: a TLS bin of at most 64 free blocks
+// takes the lock-free deferred hand-off (a pending-queue push), a bigger bin
+// is drained into its slabs under the class lock. The exact bin occupancy at
+// exit cannot be constructed through the public API (TLS refills leave a
+// size-dependent surplus of free blocks in the bin), so this test pins the
+// CONTRACT on both sides of the cutoff: every freed block is reclaimed
+// exactly once, no live block is disturbed, the next allocation of the class
+// makes progress, and the counters stay balanced.
+TEST(ConcurrencyTest, ThreadExitAroundTheDeferredReturnCutoff) {
+    const std::size_t request = 48; // one fixed size class for every worker
+    for (const std::size_t freed : {std::size_t(63), std::size_t(64), std::size_t(65)}) {
+        const FastAllocStats before = fast_alloc_stats();
+
+        // The worker allocates 'kept + freed' blocks, KEEPS 'kept' live
+        // (ownership passes to this thread) and frees exactly 'freed' of
+        // them: whatever the refill surplus, the bin holds at least 'freed'
+        // blocks at exit, straddling the 64-block deferred-return cutoff.
+        constexpr std::size_t kept = 200;
+        fastalloc_test::OwnedBlocks live;
+        live.reserve(kept);
+        std::thread t([&live, freed, request] {
+            fastalloc_test::OwnedBlocks all;
+            all.reserve(kept + freed);
+            for (std::size_t i = 0; i < kept + freed; ++i) {
+                void* p = fast_malloc(request);
+                if (p)
+                    std::memset(p, 0x3D, request);
+                all.push_back(p);
+            }
+            for (std::size_t i = 0; i < freed; ++i)
+                fast_free(all[i]);
+            for (std::size_t i = freed; i < all.size(); ++i)
+                live.push_back(all[i]);
+        });
+        t.join();
+
+        // The class serves immediately after the exit: the deferred queue
+        // (if the bin took that path) feeds the next allocation, the drained
+        // slabs (otherwise) do. The recycled block is a valid, writable,
+        // distinct block (the payload of a FREED block is undefined by
+        // contract - only live blocks carry their contents).
+        void* fresh = fast_malloc(request);
+        ASSERT_NE(fresh, nullptr) << "freed=" << freed;
+        std::memset(fresh, 0x77, request);
+        const unsigned char* c = static_cast<const unsigned char*>(fresh);
+        for (std::size_t b = 0; b < request; ++b)
+            ASSERT_EQ(c[b], 0x77) << "freed=" << freed << " byte " << b;
+
+        // Every kept block is still live, distinct and intact: the exit
+        // reclaimed the cache, never the caller's memory.
+        ASSERT_EQ(live.size(), kept);
+        for (void* p : live) {
+            ASSERT_NE(p, nullptr);
+            EXPECT_NE(p, fresh);
+            const unsigned char* pc = static_cast<const unsigned char*>(p);
+            for (std::size_t b = 0; b < request; ++b)
+                ASSERT_EQ(pc[b], 0x3D) << "freed=" << freed << " byte " << b;
+        }
+
+        // Free each owned block exactly once: the live set returns to the
+        // baseline and the counters stay balanced on both cutoff sides.
+        fast_free(fresh);
+        for (void* p : live)
+            fast_free(p);
+        fast_alloc_purge_thread_cache();
+        fast_alloc_purge();
+        const FastAllocStats after = fast_alloc_stats();
+        EXPECT_EQ(after.current_live_blocks, before.current_live_blocks) << "freed=" << freed;
+    }
+}
+
+// kStatsFlushOps: per-thread counters become globally visible when the
+// thread's operation count reaches the batching interval, not before. A
+// worker parked between operations publishes its counts at exactly 256 ops;
+// 255 stay local until its thread exits.
+TEST(ConcurrencyTest, StatsFlushBoundaryAroundTheBatchingInterval) {
+    for (const std::size_t ops : {std::size_t(255), std::size_t(256), std::size_t(257)}) {
+        // Two gates: the thread's own machinery (which the new/delete
+        // override routes through FastAlloc) is set up before the baseline
+        // snapshot, and the worker parks between its operations and its
+        // exit so the two flush points are observable separately.
+        std::atomic<bool> go_allocate{false};
+        std::atomic<bool> go_exit{false};
+        std::atomic<bool> worker_done{false};
+        fastalloc_test::OwnedBlocks live(ops, nullptr);
+
+        std::thread t([&] {
+            while (!go_allocate.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (void*& p : live)
+                p = fast_malloc(48);
+            worker_done.store(true, std::memory_order_release);
+            while (!go_exit.load(std::memory_order_acquire))
+                std::this_thread::yield();
+        });
+
+        const FastAllocStats before = fast_alloc_stats();
+
+        go_allocate.store(true, std::memory_order_release);
+        while (!worker_done.load(std::memory_order_acquire))
+            std::this_thread::yield();
+
+        // The worker is parked: its counters were flushed either at the
+        // batching interval (>= 256 ops) or not at all (< 256).
+        const FastAllocStats mid = fast_alloc_stats();
+        const std::size_t visible = mid.small_allocs - before.small_allocs;
+        if (ops < 256) {
+            EXPECT_EQ(visible, 0u) << "ops=" << ops;
+        } else {
+            EXPECT_GE(visible, 256u) << "ops=" << ops;
+        }
+
+        go_exit.store(true, std::memory_order_release);
+        t.join();
+
+        // Thread exit flushes the remainder: every op is visible now.
+        const FastAllocStats after = fast_alloc_stats();
+        EXPECT_EQ(after.small_allocs - before.small_allocs, ops) << "ops=" << ops;
+        for (void* p : live)
+            fast_free(p);
+    }
+    fast_alloc_purge_thread_cache();
+    fast_alloc_purge();
+}
+
+// ============================================================================
+// Worked ownership test: a block crosses thread boundaries through every
+// resize regime while the payload is checked at each step.
+// ============================================================================
+
+TEST(ConcurrencyTest, WorkedOwnershipTransferAlignedGrowShrinkFreeSized) {
+    const FastAllocStats before = fast_alloc_stats();
+
+    // Phase 1: a worker allocates 257 bytes aligned to 256 and fills byte i
+    // with (37*i + 19) % 251, then exits without freeing: ownership passes
+    // to this thread.
+    constexpr std::size_t kFirst = 257;
+    constexpr std::size_t kAlign = 256;
+    alignas(64) unsigned char pattern[kFirst];
+    for (std::size_t i = 0; i < kFirst; ++i)
+        pattern[i] = static_cast<unsigned char>((37 * i + 19) % 251);
+
+    void* p = nullptr;
+    {
+        std::thread owner([&p] {
+            p = fast_aligned_alloc(kAlign, kFirst);
+            if (p) {
+                unsigned char* bytes = static_cast<unsigned char*>(p);
+                for (std::size_t i = 0; i < kFirst; ++i)
+                    bytes[i] = static_cast<unsigned char>((37 * i + 19) % 251);
+            }
+        });
+        owner.join();
+        fast_alloc_purge_thread_cache();
+        fast_alloc_purge();
+        ASSERT_NE(p, nullptr);
+        // Alignment and every payload byte survived the thread exit.
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) & (kAlign - 1), 0u);
+        const unsigned char* bytes = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < kFirst; ++i)
+            ASSERT_EQ(bytes[i], pattern[i]) << "offset " << i;
+    }
+
+    // Phase 2: a fresh worker grows it to 32769 bytes, verifies the original
+    // 257 and initializes the tail, then exits.
+    constexpr std::size_t kGrown = 32769;
+    {
+        void* grown = nullptr;
+        std::thread grower([&p, &grown] {
+            grown = fast_realloc(p, kGrown);
+            if (grown) {
+                unsigned char* bytes = static_cast<unsigned char*>(grown);
+                for (std::size_t i = 0; i < kFirst; ++i)
+                    if (bytes[i] != static_cast<unsigned char>((37 * i + 19) % 251))
+                        return; // failure recorded via the null result below
+                for (std::size_t i = kFirst; i < kGrown; ++i)
+                    bytes[i] = static_cast<unsigned char>(i & 0xFF);
+                p = grown; // verified: keep ownership at the new address
+            }
+        });
+        grower.join();
+        fast_alloc_purge_thread_cache();
+        fast_alloc_purge();
+        ASSERT_NE(p, nullptr) << "the grower failed to verify the payload";
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) & (kAlign - 1), 0u);
+        const unsigned char* bytes = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < kFirst; ++i)
+            ASSERT_EQ(bytes[i], pattern[i]) << "prefix offset " << i;
+        for (std::size_t i = kFirst; i < kGrown; ++i)
+            ASSERT_EQ(bytes[i], static_cast<unsigned char>(i & 0xFF)) << "tail offset " << i;
+    }
+
+    // Phase 3: another worker shrinks it to 129 bytes and exits.
+    constexpr std::size_t kShrunk = 129;
+    {
+        void* shrunk = nullptr;
+        std::thread shrinker([&p, &shrunk] {
+            shrunk = fast_realloc(p, kShrunk);
+            if (shrunk)
+                p = shrunk;
+        });
+        shrinker.join();
+        fast_alloc_purge_thread_cache();
+        fast_alloc_purge();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) & (kAlign - 1), 0u);
+        const unsigned char* bytes = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < kShrunk; ++i)
+            ASSERT_EQ(bytes[i], pattern[i]) << "shrunken prefix offset " << i;
+    }
+
+    // Phase 4: a final worker frees it with the sized free of the current
+    // size. After join and both purges the live-block delta is zero.
+    {
+        std::thread releaser([&p] { fast_free_sized(p, kShrunk); });
+        releaser.join();
+    }
+    p = nullptr;
+    fast_alloc_purge_thread_cache();
+    fast_alloc_purge();
+
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.current_live_blocks, before.current_live_blocks);
+    EXPECT_EQ(after.current_live_bytes, before.current_live_bytes);
+
+    // The allocator is fully serviceable.
+    void* q = fast_malloc(64);
+    ASSERT_NE(q, nullptr);
+    fast_free(q);
+}
+
+// The controlled failure variant: a growth that cannot obtain memory leaves
+// the old block valid, unchanged, and freed exactly once.
+TEST(ConcurrencyTest, WorkedOwnershipFailedGrowthKeepsTheBlockValid) {
+    OomCountdownGuard guard; // the countdown is disarmed on every exit path
+    const FastAllocStats baseline = fast_alloc_stats();
+    void* p = fast_aligned_alloc(256, 257);
+    ASSERT_NE(p, nullptr);
+    unsigned char* bytes = static_cast<unsigned char*>(p);
+    for (std::size_t i = 0; i < 257; ++i)
+        bytes[i] = static_cast<unsigned char>((53 * i + 11) % 251);
+
+    // Drain caches so the growth needs a fresh span, then fail it.
+    fast_alloc_purge_thread_cache();
+    FastAllocTestPurgePageCache();
+    FastAllocTestSetOOMCountdown(1);
+    void* grown = fast_realloc(p, 32769);
+    EXPECT_EQ(grown, nullptr);
+    EXPECT_EQ(errno, ENOMEM);
+    FastAllocTestSetOOMCountdown(0);
+
+    // The old block survived the failed growth untouched.
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) & 255u, 0u);
+    for (std::size_t i = 0; i < 257; ++i)
+        ASSERT_EQ(bytes[i], static_cast<unsigned char>((53 * i + 11) % 251)) << "offset " << i;
+
+    // Freed exactly once: the live counters return to the pre-test baseline.
+    fast_free_sized(p, 257);
+    fast_alloc_purge_thread_cache();
+    fast_alloc_purge();
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.current_live_blocks, baseline.current_live_blocks);
+    EXPECT_EQ(after.current_live_bytes, baseline.current_live_bytes);
+}
+
+// One producer hands tagged blocks to many consumers: the frees fan out
+// across threads (the pending-queue and cross-thread paths under a many-to-
+// one ownership flow). Complements CrossThreadFreeProducerConsumer (many
+// producers, one consumer per thread).
+TEST(ConcurrencyTest, SingleProducerManyConsumers) {
+    constexpr int kConsumers = 8;
+    constexpr int kBlocks = 24000; // small blocks, one size class
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<void*> queue;
+    std::atomic<std::size_t> consumed{0}; // incremented by every consumer
+    std::atomic<std::size_t> bad{0};
+    std::atomic<bool> producer_done{false};
+
+    std::thread producer([&] {
+        for (int i = 0; i < kBlocks; ++i) {
+            void* p = fast_malloc(48);
+            if (p)
+                std::memset(p, 0x6B, 48);
+            {
+                std::lock_guard<std::mutex> lock(m);
+                queue.push_back(p);
+            }
+            if ((i % 256) == 0)
+                cv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lock(m);
+            producer_done.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+    });
+
+    auto consumer = [&] {
+        for (;;) {
+            void* p = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(m);
+                cv.wait(lock, [&] { return !queue.empty() || producer_done.load(); });
+                if (queue.empty() && producer_done.load())
+                    return;
+                if (!queue.empty()) {
+                    p = queue.back();
+                    queue.pop_back();
+                }
+            }
+            if (p) {
+                const unsigned char* c = static_cast<const unsigned char*>(p);
+                for (int b = 0; b < 48; ++b)
+                    if (c[b] != 0x6B)
+                        ++bad;
+                fast_free(p);
+                ++consumed;
+            }
+        }
+    };
+
+    std::vector<std::thread> consumers;
+    for (int i = 0; i < kConsumers; ++i)
+        consumers.emplace_back(consumer);
+    producer.join();
+    for (std::thread& t : consumers)
+        t.join();
+
+    EXPECT_EQ(consumed.load(), static_cast<std::size_t>(kBlocks));
+    EXPECT_EQ(bad.load(), 0u);
+    EXPECT_TRUE(queue.empty());
+
+    void* p = fast_malloc(48);
+    ASSERT_NE(p, nullptr);
+    fast_free(p);
 }

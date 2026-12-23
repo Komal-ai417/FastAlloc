@@ -107,8 +107,13 @@ jobs:
           set +e
           # 1) Failing / timed-out / not-run tests from ctest's last run.
           if [ -f build/Testing/Temporary/LastTest.log ]; then
-            grep -E '\((Failed|Timeout|Not Run)\)' build/Testing/Temporary/LastTest.log \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.'
+            # line after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              build/Testing/Temporary/LastTest.log | head -40 \
+              | sed 's/^/::error::ctest: /'
           fi
           # 2) Compiler/linker errors: an incremental rebuild re-emits a
           #    deterministic build error within seconds (near no-op when
@@ -171,8 +176,12 @@ jobs:
         run: |
           set +e
           for log in build/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.' line
+            # after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            [ -f "$log" ] && awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
             cmake --build build --config Release -j > ci-rebuild.log 2>&1
@@ -303,8 +312,12 @@ jobs:
         run: |
           set +e
           for log in build/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.' line
+            # after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            [ -f "$log" ] && awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
             cmake --build build --config Release -j \
@@ -387,8 +400,12 @@ jobs:
         run: |
           set +e
           for log in build/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.' line
+            # after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            [ -f "$log" ] && awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
             cmake --build build -j > ci-rebuild.log 2>&1
@@ -425,8 +442,12 @@ jobs:
         run: |
           set +e
           for log in build/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.' line
+            # after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            [ -f "$log" ] && awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
             cmake --build build -j > ci-rebuild.log 2>&1
@@ -484,8 +505,12 @@ jobs:
         run: |
           set +e
           for log in build/Testing/Temporary/LastTest.log; do
-            [ -f "$log" ] && grep -E '\((Failed|Timeout|Not Run)\)' "$log" \
-              | head -40 | sed 's/^[[:space:]]*/::error::ctest: /'
+            # CTest's LastTest.log marks a failure with a 'Test Failed.' line
+            # after the 'N/M Testing: <name>' header (timeouts included);
+            # pairing the two publishes WHICH tests failed as a public
+            # annotation instead of a bare exit code.
+            [ -f "$log" ] && awk '/^[0-9]+\/[0-9]+ Testing: /{name=$0; sub(/^[0-9]+\/[0-9]+ Testing: /,"",name)} /^Test Failed\./{if(name!="")print name}' \
+              "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
             cmake --build build -j --target fast_alloc_test_binaries \

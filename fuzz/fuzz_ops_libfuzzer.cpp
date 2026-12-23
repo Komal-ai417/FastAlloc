@@ -1,5 +1,6 @@
 // libFuzzer target: persistent allocator state across inputs (the shadow
-// model accumulates; the heap is NOT reset), ASan+UBSan instrumented.
+// model's records AND handle order accumulate; the heap is NOT reset), with
+// the live set bounded by fuzzcore's slot/byte caps (deterministic drains).
 // Build: clang++ -fsanitize=fuzzer,address,undefined -g -O1 -std=gnu++17
 //        -I ../include -I ../src fuzz_ops_libfuzzer.cpp [../src/*.cpp]
 #include "fuzz_core.h"

@@ -395,8 +395,15 @@ struct RepResult {
 // Workload: alloc/free pairs (tiny / small-mixed / random-1-4096)
 // ============================================================================
 
-// Batch timings (ns) for single-thread latency percentile capture.
-using PairsRun = std::vector<uint64_t>;
+// Timed batches (duration + actual op count) for single-thread latency
+// percentile capture. Every batch is normalized by its OWN length: the last,
+// short batch of a non-multiple op count is not divided by the full batch
+// size.
+struct PairsBatch {
+    uint64_t dur;
+    uint32_t n;
+};
+using PairsRun = std::vector<PairsBatch>;
 
 static RepResult run_pairs(int dist, int threads, uint64_t ops, bool latency,
                            PairsRun* out_batches) {
@@ -427,7 +434,7 @@ static RepResult run_pairs(int dist, int threads, uint64_t ops, bool latency,
                     g_api.free(p);
                 }
                 uint64_t t1 = now_ns();
-                out_batches->push_back(t1 - t0);
+                out_batches->push_back({t1 - t0, (uint32_t)n});
             }
         } else {
             for (uint64_t i = 0; i < my_ops; ++i) {
@@ -450,21 +457,25 @@ static RepResult run_pairs(int dist, int threads, uint64_t ops, bool latency,
     r.ops_per_sec = ops / ((double)wall / 1e9);
 
     if (latency && out_batches && threads == 1 && !out_batches->empty()) {
-        std::vector<uint64_t>& v = *out_batches;
+        // Per-batch means: each batch's duration divided by the number of
+        // operations it actually contains.
+        std::vector<double> v;
+        v.reserve(out_batches->size());
+        for (const PairsBatch& b : *out_batches)
+            v.push_back((double)b.dur / (double)(b.n ? b.n : 1));
         std::sort(v.begin(), v.end());
-        auto q = [&](double p) {
-            return (double)v[(size_t)(p * (double)(v.size() - 1))] / (double)LAT;
-        };
+        auto q = [&](double p) { return v[(size_t)(p * (double)(v.size() - 1))]; };
         r.p50 = q(0.50);
         r.p99 = q(0.99);
         r.p999 = q(0.999);
-        // mean from batches must agree with wall time; sanity only.
     }
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
     r.checksum_ok = bad_tags.load() == 0;
     r.extra_a = bad_tags.load();
-    r.note = (latency && threads == 1) ? "latency-pct" : "";
+    r.note = (latency && threads == 1)
+                 ? "latency-pct: percentiles of per-batch mean ns/op (batch=64 ops)"
+                 : "";
     return r;
 }
 
@@ -480,11 +491,18 @@ static RepResult run_ramp(int threads, uint64_t ops, size_t width) {
     std::vector<uint32_t> sizes(Wp, 0);
     std::atomic<uint64_t> bad_tags{0};
 
+    // 1 op = 1 pair (one malloc + one free), the same unit run_pairs uses.
+    // A cycle ramps 0 -> Wp -> 0, i.e. Wp pairs per thread per cycle. The
+    // workload CANNOT stop mid-cycle (a half-ramped set would change its
+    // character), so the completed work is counted and reported, never
+    // assumed to equal the requested op count.
+    std::atomic<uint64_t> actual_pairs{0};
     auto body = [&](GateDone* gd, uint64_t my_ops, uint32_t tid) {
         FastRng rng(g_cfg.seed ^ (0x811C9DC5ull * (tid + 1)));
         uint64_t tag_base = (uint64_t)tid << 48;
         void** my_slots = (threads == 1) ? slots.data() : new void*[Wp];
         uint32_t* my_sizes = (threads == 1) ? sizes.data() : new uint32_t[Wp];
+        uint64_t my_pairs = 0;
         if (threads > 1) {
             for (size_t i = 0; i < Wp; ++i) {
                 my_slots[i] = nullptr;
@@ -495,7 +513,7 @@ static RepResult run_ramp(int threads, uint64_t ops, size_t width) {
             gd->arrive();
             gd->wait_go();
         }
-        uint64_t pair_per_cycle = 2 * (uint64_t)Wp;
+        uint64_t pair_per_cycle = 2 * (uint64_t)Wp; // mallocs + frees per cycle
         uint64_t cycles = my_ops / pair_per_cycle;
         if (cycles == 0)
             cycles = 1;
@@ -514,7 +532,9 @@ static RepResult run_ramp(int threads, uint64_t ops, size_t width) {
                 g_api.free(p);
                 my_slots[i] = nullptr;
             }
+            my_pairs += (uint64_t)Wp;
         }
+        actual_pairs.fetch_add(my_pairs, std::memory_order_relaxed);
         if (gd)
             gd->mark_done();
         if (threads > 1) {
@@ -526,17 +546,24 @@ static RepResult run_ramp(int threads, uint64_t ops, size_t width) {
     uint64_t wall = run_threaded(threads, ops, body);
     (void)slots;
     (void)sizes;
-    r.ops = ops;
-    r.ns_per_op = (double)wall / (double)ops;
-    r.ops_per_sec = ops / ((double)wall / 1e9);
+    // Divide by the work that actually completed, not by what was requested:
+    // a cycle cannot be cut in half, so a small --ops still runs whole cycles.
+    const uint64_t work = actual_pairs.load();
+    r.ops = work;
+    r.ns_per_op = work ? (double)wall / (double)work : 0.0;
+    r.ops_per_sec = work ? (double)work / ((double)wall / 1e9) : 0.0;
     r.live_bytes = 0; // set is empty at rep end
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
     r.checksum_ok = bad_tags.load() == 0;
     r.extra_a = bad_tags.load();
-    char nbuf[128];
-    std::snprintf(nbuf, sizeof nbuf, "width=%zu slots, %zu cylces/rep", width,
-                  (size_t)(ops / (2 * (uint64_t)width)));
+    r.extra_b = work; // actual pairs, for the report
+    char nbuf[192];
+    std::snprintf(nbuf, sizeof nbuf,
+                  "width=%zu slots, %zu cycles/rep, requested=%llu ops, actual=%llu pairs "
+                  "(1 op = 1 malloc+free pair)",
+                  width, (size_t)(ops / (2 * (uint64_t)width)), (unsigned long long)ops,
+                  (unsigned long long)work);
     r.note = nbuf;
     return r;
 }
@@ -895,13 +922,18 @@ static RepResult run_realloc_grow(uint64_t ops) {
     r.rss_start_mb = mb((double)current_rss_bytes());
     std::atomic<uint64_t> bad_tags{0};
 
+    constexpr uint64_t kTagBase = 0xDEADBEEFull;
     uint64_t t0 = now_ns();
     uint64_t done = 0;
     FastRng rng(g_cfg.seed ^ 0x5DEECE66Dull);
     std::size_t init = 16;
     void* p = g_api.malloc(init);
     std::size_t cur = init;
-    tag_store(p, cur, 0xDEADBEEFull);
+    // The tag counts steps WITHIN the current string: it restarts at 0 when
+    // the string restarts, so consecutive checks always compare against the
+    // tag the previous step of THIS string wrote.
+    std::size_t step = 0;
+    tag_store(p, cur, kTagBase + step);
 
     while (done < ops) {
         std::size_t want = cur + (cur >> 1) + 16; // 1.5x geometric
@@ -910,7 +942,8 @@ static RepResult run_realloc_grow(uint64_t ops) {
             init = 16 + (std::size_t)(rng.next() % 16);
             p = g_api.malloc(init);
             cur = init;
-            tag_store(p, cur, 0xDEADBEEFull);
+            step = 0;
+            tag_store(p, cur, kTagBase + step);
             continue;
         }
         void* q = g_api.realloc(p, want);
@@ -920,13 +953,54 @@ static RepResult run_realloc_grow(uint64_t ops) {
         } // OOM -> bail
         p = q;
         cur = want;
-        tag_store(p, std::min(cur, (std::size_t)8), 0xDEADBEEFull + done);
-        if (!tag_verify(p, std::min(cur, (std::size_t)8), 0xDEADBEEFull + done))
+        // The OLD tag (written by the PREVIOUS step) must have survived the
+        // resize: check it BEFORE the new tag overwrites it. Checking only
+        // the newly written value would let a realloc that loses the payload
+        // pass unnoticed.
+        if (!tag_verify(p, 8, kTagBase + step))
+            bad_tags.fetch_add(1);
+        ++step;
+        tag_store(p, std::min(cur, (std::size_t)8), kTagBase + step);
+        if (!tag_verify(p, std::min(cur, (std::size_t)8), kTagBase + step))
             bad_tags.fetch_add(1);
         ++done;
     }
     g_api.free(p);
     uint64_t t1 = now_ns();
+
+    // Untimed full-payload replay: grow one string with an offset-dependent
+    // pattern and verify the ENTIRE prefix after every step. The timed loop
+    // above checks tags; this replay proves the full payload survives.
+    {
+        unsigned char* rp = static_cast<unsigned char*>(g_api.malloc(16));
+        std::size_t rcur = 16;
+        const auto fill_all = [&](unsigned char* b, std::size_t from, std::size_t to) {
+            for (std::size_t i = from; i < to; ++i)
+                b[i] = static_cast<unsigned char>((i * 131u + 7u) & 0xFFu);
+        };
+        fill_all(rp, 0, rcur);
+        while (rcur < 8192) {
+            std::size_t want = rcur + (rcur >> 1) + 16;
+            if (want > 8192)
+                want = 8192;
+            unsigned char* rq = static_cast<unsigned char*>(g_api.realloc(rp, want));
+            if (!rq)
+                break;
+            bool intact = true;
+            for (std::size_t i = 0; i < rcur; ++i) {
+                if (rq[i] != static_cast<unsigned char>((i * 131u + 7u) & 0xFFu)) {
+                    intact = false;
+                    break;
+                }
+            }
+            if (!intact)
+                bad_tags.fetch_add(1);
+            fill_all(rq, rcur, want);
+            rp = rq;
+            rcur = want;
+        }
+        g_api.free(rp);
+    }
 
     r.ops = done;
     r.ns_per_op = (double)(t1 - t0) / (double)(done ? done : 1);
@@ -934,8 +1008,93 @@ static RepResult run_realloc_grow(uint64_t ops) {
     r.checksum_ok = bad_tags.load() == 0;
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
-    r.note = "geometric 1.5x growth to 8KB, verify after every step";
+    r.note = "geometric 1.5x growth to 8KB, old tag + full-payload replay verified";
     return r;
+}
+
+// The negative control: a deliberately corrupted payload must be DETECTED by
+// the realloc-grow verification. A workload that cannot fail its own checksum
+// cannot certify the allocator; this self-test fails the run when the guard
+// stops guarding. Exit 0: the healthy chain passes AND the corrupted chain is
+// caught. Exit 42: the guard itself is broken.
+static int realloc_grow_selftest() {
+    std::atomic<uint64_t> bad_tags{0};
+    const std::size_t steps = 250;
+
+    constexpr uint64_t kOkBase = 0xC0FFEE00ull;
+    constexpr uint64_t kBadBase = 0xABAD1DEAull;
+    // (1) Healthy chain: every old tag survives (tags index steps within the
+    // current string, restarting when the string restarts).
+    unsigned char* p = static_cast<unsigned char*>(g_api.malloc(16));
+    std::size_t cur = 16;
+    std::size_t ok_step = 0;
+    tag_store(p, cur, kOkBase + ok_step);
+    for (std::size_t guard = 0; guard < steps; ++guard) {
+        std::size_t want = cur + (cur >> 1) + 16;
+        if (want > 8192) {
+            g_api.free(p);
+            p = static_cast<unsigned char*>(g_api.malloc(16));
+            cur = 16;
+            ok_step = 0;
+            tag_store(p, cur, kOkBase + ok_step);
+            continue;
+        }
+        unsigned char* q = static_cast<unsigned char*>(g_api.realloc(p, want));
+        if (!q)
+            break;
+        p = q;
+        cur = want;
+        if (!tag_verify(p, 8, kOkBase + ok_step))
+            bad_tags.fetch_add(1);
+        ++ok_step;
+        tag_store(p, std::min(cur, (std::size_t)8), kOkBase + ok_step);
+    }
+    g_api.free(p);
+    if (bad_tags.load() != 0) {
+        std::printf("  self-test FAIL: healthy realloc chain flagged %llu tag losses\n",
+                    (unsigned long long)bad_tags.load());
+        return 42;
+    }
+
+    // (2) Corrupted chain: a realloc that drops the preserved first byte must
+    // be caught. A stand-in for a broken allocator: after the realloc, the
+    // old tag is destroyed before the check runs (the check must see it).
+    unsigned char* c = static_cast<unsigned char*>(g_api.malloc(16));
+    std::size_t ccur = 16;
+    std::size_t bad_step = 0;
+    tag_store(c, ccur, kBadBase + bad_step);
+    std::size_t caught = 0;
+    for (std::size_t guard = 0; guard < steps; ++guard) {
+        std::size_t want = ccur + (ccur >> 1) + 16;
+        if (want > 8192) {
+            g_api.free(c);
+            c = static_cast<unsigned char*>(g_api.malloc(16));
+            ccur = 16;
+            bad_step = 0;
+            tag_store(c, ccur, kBadBase + bad_step);
+            continue;
+        }
+        unsigned char* q = static_cast<unsigned char*>(g_api.realloc(c, want));
+        if (!q)
+            break;
+        // Simulated corruption: the resize lost the preserved first byte.
+        q[0] = static_cast<unsigned char>(~q[0]);
+        if (!tag_verify(q, 8, kBadBase + bad_step))
+            ++caught; // detected: the guard works
+        ++bad_step;
+        tag_store(q, std::min(want, (std::size_t)8), kBadBase + bad_step);
+        c = q;
+        ccur = want;
+    }
+    g_api.free(c);
+    if (caught == 0) {
+        std::printf("  self-test FAIL: a realloc that lost the preserved tag was NOT "
+                    "detected\n");
+        return 42;
+    }
+    std::printf("  self-test OK: healthy chain clean, corrupted chain detected (%zu hits)\n",
+                caught);
+    return 0;
 }
 
 // ============================================================================
@@ -1247,6 +1406,12 @@ int main(int argc, char** argv) {
             const char* v = next();
             if (v)
                 g_cfg.warmup = std::atoi(v);
+        } else if (a == "--self-test") {
+            setup_allocator();
+            const int rc = realloc_grow_selftest();
+            if (rc == 0)
+                std::printf("SELF-TEST-OK realloc-grow verification catches corruption\n");
+            return rc;
         } else if (a == "--list") {
             for (const auto& w : kWorkloads)
                 std::printf("%s\n", w.name);
@@ -1279,6 +1444,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // --ops 0 would silently run the workload's default (millions of ops):
+    // an explicit zero must be an error, not a surprise.
+    if (g_cfg.ops == 0) {
+        std::fprintf(stderr, "--ops 0 is not a valid workload size\n");
+        print_usage();
+        return 2;
+    }
     uint64_t ops = g_cfg.ops ? g_cfg.ops : def->default_ops;
     bool is_overhead = g_cfg.workload == "overhead";
     int reps = is_overhead ? 1 : g_cfg.reps;

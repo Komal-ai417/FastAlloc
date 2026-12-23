@@ -22,7 +22,12 @@
 //
 // Build (standalone, like fuzz_standalone):
 //   g++ -O2 -std=gnu++17 -I../include -I../src fuzz_differential.cpp ../src/*.cpp -pthread
-// Usage: ./fuzz_differential [seconds] [seed]   (defaults: 20s, seed 42)
+// Usage: ./fuzz_differential [seconds] [seed] [fixed_ops]
+//   seconds    > 0, numeric (invalid values are rejected with exit 2, never
+//              silently treated as a zero-work "clean" run)
+//   seed       optional (default 42)
+//   fixed_ops  optional: run exactly N ops instead of a time budget, so a
+//              failing campaign replays deterministically with the same seed.
 // ============================================================================
 #include "fast_alloc.h"
 #include "fast_alloc_config.h"
@@ -31,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <chrono>
 #include <random>
 #include <cstdarg>
@@ -111,16 +117,69 @@ void Trace(const char* fmt, ...) {
     } while (0)
 
 // Random op stream parameters: mostly small sizes, some large, some aligned.
+// Includes 0: FastAlloc's zero-size contract (unique non-null pointer, one
+// usable byte) is checked through a FastAlloc-specific branch; the libc side
+// may return null for size 0 per the C standard and is accepted either way.
 std::size_t RandSize(std::mt19937& rng) {
-    static const std::size_t sizes[] = {1,    7,    16,   32,   48,   96,   128,   257,   512,
-                                        1024, 2048, 4000, 8176, 8192, 9000, 65536, 262144};
+    static const std::size_t sizes[] = {0,   1,    7,    16,   32,   48,   96,   128,   257,
+                                        512, 1024, 2048, 4000, 8176, 8192, 9000, 65536, 262144};
     return sizes[rng() % (sizeof(sizes) / sizeof(sizes[0]))];
+}
+
+// Strictly-positive numeric budget. A garbage or <= 0 argument is an error,
+// not a dry run.
+bool ParsePositiveBudget(const char* text, double& out) {
+    if (!text || !*text)
+        return false;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0')
+        return false;
+    if (v <= 0.0)
+        return false;
+    out = v;
+    return true;
+}
+
+bool ParsePositiveCount(const char* text, std::size_t& out) {
+    if (!text || !*text)
+        return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0')
+        return false;
+    if (v == 0)
+        return false;
+    out = static_cast<std::size_t>(v);
+    return true;
+}
+
+void PrintUsage(const char* argv0) {
+    std::fprintf(stderr,
+                 "usage: %s [seconds] [seed] [fixed_ops]\n"
+                 "  seconds    time budget, a number > 0\n"
+                 "  seed       RNG seed (default 42)\n"
+                 "  fixed_ops  run exactly N ops (deterministic replay with the seed)\n",
+                 argv0);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    const double budget = argc > 1 ? std::atof(argv[1]) : 20.0;
+    double budget = 20.0;
+    std::size_t fixed_ops = 0;
+    if (argc > 1 && !ParsePositiveBudget(argv[1], budget)) {
+        std::fprintf(stderr, "invalid budget: '%s' (must be a number > 0)\n", argv[1]);
+        PrintUsage(argv[0]);
+        return 2;
+    }
+    if (argc > 3 && !ParsePositiveCount(argv[3], fixed_ops)) {
+        std::fprintf(stderr, "invalid op count: '%s' (must be an integer > 0)\n", argv[3]);
+        PrintUsage(argv[0]);
+        return 2;
+    }
     const unsigned seed = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 42u;
 
     std::mt19937 rng(seed);
@@ -133,10 +192,14 @@ int main(int argc, char** argv) {
                 drains = 0, peak_live = 0;
 
     for (;;) {
-        const double elapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        if (elapsed >= budget)
+        if (fixed_ops == 0) {
+            const double elapsed =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (elapsed >= budget)
+                break;
+        } else if (g_ops >= fixed_ops) {
             break;
+        }
 
         ++g_ops;
         peak_live = live.size() > peak_live ? live.size() : peak_live;
@@ -147,25 +210,43 @@ int main(int argc, char** argv) {
             Trace("op=%zu ALLOC %zu\n", g_ops, size);
             void* fa = fast_malloc(size);
             void* sys = std::malloc(size);
-            FA_CHECK(fa != nullptr, "fast_malloc(%zu) returned nullptr", size);
-            FA_CHECK(sys != nullptr, "std::malloc(%zu) returned nullptr", size);
+            if (size == 0) {
+                // FastAlloc-specific zero-size branch: the documented contract
+                // is a UNIQUE NON-NULL pointer with one usable byte. libc is
+                // allowed to return null for size 0, so only the FastAlloc
+                // side is required to be non-null, and the byte is written.
+                FA_CHECK(fa != nullptr, "fast_malloc(0) returned nullptr (contract: non-null)");
+                static_cast<unsigned char*>(fa)[0] = 0x5A;
+            } else {
+                FA_CHECK(fa != nullptr, "fast_malloc(%zu) returned nullptr", size);
+                FA_CHECK(sys != nullptr, "std::malloc(%zu) returned nullptr", size);
+            }
             const std::size_t seq = ++g_seq;
             FillMarker(fa, seq, size);
             FillMarker(sys, seq, size);
             live.push_back({fa, sys, size, seq, 0});
             ++allocs;
-        } else if (op < 40) { // CALLOC (zero semantics, both sides)
-            const std::size_t n = 1 + rng() % 64;
+        } else if (op < 40) { // CALLOC (zero semantics, both sides; n=0 covered)
+            const std::size_t n = (rng() % 16 == 0) ? 0 : 1 + rng() % 64;
             const std::size_t esz = 1 + rng() % 256;
             Trace("op=%zu CALLOC %zux%zu\n", g_ops, n, esz);
             const std::size_t size = n * esz;
             void* fa = fast_calloc(n, esz);
             void* sys = std::calloc(n, esz);
-            FA_CHECK(fa != nullptr, "fast_calloc(%zu,%zu) failed", n, esz);
-            FA_CHECK(sys != nullptr, "std::calloc(%zu,%zu) failed", n, esz);
+            if (n == 0) {
+                // Same zero-size contract as malloc(0): FastAlloc must return
+                // a unique non-null pointer; libc may legally return null.
+                FA_CHECK(fa != nullptr, "fast_calloc(%zu, %zu) returned nullptr (contract)", n,
+                         esz);
+            } else {
+                FA_CHECK(fa != nullptr, "fast_calloc(%zu,%zu) failed", n, esz);
+                FA_CHECK(sys != nullptr, "std::calloc(%zu,%zu) failed", n, esz);
+            }
             const std::size_t seq = ++g_seq;
-            FA_CHECK(std::memcmp(fa, sys, size) == 0,
-                     "calloc regions differ: fast %p vs sys %p (n=%zu esz=%zu)", fa, sys, n, esz);
+            if (size > 0 && fa && sys)
+                FA_CHECK(std::memcmp(fa, sys, size) == 0,
+                         "calloc regions differ: fast %p vs sys %p (n=%zu esz=%zu)", fa, sys, n,
+                         esz);
             FillMarker(fa, seq, size);
             FillMarker(sys, seq, size);
             live.push_back({fa, sys, size, seq, 0});
@@ -204,6 +285,8 @@ int main(int argc, char** argv) {
             std::size_t new_size = RandSize(rng);
             if (rng() % 2)
                 new_size = old_size + 1 + (rng() % 4096);
+            else if (rng() % 64 == 0)
+                new_size = 0; // realloc(p, 0): the C11 free-and-return-null path
 
             void* fa = fast_realloc(pair.fa, new_size);
             void* sys = std::realloc(pair.sys, new_size);
@@ -216,8 +299,15 @@ int main(int argc, char** argv) {
                 ++reallocs;
                 continue;
             }
-            FA_CHECK(fa != nullptr, "fast_realloc(%p, %zu) failed", pair.fa, new_size);
-            FA_CHECK(sys != nullptr, "std::realloc(%p, %zu) failed", pair.sys, new_size);
+            if (old_size == 0) {
+                // Growing a zero-size block: both sides hand out a fresh
+                // block for the new size; the prefix to compare is empty.
+                FA_CHECK(fa != nullptr, "fast_realloc(p, 0 -> %zu) failed", new_size);
+                FA_CHECK(sys != nullptr, "std::realloc(p, 0 -> %zu) failed", new_size);
+            } else {
+                FA_CHECK(fa != nullptr, "fast_realloc(%p, %zu) failed", pair.fa, new_size);
+                FA_CHECK(sys != nullptr, "std::realloc(%p, %zu) failed", pair.sys, new_size);
+            }
             const std::size_t keep = old_size < new_size ? old_size : new_size;
             // THE differential: the surviving prefix must be byte-identical
             // between the two allocators.
@@ -295,6 +385,12 @@ int main(int argc, char** argv) {
     }
     live.clear();
 
+    // A campaign that did no work has no verdict: "clean" must mean "every
+    // observable agreed over a non-empty campaign".
+    if (g_ops == 0) {
+        std::fprintf(stderr, "[differential] campaign did no work: refusing the clean verdict\n");
+        return 1;
+    }
     if (g_failures != 0)
         return 2;
     std::printf("DIFF-CLEAN ops=%zu allocs=%zu callocs=%zu aligned=%zu "

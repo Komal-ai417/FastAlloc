@@ -378,6 +378,22 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     target_link_libraries(fast_alloc_rdtsc_bench PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_rdtsc_bench)
 
+    # The benchmark evidence chain (bench_suite JSONL writer -> Python
+    # reader -> report) is guarded by parser fixture tests: a failed,
+    # missing or malformed checksum verdict must never count as a pass.
+    # Registered when a Python interpreter is available; otherwise the
+    # fixture tests are still runnable by hand.
+    include(CTest)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME bench_compare_parser_tests
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchsuite/test_bench_compare.py)
+        set_tests_properties(bench_compare_parser_tests PROPERTIES
+            TIMEOUT 300
+            ENVIRONMENT "BENCH_SUITE_BIN=$<TARGET_FILE:bench_suite>")
+    endif()
+
     target_link_libraries(fast_alloc_bench PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_extended PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_memory PRIVATE Threads::Threads)

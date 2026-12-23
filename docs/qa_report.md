@@ -4,10 +4,10 @@
 
 ## 1. Test Plan Coverage
 
-The Google Test suite (`fast_alloc_tests`) spans **16 files** (169 cases run
-in a default Release build; 189 under `FASTALLOC_DEBUG` — debug adds the
+The Google Test suite (`fast_alloc_tests`) spans **16 files** (175 cases run
+in a default Release build; 195 under `FASTALLOC_DEBUG` — debug adds the
 death-test/registry battery; enabling `FASTALLOC_OVERRIDE_NEW` adds 18 more
-from `test_override_new.cpp`). Of the debug run, 183 pass and 6
+from `test_override_new.cpp`). Of the debug run, 189 pass and 6
 intentionally skip in debug builds, because the debug registry fatals on
 forged pointers by design: four `ApiTest` cases
 (`FreeWithCorruptLargeHeaderIsDroppedNotCached`,
@@ -83,12 +83,12 @@ CI runs this battery on every push across Linux and Windows (see §4).
 
 | Configuration | Suite | Result | Wall time |
 | :--- | :--- | :--- | ---: |
-| Release (`-O3`, `-Wall -Wextra -Werror`) | 169 tests | **PASS** — zero warnings | 16.5 s |
-| Debug (`-g -DFASTALLOC_DEBUG`) | 189 tests | **PASS** (183 run + 6 by-design skips; all detections verified) | 134 s |
-| AddressSanitizer + UBSan (release) | 169 tests | **PASS** — zero memory errors | 87 s |
-| ThreadSanitizer | 169 tests | **PASS** — zero data races in one full run of the final tree; the realloc concurrency tests and all `AuditConcurrency.*` cases also passed 25 isolated runs each. Large growth moves the span to a fresh mapping, see the first note below | 306 s |
-| LeakSanitizer (Debug) | 169 tests | **PASS** — zero leaks | 151 s |
-| `FASTALLOC_OVERRIDE_NEW` (release) | 169 + 18 tests | **PASS** — override dispatch, sized and nothrow delete forms, standard-library workloads on top of the replacement | — |
+| Release (`-O3`, `-Wall -Wextra -Werror`) | 175 tests | **PASS** — zero warnings | 6.2 s |
+| Debug (`-g -DFASTALLOC_DEBUG`) | 195 tests | **PASS** (189 run + 6 by-design skips; all detections verified) | 8.0 s |
+| AddressSanitizer + UBSan (release) | 175 tests | **PASS** — zero memory errors | 56 s |
+| ThreadSanitizer | 175 tests | **PASS** — zero data races in one full run of the final tree; the realloc concurrency tests and all `AuditConcurrency.*` cases also passed 25 isolated runs each. Large growth moves the span to a fresh mapping, see the first note below | 108 s |
+| LeakSanitizer (Debug) | 175 tests | **PASS** — zero leaks | 56 s |
+| `FASTALLOC_OVERRIDE_NEW` (release) | 175 + 18 tests | **PASS** — override dispatch, sized and nothrow delete forms, standard-library workloads on top of the replacement | 6.9 s |
 | LeakSanitizer-equivalent (registry) | via debug suite | leak counts exact in debug mode | — |
 
 The counts above are from local runs of the current tree on Linux with GCC
