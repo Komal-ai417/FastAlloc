@@ -186,7 +186,7 @@ TEST(ConcurrencyTest, ThreadExitFlushesCaches) {
     const std::size_t live_before = before.current_live_blocks;
 
     constexpr int kRounds = 8;
-    constexpr int kAllocsPerRound = 20000;
+    static constexpr int kAllocsPerRound = 20000;
     // Under FASTALLOC_OVERRIDE_NEW the nodes of a std container are blocks
     // of the allocator under test; the counter checks below need every
     // block in the window to be the code under test's, so the bookkeeping
@@ -747,7 +747,7 @@ TEST(ConcurrencyTest, ReallocFromMultipleThreads) {
 // exactly once, no live block is disturbed, the next allocation of the class
 // makes progress, and the counters stay balanced.
 TEST(ConcurrencyTest, ThreadExitAroundTheDeferredReturnCutoff) {
-    const std::size_t request = 48; // one fixed size class for every worker
+    static constexpr std::size_t request = 48; // one fixed size class for every worker
     for (const std::size_t freed : {std::size_t(63), std::size_t(64), std::size_t(65)}) {
         const FastAllocStats before = fast_alloc_stats();
 
@@ -755,10 +755,10 @@ TEST(ConcurrencyTest, ThreadExitAroundTheDeferredReturnCutoff) {
         // (ownership passes to this thread) and frees exactly 'freed' of
         // them: whatever the refill surplus, the bin holds at least 'freed'
         // blocks at exit, straddling the 64-block deferred-return cutoff.
-        constexpr std::size_t kept = 200;
+        static constexpr std::size_t kept = 200;
         fastalloc_test::OwnedBlocks live;
         live.reserve(kept);
-        std::thread t([&live, freed, request] {
+        std::thread t([&live, freed] {
             fastalloc_test::OwnedBlocks all;
             all.reserve(kept + freed);
             for (std::size_t i = 0; i < kept + freed; ++i) {
@@ -874,8 +874,8 @@ TEST(ConcurrencyTest, WorkedOwnershipTransferAlignedGrowShrinkFreeSized) {
     // Phase 1: a worker allocates 257 bytes aligned to 256 and fills byte i
     // with (37*i + 19) % 251, then exits without freeing: ownership passes
     // to this thread.
-    constexpr std::size_t kFirst = 257;
-    constexpr std::size_t kAlign = 256;
+    static constexpr std::size_t kFirst = 257;
+    static constexpr std::size_t kAlign = 256;
     alignas(64) unsigned char pattern[kFirst];
     for (std::size_t i = 0; i < kFirst; ++i)
         pattern[i] = static_cast<unsigned char>((37 * i + 19) % 251);
@@ -903,7 +903,7 @@ TEST(ConcurrencyTest, WorkedOwnershipTransferAlignedGrowShrinkFreeSized) {
 
     // Phase 2: a fresh worker grows it to 32769 bytes, verifies the original
     // 257 and initializes the tail, then exits.
-    constexpr std::size_t kGrown = 32769;
+    static constexpr std::size_t kGrown = 32769;
     {
         void* grown = nullptr;
         std::thread grower([&p, &grown] {
@@ -931,7 +931,7 @@ TEST(ConcurrencyTest, WorkedOwnershipTransferAlignedGrowShrinkFreeSized) {
     }
 
     // Phase 3: another worker shrinks it to 129 bytes and exits.
-    constexpr std::size_t kShrunk = 129;
+    static constexpr std::size_t kShrunk = 129;
     {
         void* shrunk = nullptr;
         std::thread shrinker([&p, &shrunk] {

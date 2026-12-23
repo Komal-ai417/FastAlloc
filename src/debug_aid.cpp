@@ -1,4 +1,5 @@
 #include "debug_aid.h"
+#include "log_level_parse.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -60,20 +61,12 @@ unsigned long CurrentTid() {
 }
 
 int InitialLogLevel() {
-    const char* env = fast_getenv("FASTALLOC_LOG_LEVEL");
-    if (env && *env) {
-        int v = std::atoi(env);
-        if (v < 0)
-            v = 0;
-        if (v > 5)
-            v = 5;
-        return v;
-    }
 #if FASTALLOC_DEBUG_ENABLED
-    return static_cast<int>(LogLevel::Warning);
+    const int fallback = static_cast<int>(LogLevel::Warning);
 #else
-    return static_cast<int>(LogLevel::Off);
+    const int fallback = static_cast<int>(LogLevel::Off);
 #endif
+    return detail::ParseLogLevelText(fast_getenv("FASTALLOC_LOG_LEVEL"), fallback);
 }
 } // namespace
 

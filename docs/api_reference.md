@@ -99,7 +99,10 @@ unmaps every cached page span. Useful before RSS measurements.
 ### `fast_alloc_log_set_level(level)`
 Runtime log level. Requires `FASTALLOC_LOGGING` (implied by
 `FASTALLOC_DEBUG`); otherwise a silent no-op. The initial level can also be
-set with the `FASTALLOC_LOG_LEVEL` environment variable (0–5).
+set with the `FASTALLOC_LOG_LEVEL` environment variable: a fully-parsed
+decimal integer, clamped into 0–5 (a value beyond the range, including one
+no integer can hold, clamps to the nearest bound; any other text is the
+build default).
 
 ## Build Options (CMake)
 
@@ -116,7 +119,7 @@ set with the `FASTALLOC_LOG_LEVEL` environment variable (0–5).
 
 | Variable | Meaning | Default |
 | :--- | :--- | :--- |
-| `FASTALLOC_LOG_LEVEL` | Initial log level 0–5 | 0 (release) / 2 (debug) |
+| `FASTALLOC_LOG_LEVEL` | Initial log level 0–5. Parsed once, with `strtol`: a fully-parsed decimal integer, clamped into [0, 5] (a value beyond the range, including a saturating one no integer can hold, clamps to the nearest bound); empty text, no digits and trailing garbage fall back to the default | 0 (release) / 2 (debug) |
 | `FASTALLOC_PAGE_CACHE_MB` | Global page-cache retention cap in MB. Parsed once, with `strtoull`: a decimal integer with optional leading blanks and sign, in (0, 2^20] MB (at most 4095 MB where `size_t` is 32 bits wide); `0`, negative values, trailing garbage and values out of range all fall back to the default (0 does NOT disable the cache) | 64 |
 
 ## Error Handling Summary

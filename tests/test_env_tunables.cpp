@@ -15,6 +15,9 @@
 #include <gtest/gtest.h>
 #include "fast_alloc.h"
 #include "page_cache_limit.h"
+#include "log_level_parse.h"
+#include "debug_aid.h"
+#include "fast_alloc_config.h"
 #include "test_hooks.h"
 
 #include <cstdint>
@@ -108,6 +111,45 @@ TEST(PageCacheLimitTextTest, GarbageNegativeAndAboveCapAreTheDefault) {
     EXPECT_EQ(detail::PageCacheLimitBytes<std::size_t>("16", 64), 16 * MB);
 }
 
+// ----------------------------------------------------------------------------
+// The parse of FASTALLOC_LOG_LEVEL itself (pure function of the setting's
+// text, in process on every platform). The level is applied once, at the
+// first use of the logging subsystem; the fresh-process cases below cover
+// that wiring.
+// ----------------------------------------------------------------------------
+TEST(LogLevelTextTest, AcceptedTextIsTheLevel) {
+    EXPECT_EQ(detail::ParseLogLevelText("0", 7), 0);
+    EXPECT_EQ(detail::ParseLogLevelText("3", 7), 3);
+    EXPECT_EQ(detail::ParseLogLevelText("5", 7), 5);
+    // strtoll syntax the platform parse accepts: explicit sign, leading blank.
+    EXPECT_EQ(detail::ParseLogLevelText("+4", 7), 4);
+    EXPECT_EQ(detail::ParseLogLevelText(" 2", 7), 2);
+}
+
+TEST(LogLevelTextTest, OutOfRangeTextClampsToTheNearestBound) {
+    EXPECT_EQ(detail::ParseLogLevelText("6", 7), 5);
+    EXPECT_EQ(detail::ParseLogLevelText("-1", 7), 0);
+    // Saturating parses of values no integer can hold: the level clamps to
+    // the nearest bound instead of wrapping to the opposite end of the scale.
+    EXPECT_EQ(detail::ParseLogLevelText("99999999999999999999", 7), 5);
+    EXPECT_EQ(detail::ParseLogLevelText("-99999999999999999999", 7), 0);
+    EXPECT_EQ(detail::ParseLogLevelText("2147483648", 7), 5);
+    EXPECT_EQ(detail::ParseLogLevelText("9223372036854775807", 7), 5);
+}
+
+TEST(LogLevelTextTest, MalformedTextIsTheDefault) {
+    for (const char* text : {"x3", // garbage in front of the digits
+                             "3x", // trailing garbage
+                             "",   // empty
+                             " ",  // blank, no digits
+                             "--"}) {
+        EXPECT_EQ(detail::ParseLogLevelText(text, 4), 4) << "FASTALLOC_LOG_LEVEL=" << text;
+    }
+    EXPECT_EQ(detail::ParseLogLevelText(nullptr, 4), 4);
+    // The default is returned as given: the parse never clamps it.
+    EXPECT_EQ(detail::ParseLogLevelText("not-a-level", 7), 7);
+}
+
 static int PageCacheProbeMain() {
 #if defined(_WIN32)
     SYSTEM_INFO si{};
@@ -168,6 +210,16 @@ static const bool fa_probe_dispatch = [] {
     if (mode && mode[0] == '1') {
         PageCacheProbeMain(); // noreturn (std::_Exit)
     }
+#if FASTALLOC_LOGGING_ENABLED
+    // The log-level helper needs the compiled-in logging subsystem; the
+    // first LogGetLevel() of the fresh process performs the environment
+    // parse the parent wants to observe.
+    const char* log_mode = std::getenv("FA_LOGLEVEL_HELPER_MODE");
+    if (log_mode && log_mode[0] == '1') {
+        const int level = static_cast<int>(FastAlloc::LogGetLevel());
+        std::_Exit(10 + level); // 10..15: the level the allocator applied
+    }
+#endif
     return true;
 }();
 
@@ -263,6 +315,52 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
     return static_cast<int>(exit_code);
 }
 
+#if FASTALLOC_LOGGING_ENABLED
+// Runs this same binary in the log-level helper mode under a
+// FASTALLOC_LOG_LEVEL setting (nullptr: the variable is unset); the child
+// exits with 10 + the level the allocator applied (or -1 / 127 on
+// spawn/exec failure).
+int RunChildWithLogLevel(const char* value) {
+    char exe_path[4096];
+    const DWORD n = GetModuleFileNameA(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path)));
+    if (n == 0 || n >= sizeof(exe_path))
+        return -1;
+
+    char cmd_line[4104];
+    std::snprintf(cmd_line, sizeof(cmd_line), "\"%s\"", exe_path);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = FALSE;
+    {
+        ScopedWinEnvVar g_mode("FA_LOGLEVEL_HELPER_MODE", "1");
+        if (value) {
+            ScopedWinEnvVar g_val("FASTALLOC_LOG_LEVEL", value);
+            ok = CreateProcessA(exe_path, cmd_line, nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+                                &si, &pi);
+        } else {
+            ScopedWinEnvVar g_val("FASTALLOC_LOG_LEVEL", nullptr);
+            ok = CreateProcessA(exe_path, cmd_line, nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+                                &si, &pi);
+        }
+    }
+    if (!ok)
+        return -1;
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = static_cast<DWORD>(-1);
+    if (wait_rc == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
+            exit_code = static_cast<DWORD>(-1);
+        }
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return static_cast<int>(exit_code);
+}
+#endif // FASTALLOC_LOGGING_ENABLED
+
 #else // !_WIN32
 
 // Runs this same binary in helper mode under a FASTALLOC_PAGE_CACHE_MB
@@ -296,6 +394,37 @@ int RunChildWithEnv(const char* value, const char* max_mb, const char* min_mb) {
         return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+#if FASTALLOC_LOGGING_ENABLED
+// Runs this same binary in the log-level helper mode under a
+// FASTALLOC_LOG_LEVEL setting (nullptr: the variable is unset); the child
+// exits with 10 + the level the allocator applied (or -1 / 127 on
+// spawn/exec failure).
+int RunChildWithLogLevel(const char* value) {
+    char argv0[4096];
+    ssize_t n = readlink("/proc/self/exe", argv0, sizeof(argv0) - 1);
+    if (n <= 0)
+        return -1;
+    argv0[n] = '\0';
+    char* const argv[] = {argv0, nullptr};
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        setenv("FA_LOGLEVEL_HELPER_MODE", "1", 1);
+        if (value)
+            setenv("FASTALLOC_LOG_LEVEL", value, 1);
+        else
+            unsetenv("FASTALLOC_LOG_LEVEL");
+        execv(argv0, argv);
+        std::_Exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+#endif // FASTALLOC_LOGGING_ENABLED
 
 #endif // _WIN32
 
@@ -359,3 +488,33 @@ TEST(EnvTunablesTest, PageCacheMbAcceptedValuesAreTheLimit) {
                          << (c.max_mb ? c.max_mb : "default") << " MB): " << DescribeProbeExit(rc);
     }
 }
+
+#if FASTALLOC_LOGGING_ENABLED
+// The level the RUNNING allocator applies, in a fresh process per value
+// (the parse happens once, at the first use of the logging subsystem; the
+// parent's level may already be cached). The child exits 10 + level.
+TEST(EnvTunablesTest, LogLevelTextSetsTheLevelOfAFreshProcess) {
+    struct Case {
+        const char* value; // null: the variable is unset
+        int expected;      // the level the allocator must apply
+    };
+#if FASTALLOC_DEBUG_ENABLED
+    const int unset_or_garbage = static_cast<int>(FastAlloc::LogLevel::Warning);
+#else
+    const int unset_or_garbage = static_cast<int>(FastAlloc::LogLevel::Off);
+#endif
+    const Case cases[] = {
+        {"5", 5},                     // in range
+        {"0", 0},                     // in range, the bottom
+        {"99999999999999999999", 5},  // saturating: clamps to Trace, never wraps to Off
+        {"2147483648", 5},            // just past INT_MAX, same contract
+        {"-99999999999999999999", 0}, // saturating below: clamps to Off
+        {"3x", unset_or_garbage},     // malformed: the build default
+        {nullptr, unset_or_garbage},  // unset: the build default
+    };
+    for (const Case& c : cases) {
+        int rc = RunChildWithLogLevel(c.value);
+        EXPECT_EQ(rc, 10 + c.expected) << "FASTALLOC_LOG_LEVEL=" << (c.value ? c.value : "(unset)");
+    }
+}
+#endif // FASTALLOC_LOGGING_ENABLED
