@@ -267,11 +267,9 @@ int main(int argc, char** argv) {
                 // the FastAlloc side must still return its unique non-null
                 // block, and with its alignment (both checked below).
             } else {
-                FA_CHECK(posix_memalign(&sys,
-                                        alignment < sizeof(void*) * 2
-                                            ? 2 * sizeof(void*)
-                                            : alignment,
-                                        size) == 0,
+                FA_CHECK(posix_memalign(
+                             &sys, alignment < sizeof(void*) * 2 ? 2 * sizeof(void*) : alignment,
+                             size) == 0,
                          "posix_memalign(%zu, %zu) failed", alignment, size);
             }
 #else
