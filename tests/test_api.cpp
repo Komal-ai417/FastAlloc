@@ -54,8 +54,22 @@ TEST(ApiTest, FreeSizedWrongHintRoutesToTrueClass) {
     // not be lost in the class-4 bin.
     void* again = fast_malloc(8);
     ASSERT_NE(again, nullptr);
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: p waits in the ring, so the very next
+    // allocation cannot be p. Once it leaves, its own header routes it to the
+    // TRUE class bin and a class-1 request gets it back ('again' stays live,
+    // so nothing of class 1 sits in front of p).
+    EXPECT_NE(again, p);
+    DrainQuarantineForTest();
+    void* recycled = fast_malloc(8);
+    ASSERT_NE(recycled, nullptr);
+    EXPECT_EQ(recycled, p); // recycled through the correct bin
+    fast_free(recycled);
+    fast_free(again);
+#else
     EXPECT_EQ(again, p); // recycled through the correct bin
     fast_free(again);
+#endif
 
     // Allocator stays fully serviceable afterwards.
     for (int i = 0; i < 256; ++i) {

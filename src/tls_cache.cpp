@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
+#if FASTALLOC_QUARANTINE_ACTIVE
+#include <cstring>
+#endif
 #include <new>
 
 namespace FastAlloc {
@@ -18,6 +21,31 @@ namespace {
 
 std::atomic<std::uint64_t> g_rejected_frees{0};
 std::atomic<std::uint64_t> g_bin_heal_events{0};
+
+// R04 test hooks: the cache-pool event counters count only while a test
+// armed them (one relaxed load per thread exit otherwise).
+std::atomic<bool> g_pool_events_armed{false};
+std::atomic<std::uint64_t> g_pool_pushes{0};
+std::atomic<std::uint64_t> g_pool_frees{0};
+
+#if FASTALLOC_QUARANTINE_ACTIVE
+std::atomic<std::uint64_t> g_quarantine_uaf_reports{0};
+
+// Diagnostic for a freed block whose poison was overwritten while it waited
+// in the quarantine (a write through a dangling pointer): reported once per
+// process, like the other invariant reports.
+void ReportQuarantineUaf(const void* block, std::size_t class_index) {
+    const std::uint64_t n = g_quarantine_uaf_reports.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1) {
+        std::fprintf(stderr,
+                     "[fastalloc-quarantine] block %p (class=%zu) was written "
+                     "while it waited in the thread quarantine after free "
+                     "(use-after-free write). Total reports=%llu\n",
+                     block, class_index, (unsigned long long)n);
+        std::fflush(stderr);
+    }
+}
+#endif
 
 void PrintInvariantEvent(const char* kind, std::size_t class_index, std::uint32_t claimed,
                          std::size_t actual) {
@@ -113,11 +141,15 @@ struct CachePool {
             slots[count.load(std::memory_order_relaxed)] = c;
             count.fetch_add(1, std::memory_order_relaxed);
             lock.clear(std::memory_order_release);
+            if (g_pool_events_armed.load(std::memory_order_relaxed))
+                g_pool_pushes.fetch_add(1, std::memory_order_relaxed);
         } else {
             lock.clear(std::memory_order_release);
             std::size_t page_size = OSMemory::GetPageSize();
             std::size_t alloc_size = (sizeof(TLSCache) + page_size - 1) & ~(page_size - 1);
             OSMemory::FreePages(c, alloc_size);
+            if (g_pool_events_armed.load(std::memory_order_relaxed))
+                g_pool_frees.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -240,8 +272,42 @@ void TLSCache::InitTlsKey() {
 }
 #endif
 
+std::size_t TLSCache::BinCountsForTest(std::uint32_t* counts, std::size_t max) const {
+    const std::size_t classes = max < NUM_SIZE_CLASSES ? max : NUM_SIZE_CLASSES;
+    std::size_t highest = 0;
+    for (std::size_t c = 0; c < classes; ++c) {
+        counts[c] = bins_[c].count;
+        if (bins_[c].count > 0)
+            highest = c + 1;
+    }
+    for (std::size_t c = classes; c < max; ++c)
+        counts[c] = 0;
+    return highest;
+}
+
+// R02B: the arena of this thread's cache. Default: the next one
+// round-robin (GetNextArena). R02B on a platform that names the current CPU
+// (Linux/glibc sched_getcpu): cpu % NUM_ARENAS, so every thread of one CPU
+// shares one arena and its cache lines stay on that core. The probe is one
+// small function; the fallback is the reviewed default everywhere else.
+#if FASTALLOC_EXPERIMENT_R02B_ENABLED && defined(__linux__) && defined(__GLIBC__)
+// sched_getcpu is a plain C function of glibc behind _GNU_SOURCE; the
+// prototype is declared at file scope (pthread.h may have pulled sched.h in
+// already, so a later #define would come too late for its guards).
+extern "C" int sched_getcpu(void);
+#endif
+
+static uint32_t ChooseArenaIndex() {
+#if FASTALLOC_EXPERIMENT_R02B_ENABLED && defined(__linux__) && defined(__GLIBC__)
+    const int cpu = sched_getcpu();
+    if (cpu >= 0)
+        return static_cast<uint32_t>(cpu) % GlobalHeap::NUM_ARENAS;
+#endif
+    return GlobalHeap::GetInstance().GetNextArena();
+}
+
 TLSCache::TLSCache()
-    : arena_index_(GlobalHeap::GetInstance().GetNextArena())
+    : arena_index_(ChooseArenaIndex())
 #if !FASTALLOC_DEBUG_ENABLED
       ,
       live_stamp_(BlockLiveStamp()), free_stamp_(BlockFreeStamp())
@@ -333,6 +399,11 @@ void TLSCache::FlushStats() {
 }
 
 void TLSCache::FlushToGlobalHeap() {
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Quarantined blocks are not on any bin yet; they have to reach one before
+    // the bins flush, or they would stay behind with the retiring cache.
+    QuarantineDrain();
+#endif
     // Thread-exit deferral cap: small remnants (the interesting case for
     // thread-churn - a handful of surplus refill blocks per class) take the
     // lock-free pending hand-off. Bigger bins go through the locked path so
@@ -405,24 +476,44 @@ void* TLSCache::AllocateBlockSlow(std::size_t class_index) {
 
     // Adaptive refill: start at initial refill target and double on consecutive misses, capped at
     // max_cache/2.
+    constexpr std::size_t kInitialRefill = 16;
     CacheBin& bin = bins_[class_index];
     std::size_t target_count = bin.next_refill;
     if (target_count == 0)
-        target_count = 16; // kInitialRefill
+        target_count = kInitialRefill;
     std::size_t hard_cap = max_cache / 2;
     if (hard_cap == 0)
         hard_cap = 1;
     if (target_count > hard_cap)
         target_count = hard_cap;
+#if !FASTALLOC_EXPERIMENT_R02_ENABLED
     bin.next_refill =
         static_cast<uint32_t>((target_count * 2 <= hard_cap) ? target_count * 2 : hard_cap);
+#endif
 
     std::size_t actual_count = 0;
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+    std::size_t transfer_served = 0;
+    FreeBlock* batch_head = GlobalHeap::GetInstance().AllocateBatch(
+        class_index, target_count, actual_count, arena_index_, &transfer_served);
+#else
     FreeBlock* batch_head = GlobalHeap::GetInstance().AllocateBatch(class_index, target_count,
                                                                     actual_count, arena_index_);
+#endif
 
     if (!batch_head)
         return nullptr;
+
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+    // R02 refill-target adaptation: when the arena's transfer cache
+    // served the whole batch, the arena holds idle capacity and a smaller next
+    // batch suffices; any other outcome keeps the doubling ramp.
+    if (transfer_served >= target_count && target_count > kInitialRefill)
+        bin.next_refill = static_cast<uint32_t>(target_count / 2);
+    else
+        bin.next_refill =
+            static_cast<uint32_t>((target_count * 2 <= hard_cap) ? target_count * 2 : hard_cap);
+#endif
 
     // Verify batch head plausibility before dereferencing.
     if (FAST_UNLIKELY(!IsPlausibleHeapPtr(batch_head))) {
@@ -625,6 +716,133 @@ std::size_t AuditCurrentThreadCache(const void* lo, const void* hi) {
         }
     }
     return hits;
+}
+
+// ===========================================================================
+// R12: bounded per-thread quarantine
+//
+// A freed small block is poisoned and waits in a FIFO ring before it rejoins
+// a free list, so immediate reuse is impossible and a write through a
+// dangling pointer during the wait leaves evidence the eviction finds. The
+// block carries the FREE stamp from entry on, so a second free during the
+// wait is rejected by the regular liveness check without the ring's help.
+// ===========================================================================
+#if FASTALLOC_QUARANTINE_ACTIVE
+bool TLSCache::QuarantinePush(std::size_t class_index, FreeBlock* block) {
+    const std::uint64_t slot_limit = experiments::R12SlotLimit().load(std::memory_order_relaxed);
+    if (slot_limit == 0)
+        return false; // quarantine disabled: the block links at once
+    const std::size_t bytes = ClassIndexToSize(class_index) - USER_OFFSET;
+    // Poison at entry; the eviction verifies it.
+    std::memset(reinterpret_cast<char*>(block) + USER_OFFSET, debug::POISON_FREE, bytes);
+    const std::uint64_t byte_limit = experiments::R12ByteLimit().load(std::memory_order_relaxed);
+    // Make room: the oldest entries leave until this one fits both limits (an
+    // empty ring takes any single entry, whatever its size).
+    while (quarantine_count_ > 0 && (static_cast<std::uint64_t>(quarantine_count_) >= slot_limit ||
+                                     quarantine_bytes_ + bytes > byte_limit)) {
+        QuarantineEvictOne();
+    }
+    quarantine_[quarantine_head_] = QuarantineEntry{block, bytes};
+    quarantine_head_ = (quarantine_head_ + 1) % kQuarantineCapacity;
+    ++quarantine_count_;
+    quarantine_bytes_ += bytes;
+    return true;
+}
+
+void TLSCache::QuarantineEvictOne() {
+    if (quarantine_count_ == 0)
+        return;
+    const std::size_t oldest =
+        (quarantine_head_ + kQuarantineCapacity - quarantine_count_) % kQuarantineCapacity;
+    const QuarantineEntry entry = quarantine_[oldest];
+    --quarantine_count_;
+    quarantine_bytes_ -= entry.bytes;
+    // Verify the poison before the block becomes reusable; the header fields
+    // (slab, class, stamp) lie in front of the user area and stay intact.
+    const unsigned char* user = reinterpret_cast<const unsigned char*>(entry.block) + USER_OFFSET;
+    for (std::size_t i = 0; i < entry.bytes; ++i) {
+        if (user[i] != debug::POISON_FREE) {
+            ReportQuarantineUaf(entry.block, entry.block->class_index);
+            break;
+        }
+    }
+    LinkFreeBlockIntoBin(entry.block->class_index, entry.block);
+}
+
+void TLSCache::QuarantineDrain() {
+    while (quarantine_count_ > 0)
+        QuarantineEvictOne();
+}
+#endif
+
+// ===========================================================================
+// Test hooks of the thread-cache experiments (tests/test_hooks.h). Compiled
+// only with their experiment; zero cost otherwise.
+// ===========================================================================
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+std::uint32_t FastAllocTestRefillTarget(std::size_t class_index) {
+    return TLSCache::GetFast().RefillTargetForTest(class_index);
+}
+#endif
+#if FASTALLOC_QUARANTINE_ACTIVE
+std::size_t FastAllocTestQuarantineSlots() {
+    return TLSCache::GetFast().QuarantineCountForTest();
+}
+std::size_t FastAllocTestQuarantineBytes() {
+    return TLSCache::GetFast().QuarantineBytesForTest();
+}
+void FastAllocTestSetQuarantineSlots(std::uint64_t slots) {
+    experiments::R12SlotLimit().store(slots > experiments::kR12Capacity ? experiments::kR12Capacity
+                                                                        : slots,
+                                      std::memory_order_relaxed);
+}
+void FastAllocTestSetQuarantineBytes(std::uint64_t bytes) {
+    experiments::R12ByteLimit().store(bytes, std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestQuarantineUafReports() {
+    return g_quarantine_uaf_reports.load(std::memory_order_relaxed);
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R02B_ENABLED
+std::uint32_t FastAllocTestThreadArena() {
+    return TLSCache::GetFast().ArenaIndexForTest();
+}
+bool FastAllocTestR02BUsesCpu() {
+#if defined(__linux__) && defined(__GLIBC__)
+    return true; // sched_getcpu selection compiled in
+#else
+    return false; // portable round-robin fallback
+#endif
+}
+#endif
+
+// Calling thread's per-class bin counts, for the layout visualizer and the
+// live view (section 15). Fills counts[0..max-1] with the blocks parked in
+// this thread's TLS bin of each class; returns the highest class reported.
+// Read-only, out-of-line, zero cost when nothing calls it.
+std::size_t FastAllocTestTlsBinCounts(std::uint32_t* counts, std::size_t max) {
+    if (!counts || max == 0)
+        return 0;
+    return TLSCache::GetFast().BinCountsForTest(counts, max);
+}
+
+// R04 (thread-exit recycling, every build): pool occupancy and the recycled
+// cache's address; the event counters run only while a test arms them.
+std::size_t FastAllocTestCachePoolCount() {
+    return CachePoolInstance().count.load(std::memory_order_relaxed);
+}
+std::uintptr_t FastAllocTestCacheAddress() {
+    return reinterpret_cast<std::uintptr_t>(&TLSCache::GetFast());
+}
+void FastAllocTestCountCachePoolEvents(bool on) {
+    g_pool_events_armed.store(on, std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestCachePoolPushes() {
+    return g_pool_pushes.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestCachePoolFrees() {
+    return g_pool_frees.load(std::memory_order_relaxed);
 }
 
 } // namespace FastAlloc

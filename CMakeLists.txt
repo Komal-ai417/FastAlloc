@@ -8,10 +8,51 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 # Project options
 option(FASTALLOC_BUILD_TESTS "Build unit tests" ON)
 option(FASTALLOC_BUILD_BENCHMARKS "Build performance benchmarks" ON)
-option(FASTALLOC_BUILD_FUZZ "Build entropy-driven fuzz harnesses (standalone; no libFuzzer dependency)" OFF)
+# Fuzz harnesses: "OFF" (default), "standalone" (also the legacy value ON:
+# the entropy-driven harnesses, no libFuzzer dependency), "libfuzzer" (the
+# libFuzzer target; requires clang) or "all".
+set(FASTALLOC_BUILD_FUZZ "OFF" CACHE STRING
+    "Fuzz harnesses: OFF | standalone | libfuzzer | all")
+set_property(CACHE FASTALLOC_BUILD_FUZZ PROPERTY STRINGS OFF standalone libfuzzer all)
 option(FASTALLOC_OVERRIDE_NEW "Override standard new/delete operators" OFF)
 option(FASTALLOC_DEBUG "Enable debug instrumentation (canaries, red zones, poison, registry, leak dump)" OFF)
 option(FASTALLOC_SANITIZE "Sanitizer preset: address|thread|leak|undefined|address,undefined (empty = off)" "")
+
+# ---------------------------------------------------------------------------
+# Architecture experiments (src/experiments.h, docs/adr/ADR-001..007).
+#
+# Each is opt-in and compiled out entirely otherwise: a default build is the
+# reviewed design. The definitions are directory-wide because the fuzz
+# targets and the file-access tests compile the library sources directly and
+# must see the same configuration as fast_alloc. Every experiment keeps the
+# default behaviour selectable at run time through its environment variable
+# (FASTALLOC_R01_BATCH, FASTALLOC_R05_DECAY_MS, ...) or its test hook.
+# ---------------------------------------------------------------------------
+option(FASTALLOC_EXPERIMENT_R01 "R01: batched cross-thread returns with a byte budget (ADR-001)" OFF)
+option(FASTALLOC_EXPERIMENT_R02 "R02: bounded transfer cache for hot classes (ADR-006)" OFF)
+option(FASTALLOC_EXPERIMENT_R05 "R05: time-based span-cache decay behind an injectable clock (ADR-003)" OFF)
+option(FASTALLOC_EXPERIMENT_R10 "R10: coalesced span release and a dry-run decommit hook (ADR-004)" OFF)
+option(FASTALLOC_QUARANTINE "R12: bounded per-thread quarantine, diagnostic build (ADR-002)" OFF)
+option(FASTALLOC_EXPERIMENT_R01B "R01B: batch-by-destination-slab list processing (ADR-008)" OFF)
+option(FASTALLOC_EXPERIMENT_R03 "R03: page-local sharding of the global page bins (ADR-009)" OFF)
+option(FASTALLOC_EXPERIMENT_R02B "R02B: per-CPU arena selection, platform-gated (ADR-010)" OFF)
+option(FASTALLOC_BUILD_MODELS "Build the R08 deterministic race-model suite (section 10)" ON)
+option(FASTALLOC_BUILD_TOOLS "Build the section-15 tools (replay debugger, live view, layout, soak)" ON)
+
+foreach(fastalloc_experiment IN ITEMS R01 R02 R05 R10 R01B R03 R02B)
+    if(FASTALLOC_EXPERIMENT_${fastalloc_experiment})
+        add_compile_definitions(FASTALLOC_EXPERIMENT_${fastalloc_experiment})
+        message(STATUS "FastAlloc: architecture experiment ${fastalloc_experiment} ENABLED")
+    endif()
+endforeach()
+if(FASTALLOC_QUARANTINE)
+    add_compile_definitions(FASTALLOC_QUARANTINE)
+    message(STATUS "FastAlloc: R12 thread quarantine ENABLED (diagnostic)")
+    if(FASTALLOC_DEBUG)
+        message(STATUS "FastAlloc: the quarantine is inactive in a FASTALLOC_DEBUG build "
+                       "(the registry detects double frees exactly)")
+    endif()
+endif()
 
 # Baseline instruction set for Release builds. "native" is the default; the
 # performance CI leg overrides it with x86-64-v3 because Valgrind's
@@ -200,6 +241,7 @@ if(FASTALLOC_BUILD_TESTS)
     # instrumentation, the Windows VA emulation, sanitizers, the new/delete
     # override) apply to it unchanged.
     set(FASTALLOC_LINK_WRAPPED_TEST_TARGETS "")
+    set(FASTALLOC_EXTRA_TEST_TARGETS "")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
         add_executable(fast_alloc_file_access_tests
             tests/test_file_access.cpp
@@ -290,6 +332,23 @@ if(FASTALLOC_BUILD_TESTS)
         endforeach()
     endif()
 
+    # ---------------------------------------------------------------------------
+    # Architecture-experiment tests (tests/test_experiments.cpp): the cases of
+    # every enabled experiment, linked against the library built with it. The
+    # regular suite (fast_alloc_tests) runs under the same configuration too,
+    # so the experiment is checked against every existing contract.
+    # ---------------------------------------------------------------------------
+    if(FASTALLOC_EXPERIMENT_R01 OR FASTALLOC_EXPERIMENT_R02 OR FASTALLOC_EXPERIMENT_R05 OR
+       FASTALLOC_EXPERIMENT_R10 OR FASTALLOC_QUARANTINE OR FASTALLOC_EXPERIMENT_R01B OR
+       FASTALLOC_EXPERIMENT_R03 OR FASTALLOC_EXPERIMENT_R02B)
+        add_executable(fast_alloc_experiment_tests tests/test_experiments.cpp)
+        target_compile_options(fast_alloc_experiment_tests PRIVATE ${WARNING_FLAGS})
+        target_link_libraries(fast_alloc_experiment_tests PRIVATE fast_alloc GTest::gtest_main)
+        fastalloc_stage_asan_runtime(fast_alloc_experiment_tests)
+        add_test(NAME fast_alloc_experiment_tests COMMAND fast_alloc_experiment_tests)
+        list(APPEND FASTALLOC_EXTRA_TEST_TARGETS fast_alloc_experiment_tests)
+    endif()
+
     # Umbrella for every binary ctest may invoke (the gtest suites, the probes
     # and, on Linux, the file-access tests). CI jobs that build explicit
     # targets instead of `all` MUST build this: ctest runs every registered
@@ -297,7 +356,7 @@ if(FASTALLOC_BUILD_TESTS)
     # "Not Run" and fails the job.
     add_custom_target(fast_alloc_test_binaries
         DEPENDS fast_alloc_tests fast_alloc_audit_tests ${FASTALLOC_PROBE_TARGETS}
-                ${FASTALLOC_LINK_WRAPPED_TEST_TARGETS}
+                ${FASTALLOC_LINK_WRAPPED_TEST_TARGETS} ${FASTALLOC_EXTRA_TEST_TARGETS}
         COMMENT "Building every ctest-invoked binary"
     )
 
@@ -378,6 +437,44 @@ if(FASTALLOC_BUILD_BENCHMARKS)
     target_link_libraries(fast_alloc_rdtsc_bench PRIVATE fast_alloc)
     fastalloc_stage_asan_runtime(fast_alloc_rdtsc_bench)
 
+    # Architecture-experiment benchmark (ADR-001..007): self-contained scenarios
+    # (cross-thread hand-off, thread churn, hot-class overflow, decay retention,
+    # purge syscalls, quarantine cost, size-class boundaries) with JSON output
+    # and an in-process integrity check. Built in every configuration: with
+    # the experiments off it measures the default paths; each experiment build
+    # measures its own. benchmarks/experiments/run_experiments.py compares the
+    # builds. The smoke run is gated through RequireCleanExit (exit 0 AND the
+    # marker).
+    add_executable(bench_experiments benchmarks/bench_experiments.cpp)
+    target_compile_options(bench_experiments PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
+    target_include_directories(bench_experiments PRIVATE include src tests)
+    target_link_libraries(bench_experiments PRIVATE fast_alloc)
+    fastalloc_stage_asan_runtime(bench_experiments)
+    target_link_libraries(bench_experiments PRIVATE Threads::Threads)
+    add_test(NAME bench_experiments_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:bench_experiments>\;--smoke
+            -DMARKER=EXPERIMENTS-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(bench_experiments_smoke PROPERTIES TIMEOUT 120)
+
+    # The section-12 workload families (ADR-012): burst/overload, the
+    # fragmentation producer and the producer/consumer matrix. Same
+    # self-contained shape as bench_experiments (JSON lines, payload
+    # verification, clean-exit marker through RequireCleanExit).
+    add_executable(bench_workloads benchmarks/bench_workloads.cpp)
+    target_compile_options(bench_workloads PRIVATE ${WARNING_FLAGS} ${FASTALLOC_MSVC_GL})
+    target_include_directories(bench_workloads PRIVATE include src)
+    target_link_libraries(bench_workloads PRIVATE fast_alloc)
+    fastalloc_stage_asan_runtime(bench_workloads)
+    target_link_libraries(bench_workloads PRIVATE Threads::Threads)
+    add_test(NAME bench_workloads_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:bench_workloads>\;--smoke
+            -DMARKER=WORKLOADS-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(bench_workloads_smoke PROPERTIES TIMEOUT 300)
+
     # The benchmark evidence chain (bench_suite JSONL writer -> Python
     # reader -> report) is guarded by parser fixture tests: a failed,
     # missing or malformed checksum verdict must never count as a pass.
@@ -394,6 +491,19 @@ if(FASTALLOC_BUILD_BENCHMARKS)
             ENVIRONMENT "BENCH_SUITE_BIN=$<TARGET_FILE:bench_suite>")
     endif()
 
+    # Measurement-tool self-test: the realloc-grow negative control AND the
+    # cross-thread interval gate must both hold before any timing the suite
+    # produces is trusted. Gated through RequireCleanExit.cmake (exit 0 AND
+    # the SELF-TEST-OK marker): a clean marker with a nonzero exit cannot
+    # pass.
+    add_test(NAME bench_suite_self_test
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:bench_suite>\;--self-test
+            -DMARKER=SELF-TEST-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(bench_suite_self_test PROPERTIES
+        TIMEOUT 120)
+
     target_link_libraries(fast_alloc_bench PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_extended PRIVATE Threads::Threads)
     target_link_libraries(fast_alloc_bench_memory PRIVATE Threads::Threads)
@@ -401,9 +511,134 @@ if(FASTALLOC_BUILD_BENCHMARKS)
 endif()
 
 # ---------------------------------------------------------------------------
+# R08 race models (section 10): deterministic interleaving exploration of
+# the allocator's concurrency protocols on the vendored relacy_lite
+# harness (models/README.md). Independent of the library by design - a model
+# checks the PROTOCOL, not the compiled code.
+# ---------------------------------------------------------------------------
+if(FASTALLOC_BUILD_MODELS AND NOT MSVC)
+    add_executable(fast_alloc_race_models models/race_models.cpp)
+    target_compile_options(fast_alloc_race_models PRIVATE ${WARNING_FLAGS})
+    add_test(NAME race_model_pending_publication
+        COMMAND fast_alloc_race_models --model pending_publication --seeds 500)
+    add_test(NAME race_model_partial_drain
+        COMMAND fast_alloc_race_models --model partial_drain --seeds 500)
+    add_test(NAME race_model_steal
+        COMMAND fast_alloc_race_models --model steal --seeds 500)
+    add_test(NAME race_model_tls_retirement
+        COMMAND fast_alloc_race_models --model tls_retirement --seeds 500)
+    # The deliberately broken publication: the harness must CATCH it (the
+    # test passes only when a violation was detected).
+    add_test(NAME race_model_broken_publication
+        COMMAND fast_alloc_race_models --model broken_publication --seeds 500)
+endif()
+
+# ---------------------------------------------------------------------------
+# Section-15 tools: the replay debugger, the live view, the layout
+# visualizer and the soak runner. They link the library sources directly
+# (like the fuzz harnesses) so the allocator under the tool is the real one
+# and the introspection hooks see inside it. Smoke tests: every tool runs
+# a tiny invocation through RequireCleanExit (marker + exit 0).
+# ---------------------------------------------------------------------------
+if(FASTALLOC_BUILD_TOOLS AND NOT MSVC)
+    set(FASTALLOC_TOOL_SOURCES
+        tools/replay_debugger.cpp
+        tools/live_view.cpp
+        tools/layout_viz.cpp
+        tools/soak_runner.cpp)
+    foreach(fastalloc_tool_src IN LISTS FASTALLOC_TOOL_SOURCES)
+        get_filename_component(fastalloc_tool_name "${fastalloc_tool_src}" NAME_WE)
+        add_executable("fast_alloc_${fastalloc_tool_name}" "${fastalloc_tool_src}"
+            src/fast_alloc.cpp src/slab.cpp src/tls_cache.cpp src/global_heap.cpp
+            src/os_memory.cpp src/debug_aid.cpp)
+        target_compile_options("fast_alloc_${fastalloc_tool_name}" PRIVATE ${WARNING_FLAGS})
+        target_include_directories("fast_alloc_${fastalloc_tool_name}" PRIVATE
+            include src tests fuzz)
+        target_link_libraries("fast_alloc_${fastalloc_tool_name}" PRIVATE Threads::Threads)
+    endforeach()
+    # Smoke: a deterministic 2k-op replay (every invariant runs per op).
+    add_test(NAME tool_replay_debugger_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_replay_debugger>\;--gen\;2000\;7\;--run
+            -DMARKER=REPLAY-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    # Smoke: checkpoint at op 900 and verify the recovery reproduces it.
+    add_test(NAME tool_replay_checkpoint_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_replay_debugger>\;--gen\;2000\;7\;--checkpoint\;/tmp/fa_cp_smoke.json\;--at\;900\;--verify-recovery
+            -DMARKER=REPLAY-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(tool_replay_checkpoint_smoke PROPERTIES TIMEOUT 120)
+    add_test(NAME tool_live_view_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_live_view>\;--duration-ms\;300\;--interval-ms\;100\;--threads\;2
+            -DMARKER=VIEW-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(tool_live_view_smoke PROPERTIES TIMEOUT 120)
+    add_test(NAME tool_layout_viz_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_layout_viz>
+            -DMARKER=LAYOUT-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    # Smoke: 2M ops across 2 threads in 5 rounds; the RSS budget is
+    # generous for a shared runner (the real campaign runs 200M ops).
+    add_test(NAME tool_soak_smoke
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_soak_runner>\;--ops\;2000000\;--threads\;2\;--round-ops\;400000
+            -DMARKER=SOAK-OK
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
+    set_tests_properties(tool_soak_smoke PROPERTIES TIMEOUT 300)
+    # The AOSP trace parser: self-test on the bundled sample (python3).
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME tool_aosp_parser_self_test
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/aosp/parse_aosp_trace.py --self-test)
+        add_test(NAME tool_dashboard_python
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/dashboard.py
+                --live ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixture_live.jsonl
+                --layout ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixture_layout.jsonl
+                --out /tmp/fa_dashboard_smoke.html)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Fuzz harnesses (standalone entropy-driven; no libFuzzer dependency)
 # ---------------------------------------------------------------------------
-if(FASTALLOC_BUILD_FUZZ AND NOT MSVC)
+if(FASTALLOC_BUILD_FUZZ STREQUAL "ON")
+    set(FASTALLOC_BUILD_FUZZ "standalone") # the legacy boolean value
+endif()
+if(FASTALLOC_BUILD_FUZZ STREQUAL "libfuzzer" OR FASTALLOC_BUILD_FUZZ STREQUAL "all")
+    # The libFuzzer target (ADR-014): clang only - the compiler provides
+    # -fsanitize=fuzzer. The harness itself is fuzz/fuzz_ops_libfuzzer.cpp
+    # (persistent shadow state, the same fuzz core as the standalone).
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR
+            "FASTALLOC_BUILD_FUZZ=libfuzzer needs clang (-fsanitize=fuzzer); "
+            "GCC users: use 'standalone' (the same byte-program core, "
+            "entropy-driven, no sanitizer dependency)")
+    endif()
+    add_executable(fast_alloc_fuzz_libfuzzer
+        fuzz/fuzz_ops_libfuzzer.cpp
+        src/fast_alloc.cpp
+        src/slab.cpp
+        src/tls_cache.cpp
+        src/global_heap.cpp
+        src/os_memory.cpp
+        src/debug_aid.cpp
+    )
+    target_compile_options(fast_alloc_fuzz_libfuzzer PRIVATE
+        -fsanitize=fuzzer -fno-omit-frame-pointer -g -O1)
+    target_include_directories(fast_alloc_fuzz_libfuzzer PRIVATE include src fuzz)
+    target_link_options(fast_alloc_fuzz_libfuzzer PRIVATE -fsanitize=fuzzer)
+    target_link_libraries(fast_alloc_fuzz_libfuzzer PRIVATE Threads::Threads)
+    message(STATUS "FastAlloc: libFuzzer target fast_alloc_fuzz_libfuzzer "
+                   "(run: ./fast_alloc_fuzz_libfuzzer fuzz/corpus/)")
+endif()
+
+if((FASTALLOC_BUILD_FUZZ STREQUAL "standalone" OR FASTALLOC_BUILD_FUZZ STREQUAL "all")
+   AND NOT MSVC)
     add_executable(fast_alloc_fuzz_standalone
         fuzz/fuzz_standalone.cpp
         src/fast_alloc.cpp
@@ -418,12 +653,18 @@ if(FASTALLOC_BUILD_FUZZ AND NOT MSVC)
     target_link_libraries(fast_alloc_fuzz_standalone PRIVATE Threads::Threads)
 
     include(CTest)
-    # Smoke test: 20-second deterministic campaign; must print FUZZ-CLEAN.
+    # Smoke tests: deterministic campaigns that must BOTH print their clean
+    # marker AND exit 0. A PASS_REGULAR_EXPRESSION property alone passes a
+    # child that prints the marker and then fails (verified: marker + exit 3
+    # passes such a test), so the gate goes through RequireCleanExit.cmake,
+    # which enforces exit code and marker together.
     add_test(NAME fast_alloc_fuzz_smoke
-        COMMAND fast_alloc_fuzz_standalone 20 42)
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_fuzz_standalone>\;20\;42
+            -DMARKER=FUZZ-CLEAN
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
     set_tests_properties(fast_alloc_fuzz_smoke PROPERTIES
-        PASS_REGULAR_EXPRESSION "FUZZ-CLEAN"
-        TIMEOUT 60)
+        TIMEOUT 120)
 
     # Randomized differential campaign vs the C library allocator: the
     # same deterministic op stream drives FastAlloc and std::malloc in
@@ -443,10 +684,25 @@ if(FASTALLOC_BUILD_FUZZ AND NOT MSVC)
     target_include_directories(fast_alloc_fuzz_differential PRIVATE include src)
     target_link_libraries(fast_alloc_fuzz_differential PRIVATE Threads::Threads)
     add_test(NAME fast_alloc_fuzz_differential_smoke
-        COMMAND fast_alloc_fuzz_differential 12 42)
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_fuzz_differential>\;12\;42
+            -DMARKER=DIFF-CLEAN
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
     set_tests_properties(fast_alloc_fuzz_differential_smoke PROPERTIES
-        PASS_REGULAR_EXPRESSION "DIFF-CLEAN"
-        TIMEOUT 60)
+        TIMEOUT 120)
+
+    # Property tests for the shared fuzzing core itself (fuzz/fuzz_core.h):
+    # input-lifetime equivalence ({01} then {60} == {01 60}), bounded
+    # persistence drains, marker negative control, zero-work inputs. The
+    # fuzz driver is a measurement tool; these pin its own contracts.
+    if(FASTALLOC_BUILD_TESTS)
+        add_executable(fast_alloc_fuzz_tests tests/test_fuzz_core.cpp)
+        target_compile_options(fast_alloc_fuzz_tests PRIVATE ${WARNING_FLAGS})
+        target_include_directories(fast_alloc_fuzz_tests PRIVATE include src fuzz)
+        target_link_libraries(fast_alloc_fuzz_tests PRIVATE fast_alloc GTest::gtest_main)
+        fastalloc_stage_asan_runtime(fast_alloc_fuzz_tests)
+        add_test(NAME fast_alloc_fuzz_tests COMMAND fast_alloc_fuzz_tests)
+    endif()
 endif()
 
 include(CheckIPOSupported)
@@ -467,5 +723,6 @@ if(lto_supported AND NOT FASTALLOC_SANITIZE)
         set_property(TARGET bench_suite PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET fast_alloc_bench_audit PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         set_property(TARGET fast_alloc_rdtsc_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+        set_property(TARGET bench_experiments PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
     endif()
 endif()

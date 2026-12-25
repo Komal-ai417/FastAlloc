@@ -10,6 +10,9 @@
 #include <thread>
 #include <cstdlib>
 #include <new>
+#if FASTALLOC_EXPERIMENT_R05_ENABLED
+#include <chrono>
+#endif
 
 namespace FastAlloc {
 
@@ -47,7 +50,56 @@ struct PageBin {
     PageNode* head = nullptr; // guarded by 'lock'
     std::size_t count = 0;    // guarded by 'lock'
 };
-std::array<PageBin, MAX_CACHED_PAGES + 1> page_bins_{};
+
+// R03 (page-local sharding): each bin index holds this many PageBins next to
+// each other. The default build keeps one (index math folds away: the array
+// layout and every code path are the reviewed design, unchanged). An R03
+// build addresses bin (pages, shard) as page_bins_[pages * kR03Bins + shard]
+// with shard = first_page_number % FASTALLOC_R03_SHARDS (runtime, <= max).
+constexpr std::size_t kR03Bins =
+#if FASTALLOC_EXPERIMENT_R03_ENABLED
+    experiments::kR03MaxShards;
+#else
+    1;
+#endif
+
+// Runtime shard count of this build: 1 in the default build, else the value
+// of FASTALLOC_R03_SHARDS (default 4).
+inline std::size_t PageShardCount() {
+#if FASTALLOC_EXPERIMENT_R03_ENABLED
+    return experiments::R03ShardCount().load(std::memory_order_relaxed);
+#else
+    return 1;
+#endif
+}
+std::array<PageBin, (MAX_CACHED_PAGES + 1) * kR03Bins> page_bins_{};
+
+// Shard of a span: its own first page number modulo the shard count, so
+// spans of one region share a shard (locality) and unrelated regions spread
+// (contention). 'span' may be any address of the run it belongs to; callers
+// pass the run base.
+inline std::size_t SpanShard(const void* span, std::size_t page_size) {
+#if FASTALLOC_EXPERIMENT_R03_ENABLED
+    const std::size_t shards = PageShardCount();
+    if (shards <= 1)
+        return 0;
+    return (reinterpret_cast<std::uintptr_t>(span) / page_size) % shards;
+#else
+    (void)span;
+    (void)page_size;
+    return 0;
+#endif
+}
+
+// The bin that owns a span of 'pages' pages starting at 'span'. Insert path
+// (PageHeapFree, split remainder): one lock of the right shard, no scan.
+inline PageBin& PageBinFor(std::size_t pages, const void* span, std::size_t page_size) {
+    return page_bins_[pages * kR03Bins + SpanShard(span, page_size)];
+}
+// The s-th shard of bin 'pages'. Default build: s is always 0.
+inline PageBin& PageBinShard(std::size_t pages, std::size_t s) {
+    return page_bins_[pages * kR03Bins + (s < kR03Bins ? s : 0)];
+}
 
 // Lock-free "bin non-empty" hints (8 words x 64 bins). Written only under the
 // owning bin's lock with atomic RMWs; read without any lock during the
@@ -91,9 +143,6 @@ inline std::size_t FirstNonEmptyAbove(std::size_t pages) {
 
 std::atomic<std::size_t> page_cache_total_bytes{0};
 
-// Test seam for OOM simulation (unit tests set this from the test binary).
-// Plain function pointer + relaxed bool: only consulted on the slow path.
-std::atomic<int> g_oom_fail_countdown{0}; // > 0: fail that many page allocations
 void AcquireBinLock(std::atomic_flag& lock) {
     if (lock.test_and_set(std::memory_order_acquire)) {
         int spins = 0;
@@ -108,6 +157,285 @@ void AcquireBinLock(std::atomic_flag& lock) {
     }
 }
 
+// R03 pop path: every shard of bin 'pages' in turn until one yields a span.
+// Default build: exactly the old single-bin pop (one iteration, shard 0).
+// Returns true and sets 'node' when a span was taken; on miss every shard
+// was empty, so the caller may clear the per-size hint.
+inline bool AllShardsEmptyFrom(std::size_t pages, std::size_t first);
+
+inline bool PageBinPopAny(std::size_t pages, PageNode*& node) {
+    const std::size_t shards = PageShardCount();
+    for (std::size_t s = 0; s < shards; ++s) {
+        PageBin& bin = PageBinShard(pages, s);
+        AcquireBinLock(bin.lock);
+        if (bin.head) {
+            node = bin.head;
+            bin.head = node->next;
+            bin.count--;
+            if (!bin.head && AllShardsEmptyFrom(pages, s + 1))
+                MarkMaybeEmpty(pages);
+            bin.lock.clear(std::memory_order_release);
+            return true;
+        }
+        bin.lock.clear(std::memory_order_release);
+    }
+    node = nullptr;
+    return false;
+}
+
+// Every shard of 'pages' from 'first' up is empty. Called with the s-th
+// shard's lock held by PageBinPopAny, so it may not take that lock again
+// (the earlier shards were already found empty under their own locks).
+// Runs only when a shard just emptied, so the extra lock round-trip is on a
+// cold path; every read of a shard we do not hold is under that shard's lock
+// (no racy plain reads of guarded fields).
+inline bool AllShardsEmptyFrom(std::size_t pages, std::size_t first) {
+    const std::size_t shards = PageShardCount();
+    for (std::size_t s = first; s < shards; ++s) {
+        PageBin& bin = PageBinShard(pages, s);
+        AcquireBinLock(bin.lock);
+        const bool empty = bin.head == nullptr;
+        bin.lock.clear(std::memory_order_release);
+        if (!empty)
+            return false;
+    }
+    return true;
+}
+
+#if FASTALLOC_EXPERIMENT_R05_ENABLED
+// ---------------------------------------------------------------------------
+// R05: time-based decay of the span cache.
+//
+// Every bin is LIFO: its tail holds the spans parked longest ago. A sweep
+// releases the oldest floor(cached * elapsed / interval) spans of every bin
+// and all of them once a full interval has elapsed. Sweeps run when a
+// page-cache insert or miss finds that a quarter interval passed since the
+// last sweep (one sweeper at a time, try-flag) and on the explicit test hook,
+// which ignores the cadence. The clock is the steady clock, or a manual reading
+// a test installed. A clock that went backwards rolls the last-sweep reading
+// back and releases nothing.
+// ---------------------------------------------------------------------------
+std::atomic<std::uint64_t> g_decay_clock_manual{0};
+std::atomic<bool> g_decay_clock_manual_mode{false};
+std::atomic<std::uint64_t> g_decay_last_sweep{0};
+std::atomic<bool> g_decay_sweep_valid{false};
+std::atomic_flag g_decay_sweep_flag = ATOMIC_FLAG_INIT;
+std::atomic<std::uint64_t> g_decay_sweeps{0};
+
+std::uint64_t DecayClockNow() {
+    if (g_decay_clock_manual_mode.load(std::memory_order_relaxed))
+        return g_decay_clock_manual.load(std::memory_order_relaxed);
+    const std::chrono::steady_clock::duration since =
+        std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(since).count());
+}
+
+std::size_t ReleaseDetachedSpans(PageNode* list, std::size_t pages, std::size_t count);
+
+std::size_t SweepDecay(std::uint64_t now) {
+    const std::uint64_t interval =
+        experiments::R05DecayIntervalNs().load(std::memory_order_relaxed);
+    g_decay_sweeps.fetch_add(1, std::memory_order_relaxed);
+    if (!g_decay_sweep_valid.load(std::memory_order_relaxed)) {
+        g_decay_last_sweep.store(now, std::memory_order_relaxed);
+        g_decay_sweep_valid.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+    const std::uint64_t last = g_decay_last_sweep.load(std::memory_order_relaxed);
+    g_decay_last_sweep.store(now, std::memory_order_relaxed);
+    if (now < last || now == last || interval == 0)
+        return 0; // clock regression, zero elapsed or disabled decay
+    const std::uint64_t elapsed = now - last;
+    const bool all = elapsed >= interval;
+    const std::size_t page_size = OSMemory::GetPageSize();
+    std::size_t released_bytes = 0;
+    // R03: a sweep decays every shard of every bin (each shard keeps its own
+    // LIFO; the oldest fraction of each shard leaves). Default build: one
+    // shard, exactly the old loop.
+    for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
+        for (std::size_t s = 0; s < PageShardCount(); ++s) {
+            auto& bin = PageBinShard(p, s);
+            AcquireBinLock(bin.lock);
+            PageNode* head = bin.head;
+            std::size_t count = bin.count;
+            if (!head || count == 0) {
+                bin.lock.clear(std::memory_order_release);
+                continue;
+            }
+            std::size_t release_n = count;
+            if (!all) {
+                const std::uint64_t scaled =
+                    (static_cast<std::uint64_t>(count) * elapsed) / interval;
+                release_n = scaled < static_cast<std::uint64_t>(count)
+                                ? static_cast<std::size_t>(scaled)
+                                : count;
+            }
+            if (release_n == 0) {
+                bin.lock.clear(std::memory_order_release);
+                continue;
+            }
+            // The bin is LIFO: reverse, take the oldest 'release_n', restore the
+            // remainder to LIFO order.
+            bin.head = nullptr;
+            bin.count = 0;
+            PageNode* reversed = nullptr;
+            while (head) {
+                PageNode* next = head->next;
+                head->next = reversed;
+                reversed = head;
+                head = next;
+            }
+            PageNode* released = reversed;
+            PageNode* cut = reversed;
+            for (std::size_t i = 1; i < release_n; ++i)
+                cut = cut->next;
+            PageNode* keep = cut->next;
+            cut->next = nullptr;
+            reversed = nullptr;
+            while (keep) {
+                PageNode* next = keep->next;
+                keep->next = reversed;
+                reversed = keep;
+                keep = next;
+            }
+            bin.head = reversed;
+            bin.count = count - release_n;
+            if (!bin.head)
+                MarkMaybeEmpty(p);
+            const std::size_t bytes = release_n * p * page_size;
+            page_cache_total_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+            bin.lock.clear(std::memory_order_release);
+            ReleaseDetachedSpans(released, p, release_n);
+            released_bytes += bytes;
+        }
+    }
+    return released_bytes;
+}
+
+// Amortized sweep: a quarter interval after the last one, at most one
+// sweeper at a time. Called from the page-cache insert and miss paths.
+void MaybeSweepDecay() {
+    const std::uint64_t interval =
+        experiments::R05DecayIntervalNs().load(std::memory_order_relaxed);
+    if (interval == 0 || page_cache_total_bytes.load(std::memory_order_relaxed) == 0)
+        return;
+    const std::uint64_t now = DecayClockNow();
+    if (!g_decay_sweep_valid.load(std::memory_order_relaxed)) {
+        g_decay_last_sweep.store(now, std::memory_order_relaxed);
+        g_decay_sweep_valid.store(true, std::memory_order_relaxed);
+        return;
+    }
+    const std::uint64_t last = g_decay_last_sweep.load(std::memory_order_relaxed);
+    if (now < last || now - last < interval / experiments::kR05DecaySweepDivisor)
+        return;
+    if (g_decay_sweep_flag.test_and_set(std::memory_order_acquire))
+        return;
+    SweepDecay(now);
+    g_decay_sweep_flag.clear(std::memory_order_release);
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R01_ENABLED
+std::atomic<std::uint64_t> g_r01_high_water{0};
+#endif
+
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+// R10 counters: OS release calls made for cached spans, spans they covered,
+// and calls the dry-run hook counted without executing.
+std::atomic<std::uint64_t> g_r10_calls{0};
+std::atomic<std::uint64_t> g_r10_spans{0};
+std::atomic<std::uint64_t> g_r10_dry_calls{0};
+
+// 'run_base + run_bytes' is the first byte after the run so far; the next
+// span continues it only when both lie in one pool chunk (a run therefore
+// never crosses a mapping the pool does not own).
+bool ContinuesPoolRun(void* run_base, std::size_t run_bytes, void* next) {
+    return reinterpret_cast<std::uintptr_t>(run_base) + run_bytes ==
+               reinterpret_cast<std::uintptr_t>(next) &&
+           OSMemory::SamePoolChunk(run_base, next);
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R01B_ENABLED
+// R01B instrumentation: blocks grouped, groups applied, and the
+// blocks that took the classic walk because the run table was full. Defined
+// early so both the test hooks and ProcessListGroupedLocked see them.
+std::atomic<std::uint64_t> g_r01b_blocks{0};
+std::atomic<std::uint64_t> g_r01b_groups{0};
+std::atomic<std::uint64_t> g_r01b_fallback{0};
+#endif
+
+// Release 'count' cached spans of 'pages' pages each. Default: one OS call
+// per span. R10 (merge on, R10MergeEnabled): the list is sorted by address
+// and adjacent spans of one pool chunk are released as one run with a single
+// call; the dry-run hook walks and counts identically but makes no OS call.
+std::size_t ReleaseDetachedSpans(PageNode* list, std::size_t pages, std::size_t count) {
+    const std::size_t span_bytes = pages * OSMemory::GetPageSize();
+    std::size_t released = 0;
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+    const bool merge = experiments::R10MergeEnabled().load(std::memory_order_relaxed) && count > 1;
+    if (merge) {
+        // Insertion sort by address: a bin holds at most 64 entries.
+        PageNode* sorted = nullptr;
+        while (list) {
+            PageNode* next = list->next;
+            PageNode** at = &sorted;
+            while (*at &&
+                   reinterpret_cast<std::uintptr_t>(*at) < reinterpret_cast<std::uintptr_t>(list))
+                at = &(*at)->next;
+            list->next = *at;
+            *at = list;
+            list = next;
+        }
+        list = sorted;
+    }
+    const bool dry = experiments::R10DryRun().load(std::memory_order_relaxed);
+    while (list) {
+        PageNode* run = list;
+        std::size_t run_spans = 1;
+        PageNode* prev = run;
+        list = list->next;
+        while (merge && list && ContinuesPoolRun(run, run_spans * span_bytes, list)) {
+            prev = list;
+            ++run_spans;
+            list = list->next;
+        }
+        prev->next = nullptr;
+        g_r10_calls.fetch_add(1, std::memory_order_relaxed);
+        g_r10_spans.fetch_add(run_spans, std::memory_order_relaxed);
+        released += run_spans * span_bytes;
+        if (dry) {
+            g_r10_dry_calls.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        stats::CountPageCacheEvict(run_spans * span_bytes);
+        if (run_spans > 1 && OSMemory::ReleaseMergedPoolSpans(run, run_spans * span_bytes))
+            continue;
+        PageNode* span = run;
+        while (span) {
+            PageNode* next = span->next;
+            OSMemory::FreePages(span, span_bytes);
+            span = next;
+        }
+    }
+#else
+    while (list) {
+        PageNode* next = list->next;
+        OSMemory::FreePages(list, span_bytes);
+        stats::CountPageCacheEvict(span_bytes);
+        released += span_bytes;
+        list = next;
+    }
+    (void)count;
+#endif
+    return released;
+}
+
+// Test seam for OOM simulation (unit tests set this from the test binary).
+// Plain function pointer + relaxed bool: only consulted on the slow path.
+std::atomic<int> g_oom_fail_countdown{0}; // > 0: fail that many page allocations
+
 std::size_t BinRetentionCount(std::size_t span_pages) {
     std::size_t span_size = span_pages * OSMemory::GetPageSize();
     std::size_t by_size = PAGE_CACHE_PER_BIN_BYTES / span_size;
@@ -120,6 +448,11 @@ std::size_t BinRetentionCount(std::size_t span_pages) {
 
 void* PageHeapAllocate(std::size_t size) {
     const std::size_t page_size = OSMemory::GetPageSize();
+#if FASTALLOC_EXPERIMENT_R05_ENABLED
+    // Amortized decay sweep on the page-cache miss path (page-granular
+    // traffic: one check per span, not per block).
+    MaybeSweepDecay();
+#endif
 #if FASTALLOC_DEBUG_ENABLED
     // Assert that size is a non-zero multiple of page size.
     if (FAST_UNLIKELY(size == 0 || (size % page_size) != 0)) {
@@ -132,17 +465,11 @@ void* PageHeapAllocate(std::size_t size) {
 #endif
     std::size_t pages = size / page_size;
     if (pages <= MAX_CACHED_PAGES && pages > 0) {
-        // 1) Exact-size bin (common, cheapest).
+        // 1) Exact-size bin (common, cheapest). R03: pops the first
+        //    non-empty shard of that size.
         {
-            auto& bin = page_bins_[pages];
-            AcquireBinLock(bin.lock);
-            if (bin.head) {
-                PageNode* node = bin.head;
-                bin.head = node->next;
-                bin.count--;
-                if (!bin.head)
-                    MarkMaybeEmpty(pages);
-                bin.lock.clear(std::memory_order_release);
+            PageNode* node = nullptr;
+            if (PageBinPopAny(pages, node)) {
                 page_cache_total_bytes.fetch_sub(size, std::memory_order_relaxed);
                 stats::CountPageCacheHit();
                 // The popped span leaves the cache: keep the public
@@ -159,7 +486,6 @@ void* PageHeapAllocate(std::size_t size) {
                 std::memset(node, 0, 256);
                 return node;
             }
-            bin.lock.clear(std::memory_order_release);
         }
 
         // 2) Best-fit split: no span of the requested size is cached while
@@ -169,14 +495,8 @@ void* PageHeapAllocate(std::size_t size) {
         //    so concurrent splits cannot deadlock.
         std::size_t p = FirstNonEmptyAbove(pages);
         while (p != 0) {
-            auto& bin = page_bins_[p];
-            AcquireBinLock(bin.lock);
-            if (bin.head) {
-                PageNode* node = bin.head;
-                bin.head = node->next;
-                bin.count--;
-                if (!bin.head)
-                    MarkMaybeEmpty(p);
+            PageNode* node = nullptr;
+            if (PageBinPopAny(p, node)) {
                 std::size_t span_bytes = p * page_size;
                 page_cache_total_bytes.fetch_sub(span_bytes, std::memory_order_relaxed);
                 // The full popped span leaves the cache (the split tail
@@ -194,14 +514,16 @@ void* PageHeapAllocate(std::size_t size) {
                     // returned to the OS below.
                     // Lock order is strictly high bin -> low bin
                     // (rem_pages < p), so concurrent splits cannot deadlock.
-                    auto& rbin = page_bins_[rem_pages];
+                    // R03: the tail parks in the shard of its own address
+                    // (PageBinFor), so it re-appears for pops of that size.
+                    PageNode* rem_span =
+                        reinterpret_cast<PageNode*>(reinterpret_cast<char*>(node) + size);
+                    PageBin& rbin = PageBinFor(rem_pages, rem_span, page_size);
                     bool parked = false;
                     AcquireBinLock(rbin.lock);
                     if (rbin.count < BinRetentionCount(rem_pages)) {
-                        PageNode* rem =
-                            reinterpret_cast<PageNode*>(reinterpret_cast<char*>(node) + size);
-                        rem->next = rbin.head;
-                        rbin.head = rem;
+                        rem_span->next = rbin.head;
+                        rbin.head = rem_span;
                         rbin.count++;
                         MarkNonEmpty(rem_pages);
                         parked = true;
@@ -228,14 +550,12 @@ void* PageHeapAllocate(std::size_t size) {
                         stats::CountPageCacheBypass();
                     }
                 }
-                bin.lock.clear(std::memory_order_release);
                 stats::CountPageCacheHit();
                 // Same span-base scrub as the exact-bin path above.
                 std::memset(node, 0, 256);
                 return node;
             }
             MarkMaybeEmpty(p); // stale hint
-            bin.lock.clear(std::memory_order_release);
             p = FirstNonEmptyAbove(p);
         }
     }
@@ -255,7 +575,9 @@ void PageHeapFree(void* ptr, std::size_t size) {
 #endif
     std::size_t pages = size / page_size;
     if (pages <= MAX_CACHED_PAGES && pages > 0) {
-        auto& bin = page_bins_[pages];
+        // R03: the span parks in the shard of its own first page, so the
+        // producer that owns its region hits the same lock next time.
+        auto& bin = PageBinFor(pages, ptr, page_size);
         // Global high-water mark: never let the whole cache exceed the cap
         // because of this insertion.
         // Admission must decide against the counter's actual value: a
@@ -283,6 +605,11 @@ void PageHeapFree(void* ptr, std::size_t size) {
                 MarkNonEmpty(pages);
                 bin.lock.clear(std::memory_order_release);
                 stats::CountPageCacheStore(size);
+#if FASTALLOC_EXPERIMENT_R05_ENABLED
+                // Amortized decay sweep after an insert: the span just parked
+                // is the newest of its bin and is released last.
+                MaybeSweepDecay();
+#endif
                 return;
             }
             bin.lock.clear(std::memory_order_release);
@@ -300,29 +627,27 @@ void PageHeapFree(void* ptr, std::size_t size) {
 std::size_t PurgePageCacheLocked() {
     std::size_t released = 0;
     const std::size_t page_size = OSMemory::GetPageSize();
+    // R03: every shard of every bin empties. Default build: one shard per
+    // size, exactly the old loop.
     for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
-        auto& bin = page_bins_[p];
-        AcquireBinLock(bin.lock);
-        PageNode* node = bin.head;
-        bin.head = nullptr;
-        std::size_t detached = bin.count;
-        bin.count = 0;
-        MarkMaybeEmpty(p);
-        // Account the detached spans while the bin lock is still held, so
-        // concurrent PageHeapFree admission decisions never count already-
-        // detached spans as retained budget. The munmap itself stays
-        // outside the bin lock.
-        if (detached > 0) {
-            page_cache_total_bytes.fetch_sub(detached * p * page_size, std::memory_order_relaxed);
-        }
-        bin.lock.clear(std::memory_order_release);
-        while (node) {
-            PageNode* next = node->next;
-            std::size_t span_size = p * page_size;
-            OSMemory::FreePages(node, span_size);
-            stats::CountPageCacheEvict(span_size);
-            released += span_size;
-            node = next;
+        for (std::size_t s = 0; s < PageShardCount(); ++s) {
+            auto& bin = PageBinShard(p, s);
+            AcquireBinLock(bin.lock);
+            PageNode* node = bin.head;
+            bin.head = nullptr;
+            std::size_t detached = bin.count;
+            bin.count = 0;
+            MarkMaybeEmpty(p);
+            // Account the detached spans while the bin lock is still held, so
+            // concurrent PageHeapFree admission decisions never count already-
+            // detached spans as retained budget. The munmap itself stays
+            // outside the bin lock.
+            if (detached > 0) {
+                page_cache_total_bytes.fetch_sub(detached * p * page_size,
+                                                 std::memory_order_relaxed);
+            }
+            bin.lock.clear(std::memory_order_release);
+            released += ReleaseDetachedSpans(node, p, detached);
         }
     }
     return released;
@@ -373,9 +698,179 @@ int FastAllocTestGetOOMCountdown() {
 std::size_t FastAllocTestPageCacheBytes() {
     return page_cache_total_bytes.load(std::memory_order_relaxed);
 }
+// Span counts of the page bins, for the layout visualizer and the live
+// view (section 15). Fills counts[0..max-1] with the spans parked in the
+// bin of 'pages' pages each (index pages-1); returns the highest bin that
+// reported a span. Read-only, out-of-line, zero cost when nothing calls it.
+std::size_t FastAllocTestPageBinCounts(std::uint64_t* counts, std::size_t max) {
+    if (!counts || max == 0)
+        return 0;
+    const std::size_t bins = max < MAX_CACHED_PAGES ? max : MAX_CACHED_PAGES;
+    std::size_t highest = 0;
+    for (std::size_t p = 1; p <= bins; ++p) {
+        std::size_t n = 0;
+        for (std::size_t s = 0; s < PageShardCount(); ++s) {
+            PageBin& bin = PageBinShard(p, s);
+            AcquireBinLock(bin.lock);
+            n += bin.count;
+            bin.lock.clear(std::memory_order_release);
+        }
+        counts[p - 1] = n;
+        if (n > 0)
+            highest = p;
+    }
+    for (std::size_t p = bins + 1; p <= max; ++p)
+        counts[p - 1] = 0;
+    return highest;
+}
 std::size_t FastAllocTestPurgePageCache() {
     return GlobalHeap::GetInstance().PurgePageCache();
 }
+
+#if FASTALLOC_EXPERIMENT_R01_ENABLED
+std::size_t FastAllocTestPendingBytes(std::size_t arena_index, std::size_t class_index) {
+    return GlobalHeap::GetInstance().PendingBytes(static_cast<uint32_t>(arena_index), class_index);
+}
+std::uint64_t FastAllocTestPendingBytesHighWater() {
+    return GlobalHeap::PendingBytesHighWater();
+}
+void FastAllocTestSetR01Batch(std::uint32_t batch) {
+    experiments::R01BatchLimit().store(
+        batch < 1 ? 1 : (batch > experiments::kR01MaxBatch ? experiments::kR01MaxBatch : batch),
+        std::memory_order_relaxed);
+}
+void FastAllocTestSetR01PendingBytes(std::uint64_t bytes) {
+    experiments::R01PendingByteBudget().store(bytes, std::memory_order_relaxed);
+}
+#endif
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+std::size_t FastAllocTestTransferCount(std::size_t arena_index, std::size_t class_index) {
+    return GlobalHeap::GetInstance().TransferCount(static_cast<uint32_t>(arena_index), class_index);
+}
+void FastAllocTestDrainTransferCaches() {
+    GlobalHeap::GetInstance().DrainTransferCachesForTest();
+}
+#endif
+#if FASTALLOC_EXPERIMENT_R05_ENABLED
+void FastAllocTestSetDecayClockNs(std::uint64_t ns) {
+    // Pinning the clock switches time sources (real -> manual): on that
+    // transition only, re-arm the sweep baseline the same way
+    // ClearDecayClock does when switching back. Otherwise a stale baseline
+    // recorded on the real clock (which may lie behind the pinned reading,
+    // e.g. on a machine with short uptime) makes the next MaybeSweepDecay
+    // fire a full sweep on the first insert. Later readings while already
+    // pinned (Advance) must keep the baseline so elapsed time survives.
+    const bool was_manual = g_decay_clock_manual_mode.exchange(true, std::memory_order_relaxed);
+    g_decay_clock_manual.store(ns, std::memory_order_relaxed);
+    if (!was_manual)
+        g_decay_sweep_valid.store(false, std::memory_order_relaxed);
+}
+void FastAllocTestClearDecayClock() {
+    g_decay_clock_manual_mode.store(false, std::memory_order_relaxed);
+    // Back on the steady clock: the manual reading may lie ahead of or behind
+    // the real clock, so the next sweep re-arms from the real reading.
+    g_decay_sweep_valid.store(false, std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestDecayClockNs() {
+    return DecayClockNow();
+}
+void FastAllocTestSetDecayIntervalMs(std::uint64_t ms) {
+    experiments::R05DecayIntervalNs().store(ms * 1000000, std::memory_order_relaxed);
+}
+// Explicit sweep: waits for the amortized sweeper (if any) to finish, then
+// runs one sweep at the clock's current reading regardless of cadence.
+std::size_t FastAllocTestDecaySweep() {
+    while (g_decay_sweep_flag.test_and_set(std::memory_order_acquire))
+        FAST_CPU_PAUSE();
+    const std::size_t released = SweepDecay(DecayClockNow());
+    g_decay_sweep_flag.clear(std::memory_order_release);
+    return released;
+}
+std::uint64_t FastAllocTestDecaySweeps() {
+    return g_decay_sweeps.load(std::memory_order_relaxed);
+}
+#endif
+#if FASTALLOC_EXPERIMENT_R05_ENABLED || FASTALLOC_EXPERIMENT_R10_ENABLED
+// Number of spans parked in every bin (walks the bins under their locks).
+std::size_t FastAllocTestCachedSpanCount() {
+    std::size_t n = 0;
+    for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
+        for (std::size_t s = 0; s < PageShardCount(); ++s) {
+            PageBin& bin = PageBinShard(p, s);
+            AcquireBinLock(bin.lock);
+            n += bin.count;
+            bin.lock.clear(std::memory_order_release);
+        }
+    }
+    return n;
+}
+#endif
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+void FastAllocTestSetDecommitDryRun(bool on) {
+    experiments::R10DryRun().store(on, std::memory_order_relaxed);
+}
+void FastAllocTestSetDecommitMerge(bool on) {
+    experiments::R10MergeEnabled().store(on, std::memory_order_relaxed);
+}
+void FastAllocTestResetDecommitCounters() {
+    g_r10_calls.store(0, std::memory_order_relaxed);
+    g_r10_spans.store(0, std::memory_order_relaxed);
+    g_r10_dry_calls.store(0, std::memory_order_relaxed);
+    OSMemory::ResetFreePagesCalls();
+}
+std::uint64_t FastAllocTestDecommitCalls() {
+    return g_r10_calls.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestDecommitSpans() {
+    return g_r10_spans.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestDryRunCalls() {
+    return g_r10_dry_calls.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestOsFreeCalls() {
+    return OSMemory::FreePagesCalls();
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R01B_ENABLED
+std::uint64_t FastAllocTestR01BGroupedBlocks() {
+    return g_r01b_blocks.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestR01BGroups() {
+    return g_r01b_groups.load(std::memory_order_relaxed);
+}
+std::uint64_t FastAllocTestR01BFallbackBlocks() {
+    return g_r01b_fallback.load(std::memory_order_relaxed);
+}
+void FastAllocTestSetR01BBuckets(std::uint32_t buckets) {
+    experiments::R01BBuckets().store(
+        buckets < 2
+            ? 2
+            : (buckets > experiments::kR01BMaxBuckets ? experiments::kR01BMaxBuckets : buckets),
+        std::memory_order_relaxed);
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R03_ENABLED
+std::size_t FastAllocTestPageBinShards() {
+    return PageShardCount();
+}
+std::size_t FastAllocTestShardSpanCount(std::size_t pages, std::size_t shard) {
+    if (pages == 0 || pages > MAX_CACHED_PAGES || shard >= PageShardCount())
+        return 0;
+    PageBin& bin = PageBinShard(pages, shard);
+    AcquireBinLock(bin.lock);
+    const std::size_t n = bin.count;
+    bin.lock.clear(std::memory_order_release);
+    return n;
+}
+void FastAllocTestSetR03Shards(std::uint32_t shards) {
+    experiments::R03ShardCount().store(
+        shards < 1 ? 1
+                   : (shards > experiments::kR03MaxShards ? experiments::kR03MaxShards : shards),
+        std::memory_order_relaxed);
+}
+#endif
 
 static void PushSlab(Slab*& head, Slab* slab) {
     slab->next = head;
@@ -489,23 +984,28 @@ inline bool BlockSlabUsable(const FreeBlock* node, const char* where) {
 
 } // namespace
 
-void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index,
-                                          FreeBlock* pending) {
+// The classic per-block walk: per block one IsFull()/list-move test, one
+// Deallocate, one IsEmpty()/release test (the reviewed design). Shared by
+// the default build and the R01B overflow tail.
+std::size_t GlobalHeap::ProcessListPerBlockLocked(uint32_t arena_index, std::size_t class_index,
+                                                  FreeBlock* pending) {
+    std::size_t processed = 0;
     if (!pending)
-        return;
+        return 0;
     Arena& arena = arenas_[arena_index];
     while (pending) {
+        ++processed;
         // A link that cannot be read ends the list here: nothing behind it
         // is reachable. A block whose header cannot be trusted is dropped on
         // its own; the blocks behind it are not implicated.
-        if (FAST_UNLIKELY(!WalkLinkPlausible(pending, "ProcessPendingList", class_index))) {
-            return;
+        if (FAST_UNLIKELY(!WalkLinkPlausible(pending, "ProcessListPerBlock", class_index))) {
+            return processed;
         }
         FreeBlock* next = pending->next;
-        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessPendingList(next)", class_index))) {
+        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessListPerBlock(next)", class_index))) {
             next = nullptr;
         }
-        if (FAST_UNLIKELY(!BlockSlabUsable(pending, "ProcessPendingList(slab)"))) {
+        if (FAST_UNLIKELY(!BlockSlabUsable(pending, "ProcessListPerBlock(slab)"))) {
             pending = next;
             continue;
         }
@@ -527,6 +1027,111 @@ void GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t clas
         }
         pending = next;
     }
+    return processed;
+}
+
+#if FASTALLOC_EXPERIMENT_R01B_ENABLED
+// R01B: one validation walk buckets the list by home slab; every
+// group then pays its slab's transitions once and its blocks are linked
+// back-to-back for locality. A full table hands the rest to the classic
+// walk; instrumentation exposes the grouping ratio.
+std::size_t GlobalHeap::ProcessListGroupedLocked(uint32_t arena_index, std::size_t class_index,
+                                                 FreeBlock* pending) {
+    if (!pending)
+        return 0;
+    Arena& arena = arenas_[arena_index];
+    const std::size_t buckets = experiments::R01BBuckets().load(std::memory_order_relaxed);
+    struct SlabRun {
+        Slab* slab;
+        FreeBlock* head;
+        FreeBlock* tail;
+    };
+    SlabRun runs[experiments::kR01BMaxBuckets];
+    std::size_t nruns = 0;
+    std::size_t processed = 0;
+    FreeBlock* overflow = nullptr;
+    FreeBlock* curr = pending;
+    while (curr) {
+        ++processed;
+        // A link that cannot be read ends the list here: nothing behind it
+        // is reachable (same contract as the classic walk).
+        if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "ProcessListGrouped", class_index)))
+            break;
+        FreeBlock* next = curr->next;
+        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessListGrouped(next)", class_index)))
+            next = nullptr;
+        if (FAST_UNLIKELY(!BlockSlabUsable(curr, "ProcessListGrouped(slab)"))) {
+            curr = next;
+            continue;
+        }
+        Slab* slab = curr->slab;
+        SlabRun* run = nullptr;
+        for (std::size_t i = 0; i < nruns; ++i) {
+            if (runs[i].slab == slab) {
+                run = &runs[i];
+                break;
+            }
+        }
+        if (!run) {
+            if (nruns < buckets && buckets <= experiments::kR01BMaxBuckets) {
+                run = &runs[nruns++];
+                run->slab = slab;
+                run->head = run->tail = curr;
+                curr->next = nullptr;
+                curr = next;
+                continue;
+            }
+            // Table full: the rest of the list takes the classic walk; the
+            // blocks collected so far are applied first.
+            overflow = curr;
+            break;
+        }
+        // Append to the run, keeping list order.
+        curr->next = nullptr;
+        run->tail->next = curr;
+        run->tail = curr;
+        curr = next;
+    }
+    for (std::size_t i = 0; i < nruns; ++i) {
+        SlabRun& r = runs[i];
+        const bool was_full = r.slab->IsFull();
+        for (FreeBlock* b = r.head; b;) {
+            FreeBlock* nx = b->next;
+            r.slab->Deallocate(b);
+            b = nx;
+        }
+        if (was_full) {
+            RemoveSlab(arena.full_slabs_[class_index], r.slab);
+            PushSlab(arena.partial_slabs_[class_index], r.slab);
+        }
+        if (r.slab->IsEmpty()) {
+            RemoveSlab(arena.partial_slabs_[class_index], r.slab);
+            std::size_t freed_size = r.slab->memory_size; // capture BEFORE unmap
+            PageHeapFree(r.slab, freed_size);
+            stats::CountOsFree(freed_size);
+        }
+    }
+    g_r01b_blocks.fetch_add(processed, std::memory_order_relaxed);
+    g_r01b_groups.fetch_add(nruns, std::memory_order_relaxed);
+    if (overflow) {
+        // The classic walk counts the overflow tail for the caller's byte
+        // accounting (PendingTaken): every block that left the queue must be
+        // in the return value, whichever path processed it.
+        const std::size_t tail = ProcessListPerBlockLocked(arena_index, class_index, overflow);
+        g_r01b_fallback.fetch_add(tail, std::memory_order_relaxed);
+        processed += tail;
+    }
+    return processed;
+}
+#endif
+
+std::size_t GlobalHeap::ProcessPendingListLocked(uint32_t arena_index, std::size_t class_index,
+                                                 FreeBlock* pending) {
+#if FASTALLOC_EXPERIMENT_R01B_ENABLED
+    return ProcessListGroupedLocked(arena_index, class_index, pending);
+#else
+    return ProcessListPerBlockLocked(arena_index, class_index, pending);
+#endif
 }
 
 void GlobalHeap::DrainPendingReturns(uint32_t arena_index, std::size_t class_index) {
@@ -537,7 +1142,8 @@ void GlobalHeap::DrainPendingReturns(uint32_t arena_index, std::size_t class_ind
         arena.pending_returns_[class_index].head.exchange(nullptr, std::memory_order_acquire);
     if (!pending)
         return;
-    ProcessPendingListLocked(arena_index, class_index, pending);
+    PendingTaken(arena_index, class_index,
+                 ProcessPendingListLocked(arena_index, class_index, pending));
 }
 
 void* GlobalHeap::AllocateBlock(std::size_t class_index, uint32_t arena_index) {
@@ -609,10 +1215,40 @@ FreeBlock* GlobalHeap::ExtractBlocksFromSlab(Slab* slab, std::size_t class_index
 }
 
 FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target_count,
-                                     std::size_t& actual_count, uint32_t arena_index) {
+                                     std::size_t& actual_count, uint32_t arena_index
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+                                     ,
+                                     std::size_t* transfer_served
+#endif
+) {
     actual_count = 0;
     Arena& arena = arenas_[arena_index];
     FreeBlock* result = nullptr;
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+    if (transfer_served)
+        *transfer_served = 0;
+    // Appends a linked batch to the result (the result is short here).
+    const auto append_batch = [&](FreeBlock* batch, std::size_t n) {
+        if (!batch || n == 0)
+            return;
+        if (!result) {
+            result = batch;
+            actual_count = n;
+            return;
+        }
+        FreeBlock* tail = result;
+        while (tail->next) {
+            if (FAST_UNLIKELY(!IsPlausibleHeapPtr(tail->next))) {
+                ReportWildFreelistLink("AllocateBatch(append walk)", class_index,
+                                       reinterpret_cast<std::uintptr_t>(tail->next));
+                break;
+            }
+            tail = tail->next;
+        }
+        tail->next = batch;
+        actual_count += n;
+    };
+#endif
 
     constexpr std::size_t kFeedMaxList = 64; // bounded pending-walk threshold
 
@@ -662,6 +1298,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
             split->next = nullptr;
             result = pending;
             actual_count = taken;
+            PendingTaken(arena_index, class_index, taken);
             if (rest_head) {
                 // Measure the remainder with a hard cap.
                 FreeBlock* tail = rest_head;
@@ -684,10 +1321,24 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                         old_head, rest_head, std::memory_order_release, std::memory_order_relaxed));
                 } else {
                     // Over-long: drain into the slabs (warm free lists).
-                    ProcessPendingListLocked(arena_index, class_index, rest_head);
+                    PendingTaken(arena_index, class_index,
+                                 ProcessPendingListLocked(arena_index, class_index, rest_head));
                 }
             }
         }
+
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+        // 1b) This arena's transfer cache (R02): parked blocks of exactly
+        // this class, no slab walk, no carving. Shortfalls fall through to
+        // the steal and the slabs below.
+        if (actual_count < target_count && transfer_served && class_index < kTransferClasses) {
+            std::size_t taken_transfer = 0;
+            FreeBlock* from_transfer = TransferTakeLocked(
+                arena_index, class_index, target_count - actual_count, taken_transfer);
+            *transfer_served += taken_transfer;
+            append_batch(from_transfer, taken_transfer);
+        }
+#endif
 
         // ------------------------------------------------------------------
         // 2) Cross-arena steal. Arena assignment rotates round-robin, so the
@@ -731,6 +1382,7 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                         rest2 = nullptr; // wild tail: cut, drop the rest
                     }
                     split2->next = nullptr;
+                    PendingTaken(a2, class_index, taken2);
                     // Append the stolen batch to the result (result is short).
                     if (!result) {
                         result = p2;
@@ -753,9 +1405,22 @@ FreeBlock* GlobalHeap::AllocateBatch(std::size_t class_index, std::size_t target
                         actual_count += taken2;
                     }
                     if (rest2) {
-                        ProcessPendingListLocked(a2, class_index, rest2);
+                        PendingTaken(a2, class_index,
+                                     ProcessPendingListLocked(a2, class_index, rest2));
                     }
                 }
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+                // The foreign arena's transfer cache, under the lock we
+                // already hold (competing steal).
+                if (actual_count < target_count && transfer_served &&
+                    class_index < kTransferClasses) {
+                    std::size_t taken_transfer = 0;
+                    FreeBlock* from_foreign = TransferTakeLocked(
+                        a2, class_index, target_count - actual_count, taken_transfer);
+                    *transfer_served += taken_transfer;
+                    append_batch(from_foreign, taken_transfer);
+                }
+#endif
                 lk.clear(std::memory_order_release);
             }
         }
@@ -860,16 +1525,9 @@ void GlobalHeap::DeferBinToPending(std::size_t class_index, FreeBlock* head) {
         FreeBlock* list = heads[i];
         if (!list)
             continue;
-        FreeBlock* tail = tails[i];
         // Lock-free MPSC hand-off (same protocol as the contended path of
         // DeallocateBatch; established by the TSan soak evidence).
-        PendingList& pl = arenas_[i].pending_returns_[class_index];
-        FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
-        do {
-            tail->next = old_head;
-        } while (!pl.head.compare_exchange_weak(old_head, list, std::memory_order_release,
-                                                std::memory_order_relaxed));
-        stats::CountPendingPush();
+        PublishPending(i, class_index, list, tails[i]);
     }
 }
 
@@ -888,16 +1546,19 @@ void GlobalHeap::DeallocateBatchClass(std::size_t class_index, FreeBlock* head) 
 
         if (arena.class_locks_[class_index].test_and_set(std::memory_order_acquire)) {
             // Contended: lock-free MPSC hand-off.
-            FreeBlock* tail = tails[i];
-            PendingList& pl = arena.pending_returns_[class_index];
-            FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
-            do {
-                tail->next = old_head;
-            } while (!pl.head.compare_exchange_weak(old_head, list, std::memory_order_release,
-                                                    std::memory_order_relaxed));
-            stats::CountPendingPush();
+            PublishPending(i, class_index, list, tails[i]);
         } else {
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+            // Uncontended: the transfer cache of a hot class takes up to its
+            // free room with no slab work; the rest goes back to the slabs.
+            FreeBlock* rest = list;
+            if (class_index < kTransferClasses)
+                rest = TransferInsertLocked(i, class_index, list);
+            if (rest)
+                ProcessBatchLocked(i, class_index, rest);
+#else
             ProcessBatchLocked(i, class_index, list);
+#endif
             arena.class_locks_[class_index].clear(std::memory_order_release);
         }
     }
@@ -912,40 +1573,12 @@ void GlobalHeap::DeallocateBatchClass(std::size_t class_index, FreeBlock* head) 
 // ---------------------------------------------------------------------------
 void GlobalHeap::ProcessBatchLocked(uint32_t arena_index, std::size_t class_index,
                                     FreeBlock* list) {
-    Arena& arena = arenas_[arena_index];
-    FreeBlock* curr = list;
-    while (curr) {
-        // A link that cannot be read ends the list here: nothing behind it
-        // is reachable. A block whose header cannot be trusted is dropped on
-        // its own; the blocks behind it are not implicated.
-        if (FAST_UNLIKELY(!WalkLinkPlausible(curr, "ProcessBatchLocked", class_index))) {
-            return;
-        }
-        FreeBlock* next = curr->next;
-        if (FAST_UNLIKELY(!WalkLinkPlausible(next, "ProcessBatchLocked(next)", class_index))) {
-            next = nullptr;
-        }
-        if (FAST_UNLIKELY(!BlockSlabUsable(curr, "ProcessBatchLocked(slab)"))) {
-            curr = next;
-            continue;
-        }
-        Slab* slab = curr->slab;
-        bool was_full = slab->IsFull();
-        slab->Deallocate(curr);
-
-        if (was_full) {
-            RemoveSlab(arena.full_slabs_[class_index], slab);
-            PushSlab(arena.partial_slabs_[class_index], slab);
-        }
-
-        if (slab->IsEmpty()) {
-            RemoveSlab(arena.partial_slabs_[class_index], slab);
-            std::size_t freed_size = slab->memory_size; // capture BEFORE unmap
-            PageHeapFree(slab, freed_size);
-            stats::CountOsFree(freed_size);
-        }
-        curr = next;
-    }
+#if FASTALLOC_EXPERIMENT_R01B_ENABLED
+    // R01B: the flush path buckets by home slab too.
+    ProcessListGroupedLocked(arena_index, class_index, list);
+#else
+    ProcessListPerBlockLocked(arena_index, class_index, list);
+#endif
     DrainPendingReturns(arena_index, class_index);
 }
 
@@ -1027,21 +1660,159 @@ void GlobalHeap::DeallocateBatch(FreeBlock* head) {
 
             if (arena.class_locks_[class_index].test_and_set(std::memory_order_acquire)) {
                 // Contended: lock-free MPSC handoff (unchanged protocol).
-                FreeBlock* tail = cls_tails[class_index];
-                FreeBlock* old_head =
-                    arena.pending_returns_[class_index].head.load(std::memory_order_relaxed);
-                do {
-                    tail->next = old_head;
-                } while (!arena.pending_returns_[class_index].head.compare_exchange_weak(
-                    old_head, list, std::memory_order_release, std::memory_order_relaxed));
-                stats::CountPendingPush();
+                PublishPending(i, class_index, list, cls_tails[class_index]);
             } else {
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+                FreeBlock* rest = list;
+                if (class_index < kTransferClasses)
+                    rest = TransferInsertLocked(i, class_index, list);
+                if (rest)
+                    ProcessBatchLocked(i, class_index, rest);
+#else
                 ProcessBatchLocked(i, class_index, list);
+#endif
                 arena.class_locks_[class_index].clear(std::memory_order_release);
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Lock-free MPSC hand-off of a single-class, single-arena list.
+//
+// Default: one CAS publishes the whole list. R01: the list is cut
+// into batches of at most FASTALLOC_R01_BATCH blocks, one CAS per batch (one
+// message per publication), and the (arena, class) queue carries a byte
+// budget; a publication that pushes it past FASTALLOC_R01_PENDING_KB drains
+// the queue on the publishing thread (try-lock: a busy class lock leaves the
+// surplus for the next refill or purge, as before). The accounting is exact
+// at quiescence: bytes are added before the CAS that links a batch (a drainer
+// that exchanges the head before the link cannot take it) and subtracted by
+// the drainer for exactly the blocks it took.
+// ---------------------------------------------------------------------------
+void GlobalHeap::PublishPending(uint32_t arena_index, std::size_t class_index, FreeBlock* list,
+                                FreeBlock* tail) {
+#if FASTALLOC_EXPERIMENT_R01_ENABLED
+    (void)tail; // the batch walk re-derives every cut
+    const std::size_t block_size = ClassIndexToSize(class_index);
+    const std::size_t batch_limit = experiments::R01BatchLimit().load(std::memory_order_relaxed);
+    Arena& arena = arenas_[arena_index];
+    PendingList& pl = arena.pending_returns_[class_index];
+    std::atomic<std::uint64_t>& parked = arena.pending_bytes_[class_index];
+    FreeBlock* cursor = list;
+    while (cursor) {
+        FreeBlock* batch_tail = cursor;
+        std::size_t n = 1;
+        while (n < batch_limit && batch_tail->next) {
+            FreeBlock* nxt = batch_tail->next;
+            if (FAST_UNLIKELY(!IsPlausibleHeapPtr(nxt))) {
+                ReportWildFreelistLink("PublishPending(batch walk)", class_index,
+                                       reinterpret_cast<std::uintptr_t>(nxt));
+                break;
+            }
+            batch_tail = nxt;
+            ++n;
+        }
+        FreeBlock* rest = batch_tail->next;
+        if (FAST_UNLIKELY(rest != nullptr && !IsPlausibleHeapPtr(rest)))
+            rest = nullptr; // wild tail: cut here, drop the rest
+        batch_tail->next = nullptr;
+        parked.fetch_add(static_cast<std::uint64_t>(n * block_size), std::memory_order_relaxed);
+        FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
+        do {
+            batch_tail->next = old_head;
+        } while (!pl.head.compare_exchange_weak(old_head, cursor, std::memory_order_release,
+                                                std::memory_order_relaxed));
+        stats::CountPendingPush(); // one message per batch
+        const std::uint64_t seen = parked.load(std::memory_order_relaxed);
+        std::uint64_t high = g_r01_high_water.load(std::memory_order_relaxed);
+        while (seen > high &&
+               !g_r01_high_water.compare_exchange_weak(high, seen, std::memory_order_relaxed)) {
+        }
+        if (FAST_UNLIKELY(seen >
+                          experiments::R01PendingByteBudget().load(std::memory_order_relaxed))) {
+            // Pressure: the publisher returns the parked blocks to their
+            // slabs now, so remote memory never strands past one budget.
+            if (!arena.class_locks_[class_index].test_and_set(std::memory_order_acquire)) {
+                DrainPendingReturns(arena_index, class_index);
+                arena.class_locks_[class_index].clear(std::memory_order_release);
+            }
+        }
+        cursor = rest;
+    }
+#else
+    PendingList& pl = arenas_[arena_index].pending_returns_[class_index];
+    FreeBlock* old_head = pl.head.load(std::memory_order_relaxed);
+    do {
+        tail->next = old_head;
+    } while (!pl.head.compare_exchange_weak(old_head, list, std::memory_order_release,
+                                            std::memory_order_relaxed));
+    stats::CountPendingPush();
+#endif
+}
+
+#if FASTALLOC_EXPERIMENT_R01_ENABLED
+std::size_t GlobalHeap::PendingBytes(uint32_t arena_index, std::size_t class_index) const {
+    return static_cast<std::size_t>(
+        arenas_[arena_index].pending_bytes_[class_index].load(std::memory_order_relaxed));
+}
+std::uint64_t GlobalHeap::PendingBytesHighWater() {
+    return g_r01_high_water.load(std::memory_order_relaxed);
+}
+#endif
+
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+// All three run under the class lock of (arena, class).
+FreeBlock* GlobalHeap::TransferInsertLocked(uint32_t arena_index, std::size_t class_index,
+                                            FreeBlock* list) {
+    TransferBin& bin = arenas_[arena_index].transfer_[class_index];
+    FreeBlock* cursor = list;
+    while (cursor && bin.count < kTransferSlots) {
+        FreeBlock* next = cursor->next;
+        if (FAST_UNLIKELY(next != nullptr && !IsPlausibleHeapPtr(next)))
+            next = nullptr; // wild tail: park up to here, drop the rest
+        bin.slots[bin.count] = cursor;
+        ++bin.count;
+        cursor = next;
+    }
+    return cursor; // the blocks that did not fit (nullptr: all parked)
+}
+
+FreeBlock* GlobalHeap::TransferTakeLocked(uint32_t arena_index, std::size_t class_index,
+                                          std::size_t target, std::size_t& taken) {
+    TransferBin& bin = arenas_[arena_index].transfer_[class_index];
+    taken = 0;
+    FreeBlock* head = nullptr;
+    while (taken < target && bin.count > 0) {
+        FreeBlock* block = bin.slots[--bin.count];
+        block->next = head;
+        head = block;
+        ++taken;
+    }
+    return head;
+}
+
+void GlobalHeap::TransferDrainLocked(uint32_t arena_index, std::size_t class_index) {
+    std::size_t taken = 0;
+    FreeBlock* all = TransferTakeLocked(arena_index, class_index, kTransferSlots, taken);
+    if (all)
+        ProcessBatchLocked(arena_index, class_index, all);
+}
+
+std::size_t GlobalHeap::TransferCount(uint32_t arena_index, std::size_t class_index) const {
+    // Diagnostic read of a lock-guarded count: call at quiescence.
+    return arenas_[arena_index].transfer_[class_index].count;
+}
+
+void GlobalHeap::DrainTransferCachesForTest() {
+    for (uint32_t a = 0; a < NUM_ARENAS; ++a) {
+        for (std::size_t c = 0; c < kTransferClasses; ++c) {
+            ScopedSpinLock lock(arenas_[a].class_locks_[c]);
+            TransferDrainLocked(a, c);
+        }
+    }
+}
+#endif
 
 void* GlobalHeap::AllocateLarge(std::size_t size) {
     std::size_t page_size = OSMemory::GetPageSize();
@@ -1089,6 +1860,12 @@ std::size_t GlobalHeap::PurgePageCache() {
         for (std::size_t c = 0; c < NUM_SIZE_CLASSES; ++c) {
             ScopedSpinLock lock(arena.class_locks_[c]);
             DrainPendingReturns(a, c);
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+            // Parked transfer blocks are not on any list a refill must visit
+            // first; they go back to their slabs so emptied slabs reach step 2.
+            if (c < kTransferClasses)
+                TransferDrainLocked(a, c);
+#endif
         }
     }
     // Step 2: return every span of the global page cache to the OS. Blocks
@@ -1138,12 +1915,15 @@ std::size_t GlobalHeap::AuditPointers(const void* lo, const void* hi) {
         }
     }
     for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
-        const PageNode* node = page_bins_[p].head;
-        if (reinterpret_cast<std::uintptr_t>(node) >= low &&
-            reinterpret_cast<std::uintptr_t>(node) < high) {
-            std::fprintf(stderr, "[fastalloc-audit] page bin %zu head=%p -> IN RANGE\n", p,
-                         static_cast<void*>(const_cast<PageNode*>(node)));
-            ++hits;
+        for (std::size_t s = 0; s < PageShardCount(); ++s) {
+            const PageNode* node = PageBinShard(p, s).head;
+            if (reinterpret_cast<std::uintptr_t>(node) >= low &&
+                reinterpret_cast<std::uintptr_t>(node) < high) {
+                std::fprintf(stderr,
+                             "[fastalloc-audit] page bin %zu shard %zu head=%p -> IN RANGE\n", p, s,
+                             static_cast<void*>(const_cast<PageNode*>(node)));
+                ++hits;
+            }
         }
     }
     return hits;

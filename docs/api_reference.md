@@ -114,6 +114,18 @@ build default).
 | `FASTALLOC_DEBUG` | Canaries, red zones, poisoning, registry, leak dump (default OFF) |
 | `FASTALLOC_SANITIZE` | `address`, `thread`, `leak`, `undefined`, or comma lists |
 | `FASTALLOC_OVERRIDE_NEW` | Global `operator new/delete` overrides (default OFF) |
+| `FASTALLOC_EXPERIMENT_R01` | Architecture experiment R01: batched cross-thread returns under a per-queue byte budget (ADR-001; default OFF, compiled out) |
+| `FASTALLOC_EXPERIMENT_R02` | Architecture experiment R02: bounded transfer cache for hot classes + adaptive refill targets (ADR-006; default OFF) |
+| `FASTALLOC_EXPERIMENT_R05` | Architecture experiment R05: time-based span-cache decay behind an injectable clock (ADR-003; default OFF) |
+| `FASTALLOC_EXPERIMENT_R10` | Architecture experiment R10: coalesced pooled-span release + dry-run decommit hook (ADR-004; default OFF) |
+| `FASTALLOC_QUARANTINE` | Diagnostic build R12: bounded per-thread quarantine of freed small blocks (ADR-002; default OFF; inactive together with `FASTALLOC_DEBUG`) |
+
+Every experiment option is compiled out entirely when off, so the default
+library is the reviewed design unchanged. Each one keeps the default policy
+selectable at run time through the environment variables below; see README
+"Architecture experiments" for the build, test and benchmark commands and
+`docs/adr/` for the decision records (question, alternatives, correctness
+argument, memory bound, measurements, adoption decision, rollback).
 
 ## Environment Variables
 
@@ -121,6 +133,12 @@ build default).
 | :--- | :--- | :--- |
 | `FASTALLOC_LOG_LEVEL` | Initial log level 0–5. Parsed once, with `strtol`: a fully-parsed decimal integer, clamped into [0, 5] (a value beyond the range, including a saturating one no integer can hold, clamps to the nearest bound); empty text, no digits and trailing garbage fall back to the default | 0 (release) / 2 (debug) |
 | `FASTALLOC_PAGE_CACHE_MB` | Global page-cache retention cap in MB. Parsed once, with `strtoull`: a decimal integer with optional leading blanks and sign, in (0, 2^20] MB (at most 4095 MB where `size_t` is 32 bits wide); `0`, negative values, trailing garbage and values out of range all fall back to the default (0 does NOT disable the cache) | 64 |
+| `FASTALLOC_R01_BATCH` | R01 builds only: most blocks in one pending-queue publication (one CAS). Parsed once with `strtoull`, in [1, 64]; anything else keeps the default | 32 |
+| `FASTALLOC_R01_PENDING_KB` | R01 builds only: byte budget of one (arena, class) pending queue; a publication past it is drained by the publishing thread. Parsed once, in [1, 65536]; anything else keeps the default | 64 |
+| `FASTALLOC_R05_DECAY_MS` | R05 builds only: decay interval of the span cache in ms. Parsed once, in [1, 3600000]; anything else keeps the default (an explicit purge always releases everything) | 10000 |
+| `FASTALLOC_R10_MERGE` | R10 builds only: `1` joins adjacent pooled spans of one chunk into one OS call on release, `0` releases span by span. Parsed once, `0` or `1`; anything else keeps the default | 1 |
+| `FASTALLOC_QUARANTINE_SLOTS` | Quarantine builds only: most freed small blocks waiting in one thread's FIFO, in [0, 256] (`0` disables the wait: blocks link at once). Parsed once; anything else keeps the default | 256 |
+| `FASTALLOC_QUARANTINE_KB` | Quarantine builds only: byte budget of one thread's FIFO, in [1, 4096]; the oldest entry makes room for a new one. Parsed once; anything else keeps the default | 64 |
 
 ## Error Handling Summary
 

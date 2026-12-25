@@ -124,10 +124,26 @@ TEST(AuditSizeClass, RecyclingGoesToTrueClassBin) {
         void* p = fast_malloc(block - 16);
         ASSERT_NE(p, nullptr);
         fast_free(p);
+#if FASTALLOC_QUARANTINE_ACTIVE
+        // Diagnostic quarantine: p waits in the ring, so the very next
+        // allocation cannot be it; once it leaves, its own header routes it
+        // to the TRUE class bin and the same request gets it back ('q' stays
+        // live, so nothing of the class sits in front of p).
+        void* q = fast_malloc(block - 16);
+        ASSERT_NE(q, nullptr);
+        EXPECT_NE(q, p) << "class " << c << ": reused before leaving the quarantine";
+        DrainQuarantineForTest();
+        void* r = fast_malloc(block - 16);
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(r, p) << "class " << c << ": not recycled through true bin";
+        fast_free(r);
+        fast_free(q);
+#else
         // The very next malloc of the same size must recycle THAT block (LIFO)
         void* q = fast_malloc(block - 16);
         EXPECT_EQ(q, p) << "class " << c << ": not recycled through true bin";
         fast_free(q);
+#endif
     }
 }
 
@@ -286,6 +302,12 @@ TEST(AuditFragmentation, InternalFragmentationPerClass) {
         EXPECT_TRUE(Verify(b, r_lo, 0xC1 + c));
         fast_free(a);
         fast_free(b);
+#if FASTALLOC_QUARANTINE_ACTIVE
+        // Diagnostic quarantine: both wait in the ring (a older than b); once
+        // they leave, each sits at the head of its own class bin and the same
+        // exact-bin identities hold.
+        DrainQuarantineForTest();
+#endif
         // Content after recycle is NOT checked: a free block's first user
         // bytes legitimately hold the freelist link (documented design).
         // The recycling observable is exact-bin LIFO pointer identity:

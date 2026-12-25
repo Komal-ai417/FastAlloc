@@ -355,3 +355,115 @@ faster than jemalloc), or at bulk free storms (0.66x — the price of the
 memory-return column). Every gap has a measured root cause above and a
 scoped fix proposal; every number in this report can be regenerated with
 one command (`bench_compare.py`).
+
+## Architecture experiments (section 9 prototypes; ADR-001..007)
+
+Each experiment is an opt-in CMake option, compiled out by default; the
+numbers below come from `benchmarks/experiments/run_experiments.py` (one
+process per configuration, identical scenarios, medians of 7 repetitions at
+quick scale on the review host: 2 vCPU, GCC 14.2, `-O3`). The full table is
+`benchmarks/results/experiments_report.md`; CI regenerates a quick-scale
+version (one repetition) as the `experiments-report` artifact, which is
+regression data, not publishable numbers.
+
+| Scenario | default | R01 batched returns | R02 transfer cache | R05 span decay | R10 coalesced release | R12 quarantine (diagnostic) |
+| :-- | --: | --: | --: | --: | --: | --: |
+| cross-thread hand-off, one producer (ns/op; noisiest column) | 187.9 | 215.9 (x1.15) | 180.0 (x0.96) | 91.9 (x0.49) | 169.9 (x0.90) | 289.7 (x1.54) |
+| pending publications in that run | 19 | 2,432 | 24 | 14 | 20 | 10 |
+| largest pending queue (bytes) | - | 655,360 | - | - | - | - |
+| thread churn (ns per thread lifecycle) | 24,074 | 24,684 (x1.03) | 24,611 (x1.02) | 24,203 (x1.01) | 24,381 (x1.01) | 28,947 (x1.20) |
+| hot-class TLS overflow cycle (ns/op) | 26.31 | 27.05 (x1.03) | 26.54 (x1.01) | 27.00 (x1.03) | 26.59 (x1.01) | 44.70 (x1.70) |
+| spans parked after an 8 MiB burst (bytes) | 2,617,344 | 2,617,344 | 2,486,272 | 2,617,344 | 2,617,344 | 2,617,344 |
+| ... cached at 1/4, 1/2, 1 interval | unchanged | unchanged | unchanged | 2,080,768 / 1,609,728 / 872,448 | unchanged | unchanged |
+| next burst after the sweep / purge (ns/op) | 10,492 | 10,369 | 8,755 | 8,682 | 8,064 | 11,583 |
+| one purge of 15 slab spans: release calls | 15 | 15 | 15 | 15 | **2** (7.5 spans/call) | 15 |
+| 64-byte alloc/free pair (ns) | 20.17 | 20.50 (x1.02) | 20.13 (x1.00) | 20.29 (x1.01) | 20.16 (x1.00) | **38.14 (x1.89)** |
+
+Reading the table (the ADRs carry the decisions):
+
+- **R01 (ADR-001)**: batching multiplies the CAS messages by more than 100x
+  (19 -> 2,432) and in five isolated single-producer pairs was consistently
+  the slower publication (235-337 against 167-215 ns/op); the cross-thread
+  column is the harness's noisiest (two threads on two vCPUs move every
+  column by x0.5-x1.5), so the decision rests on the isolated pairs and the
+  message count. The 64 KiB byte budget is advisory under sustained
+  contention: the largest queue reached 655 KB because the pressure drain is
+  a try-lock and the class lock is usually held by the refiller. Not adopted.
+- **R02 (ADR-006)**: the transfer cache fills on the first overflow flush
+  (128 parked) and every later flush finds it full; the hot-class cycle is
+  unchanged (x1.01). The refill-target adaptation only fires for a fresh
+  thread cache on an arena whose transfer cache holds blocks (pinned by the
+  16 -> 32 -> 16 test). Not adopted.
+- **R05 (ADR-003)**: the decay releases the oldest quarter of each bin every
+  quarter interval (15 -> 12 -> 9 -> 5 spans over one interval), everything
+  after a full idle interval; an explicit purge still releases all. The next
+  burst costs the same 4 minor faults on this THP-backed host either way.
+  Not adopted for the default; the clock seam stays for future policies.
+- **R10 (ADR-004)**: back-to-back slab spans of one pool chunk are released
+  in 1-2 OS calls instead of 15 (one `madvise` per run); `FASTALLOC_R10_MERGE=0`
+  restores one call per span. Linux pool spans only. Not adopted.
+- **R12 (ADR-002)**: the diagnostic quarantine costs x1.89 on a 64-byte
+  alloc/free pair (poison fill per free; x1.20 on a thread lifecycle) and
+  follows the class size for larger classes; it detects a write during the wait and rejects a second
+  free at once. Not for the default; kept as `FASTALLOC_QUARANTINE`.
+- **R04 / R09 (ADR-007)**: the recycling pool contract (31/32/33 retired
+  caches, exact park/release counts) is exercised by four regular-suite
+  cases in every build; the `boundary_sweep` rows of the report give, per
+  size around class / page / 2-MiB span / 4-MiB chunk boundaries, the cost,
+  the class rounding waste, pool backing (<= 2 MiB pooled, 2 MiB + 1 direct),
+  span allocations and RSS delta.
+
+No experiment changed a default-path result: every behavioural change sits
+inside `#if FASTALLOC_EXPERIMENT_*` / `#if FASTALLOC_QUARANTINE_ACTIVE`
+blocks. The few default-path refactors the experiments needed (the pending
+publication, the bin link and the pending-list walk moved into helpers, the
+walk returning its block count) keep the reviewed logic, and the default
+column above was measured on exactly that build.
+
+---
+
+## Second review round: the second-wave experiments and the section-12/14/6 additions
+
+All numbers: review host (2 vCPU, GCC 14.2, -O3), quick scale, medians of
+5 repetitions of `bench_experiments`; the full table with every scenario is
+`docs/adr/round2_experiments.md` (regenerate with
+`python3 benchmarks/experiments/run_experiments.py`).
+
+| Scenario | default | R01B | R03 | R02B | verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| TLS overflow flush (`flush_cycle`, ns/op) | 26.9 | 27.1 (x1.01) | 26.9 (x1.00) | 26.8 (x1.00) | neutral: the saved per-block work (two branches) is below the floor |
+| `blocks_per_group` (R01B instrumentation) | - | 385 blocks | - | - | the grouping itself works: an 8.2k-block flush collapses into ~21 slab runs |
+| Large-span storm (`span_cycle`, ns/op) | 1323 | 1275 (x0.96) | 1386 (x1.05) | 1352 (x1.02) | neutral on 2 vCPU (syscall-dominated); R03 spreads over 2-4 shards as designed |
+| Pinned-CPU churn (`churn_op`, ns/op) | 29.9 | 31.0 (x1.04) | 29.9 (x1.00) | 31.9 (x1.07) | inside the noise band; two cores cannot show cache-line ping-pong |
+
+Decisions, per ADR-008/009/010: none adopted for the default build - all
+three kept as opt-in experiments with their instrumentation intact, and
+the measurement harness ready for many-core hosts.
+
+### Section-12 workload families (bench_workloads, quick scale, 2 vCPU)
+
+* `burst_ramp`: steady 204 ns/op, burst 44 ns/op (the steady phase includes
+  thread startup), overload 69 ns/op; burst p99 allocation 2.4-7.3 us (the
+  page-cache miss tail).
+* `fragmentation`: the resident/live ratio is scale-dependent (78x at smoke
+  scale, 32 anchors: slab granularity dominates) - comparable across
+  configurations, not an absolute.
+* `pc_matrix` (10 cells): p1c1 same-class deep 327 ns/op, shallow 3.2 us/op
+  (the hand-off lock dominates), p4c4 deep 480 ns/op; every cell verifies
+  payload integrity (a lost block fails the run).
+
+### Section 6: the 200M-op soak campaign
+
+`tools/soak_campaign.py --ops 200000000` (default and all-on, 4 threads,
+10 rounds): both STABLE - zero per-round RSS growth, exact live accounting,
+no payload failure. Full table in `docs/soak_report.md`.
+
+### Section 14: capacity planning and assembly analysis
+
+* The RSS -> capacity model (`tools/capacity_plan.py`): fitted on both the
+  soak series (the 90 MiB process floor, degenerate-slope reported
+  honestly) and a live-view series (the mixed workload's steep marginal
+  cost - real data for extrapolation limits). `docs/capacity_planning.md`.
+* The hot-path disassembly analysis (`scripts/asm_hot_paths.sh`): the
+  per-symbol instruction table and the two-layer reading of the hot path
+  are `docs/assembly_analysis.md`.

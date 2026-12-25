@@ -1,5 +1,7 @@
 #pragma once
+#include "fast_alloc_config.h"
 #include <cstddef>
+#include <cstdint>
 
 namespace FastAlloc {
 
@@ -53,6 +55,33 @@ public:
      * exists (non-Linux).
      */
     static bool IsPoolBacked(void* ptr);
+
+    /**
+     * @brief True if 'a' and 'b' lie inside one pooled span chunk.
+     *
+     * Adjacent cached spans are merged into one OS call only when
+     * every span of the run lies in one pool chunk, so the merged range never
+     * crosses into a mapping the pool does not own. False where no pool exists.
+     */
+    static bool SamePoolChunk(const void* a, const void* b);
+
+    /**
+     * @brief Drops the resident pages of a merged run of pooled spans.
+     *
+     * Precondition: [ptr, ptr + size) lies inside one pool chunk and is a
+     * whole number of pages (the R10 merge rule guarantees both). Returns
+     * false, having done nothing, where no pool exists; the caller then
+     * releases the spans one by one.
+     */
+    static bool ReleaseMergedPoolSpans(void* ptr, std::size_t size);
+
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+    /**
+     * @brief FreePages() calls made so far (R10 test hook; page-granular path).
+     */
+    static std::uint64_t FreePagesCalls();
+    static void ResetFreePagesCalls();
+#endif
 
     /**
      * @brief Pages that stay readable after their span was returned to the OS.

@@ -26,7 +26,7 @@ return of a free-list head is a fatal debug-build violation by design.
 | `test_size_classes.cpp` | Class boundaries | **every size 1..512** plus high boundaries to 8192; threshold exactly 8176; multi-slab classes; mixed interleaving; realloc across classes and small↔large; the class table itself (512 classes, first/last class size, each class holds its boundary sizes), `SizeToClassIndex` at every class boundary minus one, exactly and plus one, usable size never below the request, `MaxSmallRequest()` and the first large request, cache limits strictly non-increasing as the class grows, large classes as power-of-two page spans, `MAX_ALIGNMENT` |
 | `test_large.cpp` | Large path & cache | cache reuse (exact pointer identity), in-place realloc growth within page slack, in-place shrink via `mremap`, page-cache purge, 64 MB mapping, overflow guards; live large blocks are pairwise distinct, a page span freed on one thread is recycled by another, large alloc/free counters move by exactly one, blocks survive many grow/shrink cycles, small and large traffic interleaved |
 | `test_debug_aids.cpp` | Detection features | double-free (small+large), invalid free of a stack pointer, invalid realloc of a stack pointer, 1-byte buffer **overflow**, 1-byte buffer **underflow**, large-header underflow, use-after-free write on reuse, leak registry accuracy, custom violation-handler hook — as death tests; the registry's live count and live bytes track small and large blocks; a block whose header names no slab is dropped in a release build and the allocator keeps serving (release-only) |
-| `test_concurrency.cpp` | Cross-thread behaviour | **producer/consumer cross-thread free** (exercises the lock-free MPSC `pending_returns_` handoff), thread-exit flush without user frees, 8-thread contended churn, cross-thread realloc, pending-push instrumentation; a 64-thread lifecycle storm, 8 threads churning one size class, 4 threads on mixed sizes with per-thread tags, 4 threads growing blocks by realloc |
+| `test_concurrency.cpp` | Cross-thread behaviour | **producer/consumer cross-thread free** (exercises the lock-free MPSC `pending_returns_` handoff), thread-exit flush without user frees, 8-thread contended churn, cross-thread realloc, pending-push instrumentation; a 64-thread lifecycle storm, 8 threads churning one size class, 4 threads on mixed sizes with per-thread tags, 4 threads growing blocks by realloc; **R04 recycling**: one retired cache is parked or released exactly once and re-used by the next thread, 31/32/33 caches retiring together fill the 32-slot pool with exact push/release counts, 33 short-lived workers keep every live payload intact, a live thread keeps its own cache while others retire |
 | `test_oom.cpp` | Memory exhaustion | deterministic OOM injection: clean `nullptr` returns, existing memory stays valid, allocator fully recovers, countdown semantics, TLS fast path unaffected; `fast_calloc` of a large block under an armed countdown returns `nullptr` and a later calloc hands out zeroed memory |
 | `test_aligned.cpp` | Over-aligned allocations | alignments 32..4096, odd sizes, large aligned, realloc preserves alignment, invalid alignments rejected; an aligned block grown by realloc past the small-class range keeps its alignment and contents; aligned allocations are counted as small allocations |
 | `test_stress.cpp` | Randomized soak | 5 pattern-verified churns (every byte of every block verified before free), multi-threaded soak, reverse and round-robin free orders; single-thread tagged churn over malloc/free/realloc/calloc/sized-free/aligned paths, interleaved grow-and-shrink realloc chains, a size sweep from 1 byte to 4 MiB with every byte written and read back, burst-then-free storms in reverse and shuffled order, 4 threads verifying per-slot tags |
@@ -37,6 +37,29 @@ return of a free-list head is a fatal debug-build violation by design.
 Assertions are never executed from worker threads: failures are recorded
 per-thread and verified on the main thread (Google Test assertions are not
 thread-safe).
+
+### 1.2 Architecture-experiment tests (`tests/test_experiments.cpp`)
+
+Built as `fast_alloc_experiment_tests` only when an experiment is enabled
+(its cases exist under the experiment's `#if`), and run by ctest next to the
+regular suite, which executes under the same configuration:
+
+| Experiment | Cases | What they pin |
+| :-- | :-- | :-- |
+| R01 `FASTALLOC_EXPERIMENT_R01` | `R01Test` (3) | one CAS per batch at limits 1/8/32/64 (pushes == ceil(blocks / limit), blocks derived from the exact byte count); a queue pushed past its byte budget is drained by the publisher; eight concurrent thread exits publish batches and a purge leaves every queue at exactly zero parked bytes |
+| R02 `FASTALLOC_EXPERIMENT_R02` | `R02Test` (5) | the TLS overflow flush parks 128 blocks in the hot class's transfer cache and the refills draw it down; the cache stays at its 128 bound over five rounds; a purge drains it; the refill target halves (16 -> 32 -> 16) when the transfer cache serves whole batches; four threads churn a hot class with every payload verified |
+| R05 `FASTALLOC_EXPERIMENT_R05` | `R05Test` (8) | half-interval => the oldest half of the spans, then geometric; full interval and a 10x jump => all; interval 0 keeps the bounded policy; a clock regression rolls back and releases nothing; repeated sweeps on an empty cache are harmless; the real steady clock decays after a sleep; the memory is reusable after a decay; the amortized sweep runs on page-cache traffic |
+| R10 `FASTALLOC_EXPERIMENT_R10` | `R10Test` (5) | slab spans are pool-backed; back-to-back slab spans are released in one OS call (dry run counts, real purge makes `DecommitCalls` OS calls); merge off => one call per span; spans of different bins never merge; only adjacent spans of one chunk are joined |
+| R12 `FASTALLOC_QUARANTINE` | `QuarantineTest` (9) | a freed block is not reused while it waits and comes back poisoned when evicted; a second free during the wait is rejected; a write during the wait is reported at eviction; slot and byte limits bound the ring; slots 0 links at once; thread purge drains the ring; thread exit accounts every quarantined free (live bytes back to baseline) |
+
+Under `FASTALLOC_QUARANTINE` eight existing cases that pinned immediate
+LIFO reuse are adapted to delayed reuse with their intent intact
+(`DrainQuarantineForTest()` in `tests/test_hooks.h` pushes the ring until the
+block under test has left): `ApiTest.FreeSizedWrongHintRoutesToTrueClass`,
+`AuditFunctional.RepeatedAllocFreeSamePointer`, `AuditMemory.InteriorPointerFreeIsSafeOrDetected`,
+`AuditMemory.ScribbleAroundBlockThenFreeGuardsHold`, `AuditMemory.NonHeadDoubleFreeGuardedByStateStamp`,
+`AuditMemory.ReallocOfFreedSmallBlockIsRejected`, `AuditSizeClass.RecyclingGoesToTrueClassBin`,
+`AuditFragmentation.InternalFragmentationPerClass`.
 
 
 ### 1.1 Fork-safety limitation (documented, not a supported contract)
@@ -257,7 +280,31 @@ The only environment-dependent skip in the main suite is
 
 ### Linux (GCC/Clang)
 ```bash
-# Release + tests
+# One architecture experiment (R01 here): configure, build, run the complete
+# suite under it (the experiment's own cases + every existing contract), then
+# the experiment benchmark. Any FASTALLOC_EXPERIMENT_* / FASTALLOC_QUARANTINE
+# option works the same way.
+cmake -S . -B build/exp-r01 -DCMAKE_BUILD_TYPE=Release -DFASTALLOC_EXPERIMENT_R01=ON \
+  -DFASTALLOC_BUILD_TESTS=ON -DFASTALLOC_BUILD_FUZZ=ON
+cmake --build build/exp-r01 -j && ctest --test-dir build/exp-r01 --output-on-failure
+./build/exp-r01/fast_alloc_experiment_tests --gtest_filter='R01Test.*'
+./build/exp-r01/bench_experiments --smoke          # prints EXPERIMENTS-OK
+
+# Sanitizer variant of the same configuration (TSan for R01/R02, ASan+UBSan for
+# R05/R10/R12):
+cmake -S . -B build/exp-r01-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFASTALLOC_SANITIZE=thread \
+  -DFASTALLOC_EXPERIMENT_R01=ON -DFASTALLOC_BUILD_TESTS=ON
+cmake --build build/exp-r01-tsan -j && ctest --test-dir build/exp-r01-tsan --output-on-failure
+
+# Every configuration on the same scenarios + the side-by-side report:
+python3 benchmarks/experiments/run_experiments.py            # builds, runs, writes
+python3 benchmarks/experiments/run_experiments.py --no-build   # reuse binaries under the build root
+```
+
+The default build (every experiment off) and the instrumented build:
+
+```bash
+# Release + tests (experiments off: the reviewed design)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTALLOC_BUILD_TESTS=ON
 cmake --build build -j && ctest --test-dir build --output-on-failure
 
@@ -362,3 +409,95 @@ with the commands in §5: case counts come from the suite binaries, sanitizer
 results from a clean run of the configuration named in the row, and benchmark
 numbers from the tool named next to them. A claim that cannot be reproduced
 that way does not belong here.
+
+## 8. 2026-12 review additions (base 820cfcd -> this change set)
+
+Verified by direct execution on the review host (Linux x86-64, GCC 14.2,
+CMake 4.5.1, 2 vCPU, 4 GB):
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full Release suite (incl. new `fast_alloc_fuzz_tests`) | `ctest --test-dir build/base` | 22/22 passed |
+| Debug+FASTALLOC_DEBUG suite | `ctest --test-dir build/instrumented` | 21/21 passed (audit suite excluded by the documented Debug policy) |
+| ASan+UBSan suite | `-DFASTALLOC_SANITIZE=address,undefined` | 22/22 passed |
+| TSan suite | `-DFASTALLOC_SANITIZE=thread` | 22/22 passed (406 s) |
+| LSan suite | `-DFASTALLOC_SANITIZE=leak` | 22/22 passed |
+| bench_suite measurement-tool self-test | `bench_suite --self-test` | exit 0; corrupted realloc chain detected (231 hits); cross-thread interval gate: 8/8 first pushes inside [t0,t1], advanced-t0 flagged |
+| bench_compare parser fixtures | `python3 benchmarks/benchsuite/test_bench_compare.py` | 10/10 OK |
+| Writer -> reader -> analyzer chain | matrix smoke (12 JSONL records) | analyze.py exit 0; realloc-grow 0.26x vs glibc (smoke scale, 3 reps) |
+| Strict CTest gating negative control | /tmp experiment | marker + exit 3 PASSES `PASS_REGULAR_EXPRESSION` gate; FAILS `RequireCleanExit.cmake` |
+
+### 8b. Architecture experiments (this change set)
+
+Every experiment is an opt-in CMake option, compiled out by default; the
+regular suite executes under each configuration together with the
+experiment's own cases (`fast_alloc_experiment_tests`). Verified by direct
+execution on the review host (GCC 14.2, 2 vCPU):
+
+| Configuration | CTest | Result |
+| --- | --- | --- |
+| R01 Release (`-DFASTALLOC_EXPERIMENT_R01=ON`) | 26/26 | 3 `R01Test` + the regular suite pass |
+| R01 TSan (`-DFASTALLOC_SANITIZE=thread`) | 23/23 | zero data races (benchmarks off) |
+| R02 Release (`-DFASTALLOC_EXPERIMENT_R02=ON`) | 26/26 | 5 `R02Test` pass |
+| R02 TSan | 23/23 | zero data races |
+| R05 Release (`-DFASTALLOC_EXPERIMENT_R05=ON`) | 26/26 | 8 `R05Test` pass |
+| R05 ASan+UBSan | 23/23 | zero memory errors |
+| R10 Release (`-DFASTALLOC_EXPERIMENT_R10=ON`) | 26/26 | 5 `R10Test` pass |
+| R10 ASan+UBSan | 23/23 | zero memory errors |
+| R12 quarantine Release (`-DFASTALLOC_QUARANTINE=ON`) | 26/26 | 9 `QuarantineTest` + 8 cases adapted to delayed reuse pass |
+| R12 ASan+UBSan | 23/23 | zero memory errors |
+| R01 + `FASTALLOC_DEBUG` | 22/22 | pass (Debug suite: audit suite not registered) |
+| quarantine + `FASTALLOC_DEBUG` | 22/22 | pass (quarantine inactive by design) |
+| all five experiments in one Release tree | 26/26 | 30 experiment cases + the regular suite pass |
+| `bench_experiments_smoke` | every configuration above | `EXPERIMENTS-OK` |
+| clang-format 18.1.8 (`--dry-run --Werror`, all `*.cpp`/`*.h`) | - | zero violations |
+| clang-tidy 23.1.7 (`src/*.cpp`, `.clang-tidy` errors-as-errors) | - | zero findings in the default build and in each experiment configuration |
+| `run_experiments.py` comparison | 6 configurations x 7 repetitions | report written; all runs exit 0 with the marker |
+
+The benchmark comparison and the decisions are in
+`docs/performance_report.md` ("Architecture experiments") and
+`docs/adr/ADR-001..007`. cppcheck and the hosted CI rows were not run in the
+sandbox (no cppcheck binary, no push); CI's `static-analysis` and
+`experiments` jobs cover them.
+
+Fixed in this pass: realloc-grow worker labeling (T threads now run T real
+chains), the cross-thread interval gate (work can no longer escape the timed
+interval; first-push guard fails the checksum), CTest exit-code gating for
+the fuzz smoke entries, broken AUDIT_REPORT.md links, stale README case
+counts. Details: `docs/fastalloc_review.md` and `docs/adr/ADR-005`.
+
+### 8c. Second review round (section 10/12/14/15/6 + the section-9 second half)
+
+Verified by direct execution on the same review host (Linux x86-64,
+GCC 14.2, CMake 4.5.1, 2 vCPU, 4 GB). All commands are in the README and
+each tool's header.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Default Release suite (all 16 gtest files + audit) | `ctest` default config | 38/38 passed (182 gtest cases + fuzz/core + tools + models) |
+| R01B Release (`-DFASTALLOC_EXPERIMENT_R01B=ON`) | full suite + experiment tests | 182 + 3 passed |
+| R03 Release | full suite + experiment tests | 182 + 4 passed |
+| R02B Release | full suite + experiment tests | 182 + 3 passed |
+| R03 TSan (the bin locking changed) | `-DFASTALLOC_SANITIZE=thread` | 182 + 4 passed, zero races |
+| All eight experiments in one Release tree | full ctest | 39/39 passed (40 experiment cases incl. the R03xR05 fraction and R01BxR02/R12 reuse interplays) |
+| R05 test-order flake (round-1 latent) | `fast_alloc_experiment_tests` x3 under all-on | fixed: the decay-clock hook re-arms on the real->manual source transition; 3/3 clean runs |
+| Race models (section 10) | `ctest -R race_model` | 5/5 passed; 4 clean models at 500/5000 interleavings; broken_publication caught 378/500 and 3635/5000 |
+| Mutation campaign (section 10) | `scripts/mutation/run_mutation.py` | 12/12 killed, 100% kill score (~60 s); 3 test strengthenings the campaign itself motivated (R01 byte exactness, R01B reuse identity, R03 per-shard pop counts) |
+| Workload families (section 12) | `bench_workloads --smoke` / `--quick` | WORKLOADS-OK; burst p99 ~2.4-7.3 us; fragmentation ratio reported per scale; 10 pc-matrix cells verified |
+| Section-15 tools | `ctest -R tool_` | 7/7: replay run/checkpoint+verified-recovery, live view, layout, soak smoke, AOSP parser self-test, dashboard render |
+| AOSP ingestion end-to-end | parser + oracle on the 600-event sample | trace valid; 577-op byte program; oracle CLEAN (REPLAY-OK) |
+| Soak campaign (section 6) | `tools/soak_campaign.py --ops 200000000` | default and all-on STABLE: zero per-round RSS growth, exact live accounting, SOAK-OK |
+| Capacity planner (section 14) | `tools/capacity_plan.py` on the soak series | model fitted (flat-live degenerate case reported honestly) |
+| Assembly analysis (section 14) | `scripts/asm_hot_paths.sh` | per-symbol table generated; docs/assembly_analysis.md |
+| clang-format 23.1.8 (`--dry-run --Werror`, all round-2 files) | - | zero violations |
+| `run_experiments.py` comparison, 9 configurations | quick scale, medians of 5 | report written; every run exits 0 with EXPERIMENTS-OK |
+
+New in this round: five second-wave experiment/ADR pairs (R01B, R03, R02B
+implemented; physical compaction recorded as the ADR-011 research note),
+the section-12 workload families, the R08 race-model suite with the
+deliberate negative control, the mutation campaign, the section-15 tooling
+(replay debugger with checkpoints/recovery, live view, layout
+visualizer, HTML dashboard), the section-14 capacity model and assembly
+analysis, the 200M-op soak campaign, the AOSP ingestion scaffolding, the
+libFuzzer CMake target with a committed corpus, and the MSan CI row
+(sandbox has no clang: code-ready in CI, documented as such).

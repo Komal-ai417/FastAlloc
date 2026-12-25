@@ -1075,3 +1075,199 @@ TEST(ConcurrencyTest, SingleProducerManyConsumers) {
     ASSERT_NE(p, nullptr);
     fast_free(p);
 }
+
+// ============================================================================
+// R04: recycling after bursty thread exits (section 9.1 of the brief).
+//
+// Retired thread caches are parked in a 32-slot pool and handed to the next
+// thread (two pointer moves, no mmap, no first-touch faults). These cases pin
+// the contract around the pool's limit - 31, 32 and 33 retired caches - and
+// that a recycled cache serves its new owner from clean state: a thread that
+// has exited can never keep using a cache that now belongs to a live thread,
+// because its destructor ran to completion (freed the bins, zeroed the
+// ramp) before the pool published the slot, and pthread key / FLS destructors
+// run synchronously on the exiting thread.
+// ============================================================================
+namespace {
+// A short-lived worker: creates its cache, allocates 'live' tagged blocks,
+// verifies and frees every one of them, and exits: the bin (blocks plus the
+// refill surplus, at most 64) takes the deferred hand-off.
+void RunShortLivedWorker(std::size_t live, int tag) {
+    std::thread t([live, tag] {
+        fastalloc_test::OwnedBlocks blocks;
+        blocks.reserve(live);
+        for (std::size_t i = 0; i < live; ++i) {
+            void* p = fast_malloc(48);
+            if (p)
+                std::memset(p, tag, 48);
+            blocks.push_back(p);
+        }
+        for (void* p : blocks) {
+            if (!p)
+                continue;
+            const unsigned char* c = static_cast<const unsigned char*>(p);
+            for (std::size_t b = 0; b < 48; ++b)
+                if (c[b] != static_cast<unsigned char>(tag))
+                    std::abort();
+            fast_free(p);
+        }
+    });
+    t.join();
+}
+} // namespace
+
+TEST(ConcurrencyTest, RetiredCacheIsRecycledByTheNextThread) {
+    FastAllocTestCountCachePoolEvents(true);
+    const std::uint64_t pushes0 = FastAllocTestCachePoolPushes();
+    const std::uint64_t frees0 = FastAllocTestCachePoolFrees();
+    std::uintptr_t first = 0;
+    {
+        std::thread a([&first] {
+            void* p = fast_malloc(4096);
+            if (p)
+                std::memset(p, 0x31, 4096);
+            first = FastAllocTestCacheAddress();
+            fast_free(p);
+        });
+        a.join();
+    }
+    // Exactly one cache was retired: parked (pool had room) or released (full).
+    EXPECT_EQ(FastAllocTestCachePoolPushes() - pushes0 + FastAllocTestCachePoolFrees() - frees0,
+              1u);
+    EXPECT_LE(FastAllocTestCachePoolCount(), 32u);
+
+    std::uintptr_t second = 0;
+    {
+        std::thread b([&second] {
+            void* q = fast_malloc(4096);
+            if (q)
+                std::memset(q, 0x77, 4096);
+            second = FastAllocTestCacheAddress();
+            fast_free(q);
+        });
+        b.join();
+    }
+    // The next thread re-uses the retired cache object when one was parked.
+    if (FastAllocTestCachePoolPushes() - pushes0 > 0) {
+        EXPECT_EQ(second, first);
+    }
+    // Either way the recycled cache served its new owner from clean state:
+    // the next allocation on this thread is a distinct, writable block.
+    void* p = fast_malloc(4096);
+    ASSERT_NE(p, nullptr);
+    std::memset(p, 0x55, 4096);
+    fast_free(p);
+    FastAllocTestCountCachePoolEvents(false);
+}
+
+TEST(ConcurrencyTest, PoolLimitAt31_32_33RetiredCaches) {
+    // 'n' threads are alive together (each holds a cache) and then exit
+    // together: n caches retire at once, so the pool's occupancy is observed
+    // around its 32-slot limit. Sequential threads would not do: each one
+    // pops the cache the previous one retired and the pool never fills.
+    for (const std::size_t n : {std::size_t(31), std::size_t(32), std::size_t(33)}) {
+        SCOPED_TRACE("retired caches: " + std::to_string(n));
+        FastAllocTestCountCachePoolEvents(true);
+        const std::uint64_t pushes0 = FastAllocTestCachePoolPushes();
+        const std::uint64_t frees0 = FastAllocTestCachePoolFrees();
+        const std::size_t count0 = FastAllocTestCachePoolCount();
+        std::atomic<std::size_t> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        workers.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            workers.emplace_back([&ready, &go] {
+                void* p = fast_malloc(4096);
+                if (p)
+                    std::memset(p, 0x13, 4096);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                if (p)
+                    fast_free(p);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < n)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (std::thread& t : workers)
+            t.join();
+
+        // Every retiring cache is accounted exactly once. Thread creation
+        // pops from the pool (up to count0 caches re-used), so the room at
+        // exit is 32 minus what remained; parked up to it, the rest released.
+        const std::size_t remaining = count0 > n ? count0 - n : 0;
+        const std::size_t parked = n < (32 - remaining) ? n : (32 - remaining);
+        EXPECT_EQ(FastAllocTestCachePoolPushes() - pushes0, static_cast<std::uint64_t>(parked));
+        EXPECT_EQ(FastAllocTestCachePoolFrees() - frees0, static_cast<std::uint64_t>(n - parked));
+        EXPECT_EQ(FastAllocTestCachePoolCount(), remaining + parked);
+        EXPECT_LE(FastAllocTestCachePoolCount(), 32u);
+        FastAllocTestCountCachePoolEvents(false);
+    }
+}
+
+TEST(ConcurrencyTest, BurstyThreadExitsKeepEveryLiveBlockValid) {
+    // 33 workers exit in sequence while this thread holds tagged blocks of
+    // the same class: the retired caches' contents rejoin the slabs through
+    // the deferred hand-off, never into this thread's bins.
+    std::vector<void*> live;
+    live.reserve(64);
+    for (std::size_t i = 0; i < 64; ++i) {
+        void* p = fast_malloc(48);
+        ASSERT_NE(p, nullptr);
+        std::memset(p, 0xA5, 48);
+        live.push_back(p);
+    }
+    for (std::size_t i = 0; i < 33; ++i)
+        RunShortLivedWorker(8, 0x5C);
+    for (void* p : live) {
+        const unsigned char* c = static_cast<const unsigned char*>(p);
+        for (std::size_t b = 0; b < 48; ++b)
+            ASSERT_EQ(c[b], 0xA5);
+    }
+    // New allocations after the burst are distinct from every live block and
+    // fully writable: no retired cache left a stale hand-out behind.
+    std::vector<void*> more;
+    more.reserve(33 * 8);
+    for (std::size_t i = 0; i < 33 * 8; ++i) {
+        void* p = fast_malloc(48);
+        ASSERT_NE(p, nullptr);
+        for (void* q : live)
+            ASSERT_NE(p, q);
+        std::memset(p, 0x1E, 48);
+        more.push_back(p);
+    }
+    for (void* p : more) {
+        const unsigned char* c = static_cast<const unsigned char*>(p);
+        for (std::size_t b = 0; b < 48; ++b)
+            ASSERT_EQ(c[b], 0x1E);
+    }
+    for (void* p : more)
+        fast_free(p);
+    for (void* p : live)
+        fast_free(p);
+}
+
+TEST(ConcurrencyTest, LiveThreadKeepsItsCacheWhileOthersRetire) {
+    // This thread's cache stays its own while a burst of threads retires and
+    // recycles: the address is unchanged and its blocks keep their tags.
+    const std::uintptr_t mine = FastAllocTestCacheAddress();
+    std::vector<void*> held;
+    held.reserve(16);
+    for (std::size_t i = 0; i < 16; ++i) {
+        void* p = fast_malloc(64);
+        ASSERT_NE(p, nullptr);
+        std::memset(p, 0x3C, 64);
+        held.push_back(p);
+    }
+    for (std::size_t i = 0; i < 20; ++i)
+        RunShortLivedWorker(8, 0x6D);
+    EXPECT_EQ(FastAllocTestCacheAddress(), mine);
+    for (void* p : held) {
+        const unsigned char* c = static_cast<const unsigned char*>(p);
+        for (std::size_t b = 0; b < 64; ++b)
+            ASSERT_EQ(c[b], 0x3C);
+    }
+    for (void* p : held)
+        fast_free(p);
+}

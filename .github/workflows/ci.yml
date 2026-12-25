@@ -364,20 +364,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [ address-undefined, thread ]
+        sanitizer: [ address-undefined, thread, memory ]
     steps:
       - uses: actions/checkout@v4
 
       - name: Configure
         run: |
           SAN=""
+          CC=gcc CXX=g++
           case "${{ matrix.sanitizer }}" in
             address-undefined) SAN="address,undefined" ;;
             thread)            SAN="thread" ;;
+            memory)            SAN="memory"; CC=clang CXX=clang++ ;;
           esac
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          # MSan needs every access instrumented: clang with
+          # -fsanitize=memory. The library sources are compiled into the
+          # fuzz/tools targets as well, so those harnesses are instrumented
+          # with it (the byte-program replay is the primary MSan surface:
+          # minimal STL, full allocator coverage per op).
+          CC=$CC CXX=$CXX cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                 -DFASTALLOC_BUILD_TESTS=ON \
                 -DFASTALLOC_SANITIZE="$SAN"
+          if [ "${{ matrix.sanitizer }}" = "memory" ]; then
+            # Tools are OFF for MSan: they compile the sources again but the
+            # dashboard/soak plumbing is not the surface under test here.
+            cmake -S . -B build -DFASTALLOC_BUILD_TOOLS=OFF
+          fi
 
       - name: Build
         run: cmake --build build -j
@@ -391,6 +403,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
           UBSAN_OPTIONS: halt_on_error=1
+          MSAN_OPTIONS: halt_on_error=1:exit_code=86
 
       - name: Surface failure details (annotations)
         # Same contract as the build-test job: failing tests / build errors
@@ -551,7 +564,10 @@ jobs:
         run: cmake --build build -j --target fast_alloc_fuzz_standalone
 
       - name: Smoke campaign via ctest (20 s, seed pinned)
-        run: ctest --test-dir build --output-on-failure -R fast_alloc_fuzz_smoke
+        run: ctest --test-dir build --output-on-failure -R "fast_alloc_fuzz_smoke|fast_alloc_fuzz_tests"
+
+      - name: Fuzz-core property tests (input lifetimes, bounded drain, markers)
+        run: ctest --test-dir build --output-on-failure -R fast_alloc_fuzz_tests
 
       - name: Standalone campaign — release semantics (120 s)
         run: |
@@ -575,22 +591,26 @@ jobs:
           ./build-dbg/fast_alloc_fuzz_standalone 120 31338 2>&1 | tee fuzz-standalone-debug.log
           grep -q "FUZZ-CLEAN" fuzz-standalone-debug.log
 
-      - name: libFuzzer campaign (clang, fuzzer+address+undefined, 300 s)
+      - name: libFuzzer campaign (clang, the CMake target + the committed corpus, 300 s)
         run: |
           # pipefail: a raw abort()/SIGSEGV in the fuzzer must fail the step
           # even though 'tee' is the last command in the pipeline and exits 0.
           set -o pipefail
-          # The library sources are compiled INTO the harness so ASan/UBSan
-          # instrument the allocator itself.
-          LIBS="src/fast_alloc.cpp src/slab.cpp src/global_heap.cpp src/tls_cache.cpp src/os_memory.cpp src/debug_aid.cpp"
-          mkdir -p fuzz-artifacts corpus
-          clang++ -g -O1 -std=gnu++17 -fsanitize=fuzzer,address,undefined \
-            -fno-omit-frame-pointer -Iinclude -Isrc -pthread \
-            fuzz/fuzz_ops_libfuzzer.cpp $LIBS -o fuzz_ops_libfuzzer
+          # FASTALLOC_BUILD_FUZZ=libfuzzer builds fast_alloc_fuzz_libfuzzer
+          # from fuzz/fuzz_ops_libfuzzer.cpp (ADR-014): the library sources
+          # are compiled INTO the harness so ASan/UBSan instrument the
+          # allocator itself. The corpus seeds are committed (fuzz/corpus/).
+          cmake -S . -B build-libfuzzer -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=OFF \
+            -DFASTALLOC_BUILD_FUZZ=libfuzzer \
+            -DFASTALLOC_SANITIZE=address,undefined
+          cmake --build build-libfuzzer -j --target fast_alloc_fuzz_libfuzzer
+          mkdir -p fuzz-artifacts
           ASAN_OPTIONS=abort_on_error=1:detect_leaks=1:allocator_may_return_null=1 \
           UBSAN_OPTIONS=halt_on_error=1 \
-          ./fuzz_ops_libfuzzer -max_total_time=300 -rss_limit_mb=4096 \
-            -print_final_stats=1 -artifact_prefix=fuzz-artifacts/ corpus/ \
+          ./build-libfuzzer/fast_alloc_fuzz_libfuzzer -max_total_time=300 \
+            -rss_limit_mb=4096 -print_final_stats=1 \
+            -artifact_prefix=fuzz-artifacts/ fuzz/corpus/ \
             2>&1 | tee fuzz-libfuzzer-campaign.log
           # A crash/leak exits non-zero (fails this step). Belt-and-braces:
           # no sanitizer or libFuzzer crash lines may be present in the log
@@ -725,7 +745,7 @@ jobs:
         run: |
           cmake --build build --config Release -j --target \
             fast_alloc_bench fast_alloc_bench_extended \
-            fast_alloc_bench_memory fast_alloc_bench_audit bench_suite
+            fast_alloc_bench_memory fast_alloc_bench_audit bench_suite bench_experiments
 
       - name: Locate binaries
         shell: bash
@@ -886,6 +906,18 @@ jobs:
             done
           done
 
+      # --- bench_suite measurement-tool self-test: the realloc-grow negative
+      #     control (corrupted payload must be detected) and the cross-thread
+      #     interval gate (no counted operation outside [t0,t1]; a late t0
+      #     must be flagged) must BOTH pass before any timing from this
+      #     driver is trusted. rc=42 (self-test verdict) fails the run. ---
+      - name: bench_suite measurement-tool self-test
+        shell: bash
+        run: |
+          set -o pipefail
+          "$BIN/bench_suite$EXT" --self-test 2>&1 | tee selftest_bench_suite.txt
+          grep -q "SELF-TEST-OK" selftest_bench_suite.txt
+
       # --- bench_suite: every workload, both allocator paths (std AND fast),
       #     every thread count (1/2/4). Checksums are verified on every free;
       #     rc=42 fails the run. ---
@@ -1014,6 +1046,18 @@ jobs:
           fi
           echo "all benchmarks passed, no corruption indicators in captured output"
 
+      # --- architecture-experiment benchmark (ADR-001..007), default build: the
+      #     scenarios exercise the default paths; exit 0 AND the marker are both
+      #     required (RequireCleanExit semantics, checked inline). ---
+      - name: Architecture-experiment benchmark smoke (default build)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          "$BIN/bench_experiments$EXT" --smoke 2>&1 | tee crashlogs/bench_experiments_smoke.txt
+          grep -q '^EXPERIMENTS-OK$' crashlogs/bench_experiments_smoke.txt
+          echo "bench_experiments smoke passed (default build)"
+
       - name: Upload crash diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -1024,6 +1068,338 @@ jobs:
             FAILURES.txt
             FLAKES.txt
           if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Architecture experiments (ADR-001..007; src/experiments.h).
+  #
+  # Each matrix row builds the library with exactly ONE experiment enabled
+  # and runs the complete test suite under it: the experiment's own cases
+  # (fast_alloc_experiment_tests) plus every existing contract in the regular
+  # suite. The default build-test job keeps all experiments off, so the
+  # baseline is verified separately. The Release rows also run the experiment
+  # benchmark (quick scale, JSON) for the comparison report; the sanitizer
+  # rows (TSan on the two concurrency experiments, ASan+UBSan on the others)
+  # skip the benchmark.
+  #
+  # Reproduce any row locally (see README "Architecture experiments"):
+  #   cmake -S . -B build/exp -DFASTALLOC_EXPERIMENT_R01=ON -DFASTALLOC_BUILD_TESTS=ON
+  #   cmake --build build/exp -j --target fast_alloc_test_binaries bench_experiments
+  #   ctest --test-dir build/exp --output-on-failure
+  #   ./build/exp/bench_experiments --quick --json benchmarks/results/experiments_r01.jsonl
+  # ---------------------------------------------------------------------------
+  experiments:
+    name: experiments-${{ matrix.config }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: r01-release
+            option: -DFASTALLOC_EXPERIMENT_R01=ON
+            sanitizer: ""
+            key: r01
+            bench: true
+          - config: r01-tsan
+            option: -DFASTALLOC_EXPERIMENT_R01=ON
+            sanitizer: thread
+            key: r01
+            bench: false
+          - config: r02-release
+            option: -DFASTALLOC_EXPERIMENT_R02=ON
+            sanitizer: ""
+            key: r02
+            bench: true
+          - config: r02-tsan
+            option: -DFASTALLOC_EXPERIMENT_R02=ON
+            sanitizer: thread
+            key: r02
+            bench: false
+          - config: r05-release
+            option: -DFASTALLOC_EXPERIMENT_R05=ON
+            sanitizer: ""
+            key: r05
+            bench: true
+          - config: r05-asan
+            option: -DFASTALLOC_EXPERIMENT_R05=ON
+            sanitizer: address,undefined
+            key: r05
+            bench: false
+          - config: r10-release
+            option: -DFASTALLOC_EXPERIMENT_R10=ON
+            sanitizer: ""
+            key: r10
+            bench: true
+          - config: r10-asan
+            option: -DFASTALLOC_EXPERIMENT_R10=ON
+            sanitizer: address,undefined
+            key: r10
+            bench: false
+          - config: r12-release
+            option: -DFASTALLOC_QUARANTINE=ON
+            sanitizer: ""
+            key: r12
+            bench: true
+          - config: r12-asan
+            option: -DFASTALLOC_QUARANTINE=ON
+            sanitizer: address,undefined
+            key: r12
+            bench: false
+          # Every experiment in one tree: the combinations are exercised
+          # (R10's span counts with R02's transfer caches, R05's sweeps
+          # during R10's measurements, the quarantine with the pending path).
+          - config: all-release
+            option: -DFASTALLOC_EXPERIMENT_R01=ON -DFASTALLOC_EXPERIMENT_R02=ON -DFASTALLOC_EXPERIMENT_R05=ON -DFASTALLOC_EXPERIMENT_R10=ON -DFASTALLOC_QUARANTINE=ON
+            sanitizer: ""
+            key: all
+            bench: false
+          # Second-wave experiments (section 9, second half):
+          # R01B groups the flush/drain lists by destination slab,
+          # R03 shards the page bins by span address,
+          # R02B selects the arena from the current CPU (platform-gated).
+          - config: r01b-release
+            option: -DFASTALLOC_EXPERIMENT_R01B=ON
+            sanitizer: ""
+            key: r01b
+            bench: true
+          - config: r03-release
+            option: -DFASTALLOC_EXPERIMENT_R03=ON
+            sanitizer: ""
+            key: r03
+            bench: true
+          # R03 changes which locks guard the page bins: TSan watches the
+          # shard selection and the cross-shard hint updates.
+          - config: r03-tsan
+            option: -DFASTALLOC_EXPERIMENT_R03=ON
+            sanitizer: thread
+            key: r03
+            bench: false
+          - config: r02b-release
+            option: -DFASTALLOC_EXPERIMENT_R02B=ON
+            sanitizer: ""
+            key: r02b
+            bench: true
+          - config: r01b-r03-r02b-release
+            option: -DFASTALLOC_EXPERIMENT_R01B=ON -DFASTALLOC_EXPERIMENT_R03=ON -DFASTALLOC_EXPERIMENT_R02B=ON
+            sanitizer: ""
+            key: all
+            bench: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (experiment + optional sanitizer)
+        shell: bash
+        run: |
+          BUILD_TYPE=Release
+          BENCHMARKS=ON
+          if [ -n "${{ matrix.sanitizer }}" ]; then BUILD_TYPE=RelWithDebInfo; BENCHMARKS=OFF; fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+            -DFASTALLOC_SANITIZE="${{ matrix.sanitizer }}" \
+            -DFASTALLOC_BUILD_TESTS=ON -DFASTALLOC_BUILD_BENCHMARKS=$BENCHMARKS \
+            -DFASTALLOC_BUILD_FUZZ=ON ${{ matrix.option }}
+
+      # `all`: ctest runs every registered entry (gtest suites, audit suite,
+      # probes, fuzz smoke and property tests, and on Release rows the
+      # bench_experiments smoke gate), so every ctest-invoked binary must exist.
+      - name: Build (every ctest binary + the experiment benchmark)
+        run: cmake --build build --config Release -j
+
+      - name: Test (the complete suite under the experiment)
+        run: ctest --test-dir build --build-config Release --output-on-failure
+
+      - name: Experiment benchmark (quick scale, JSON)
+        if: matrix.bench
+        shell: bash
+        run: |
+          mkdir -p experiments-results
+          ./build/bench_experiments --quick --json experiments-results/${{ matrix.key }}.jsonl
+          test -s experiments-results/${{ matrix.key }}.jsonl
+          head -3 experiments-results/${{ matrix.key }}.jsonl
+
+      # The baseline column of the comparison report, built once (default
+      # configuration, no experiment) in the first Release row.
+      - name: Baseline benchmark (default build, quick scale, JSON)
+        if: matrix.config == 'r01-release'
+        shell: bash
+        run: |
+          cmake -S . -B build-baseline -DCMAKE_BUILD_TYPE=Release \
+            -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=ON
+          cmake --build build-baseline -j --target bench_experiments
+          mkdir -p experiments-results
+          ./build-baseline/bench_experiments --quick --json experiments-results/baseline.jsonl
+
+      - name: Upload experiment benchmark JSON
+        if: matrix.bench
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiments-json-${{ matrix.key }}
+          path: experiments-results/
+          if-no-files-found: error
+
+  # Assembles the per-configuration JSON of the Release rows into one Markdown
+  # comparison (baseline vs each experiment) and publishes it as an artifact.
+  experiments-report:
+    name: experiments-report
+    needs: experiments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: experiments-json-*
+          path: experiments-results
+          merge-multiple: true
+      - name: Compare (baseline vs each experiment)
+        run: |
+          ls experiments-results
+          python3 benchmarks/experiments/run_experiments.py --from-json \
+            baseline=experiments-results/baseline.jsonl \
+            r01=experiments-results/r01.jsonl r02=experiments-results/r02.jsonl \
+            r05=experiments-results/r05.jsonl r10=experiments-results/r10.jsonl \
+            r12=experiments-results/r12.jsonl \
+            r01b=experiments-results/r01b.jsonl r03=experiments-results/r03.jsonl \
+            r02b=experiments-results/r02b.jsonl \
+            --report experiments-results/experiments_report.md
+          cat experiments-results/experiments_report.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experiments-report
+          path: experiments-results/
+
+  # ---------------------------------------------------------------------------
+  # R08 race models (section 10): the five deterministic interleaving models
+  # of the allocator's concurrency protocols on the vendored relacy_lite
+  # harness (models/README.md). ctest runs them (500 interleavings each);
+  # the negative control (broken_publication) passes only when its
+  # deliberate bug IS caught.
+  # ---------------------------------------------------------------------------
+  race-models:
+    name: race-models
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=OFF
+          -DFASTALLOC_BUILD_FUZZ=OFF -DFASTALLOC_BUILD_TOOLS=OFF
+          -DFASTALLOC_BUILD_MODELS=ON
+      - name: Build the model suite
+        run: cmake --build build -j
+      - name: Every model, 5000 interleavings (the ctest default is 500)
+        run: |
+          set -e
+          for m in pending_publication partial_drain steal tls_retirement; do
+            ./build/fast_alloc_race_models --model $m --seeds 5000
+          done
+          # The negative control: exit 0 ONLY when the bug was caught.
+          ./build/fast_alloc_race_models --model broken_publication --seeds 5000
+
+  # ---------------------------------------------------------------------------
+  # Mutation-testing campaign (section 10): twelve mutants, each a single
+  # textual change at a reviewed decision point, each with a killing test.
+  # The gate is the kill score (a survivor = a coverage gap to fix before
+  # it is worth an argument). One configure + 12 incremental builds: ~2-4
+  # minutes on a shared runner.
+  # ---------------------------------------------------------------------------
+  mutation-testing:
+    name: mutation-testing
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the campaign (12 mutants, 100 percent kill-score gate)
+        run: |
+          python3 scripts/mutation/run_mutation.py --report mutation_report.md
+      - name: Upload the campaign report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report
+          path: mutation_report.md
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Section-15 tools + the section-12 workload families: every tool smoke
+  # (replay debugger + checkpoints/recovery, live view, layout, soak
+  # smoke, AOSP parser self-test, dashboard render) plus the workload
+  # benchmark at quick scale with its JSON artifact.
+  # ---------------------------------------------------------------------------
+  tools-suite:
+    name: tools-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=ON
+          -DFASTALLOC_BUILD_FUZZ=OFF -DFASTALLOC_BUILD_MODELS=OFF
+          -DFASTALLOC_BUILD_TOOLS=ON
+      - name: Build tools + workloads
+        run: cmake --build build -j
+      - name: Tool smokes (replay/checkpoint/recovery, live view, layout, soak, AOSP, dashboard)
+        run: ctest --test-dir build -R "tool_" --output-on-failure
+      - name: Workload families at quick scale (burst, fragmentation, pc-matrix)
+        run: |
+          ./build/bench_workloads --quick --json workloads.jsonl
+          test -s workloads.jsonl && head -5 workloads.jsonl
+          grep -q "WORKLOADS-OK" <(./build/bench_workloads --smoke)
+      - name: AOSP ingestion end-to-end (sample trace -> byte program -> oracle)
+        run: |
+          python3 tools/aosp/parse_aosp_trace.py --trace tools/aosp/sample_trace.txt \
+            --byte-program /tmp/sample.fpp
+          ./build/fast_alloc_replay_debugger --program /tmp/sample.fpp --run
+      - name: Offline dashboard from the tool fixtures
+        run: |
+          ./build/fast_alloc_live_view --duration-ms 500 --interval-ms 100 \
+            --threads 2 --json live.jsonl
+          ./build/fast_alloc_layout_viz --json layout.jsonl --svg layout.svg
+          python3 tools/dashboard.py --live live.jsonl --layout layout.jsonl \
+            --checkpoint /tmp/fa_cp_smoke.json --out dashboard.html
+          python3 tools/capacity_plan.py --live live.jsonl --limit-mb 1024 \
+            --report capacity_plan.md
+          grep -q "<svg" dashboard.html
+      - name: Upload tool artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-suite-artifacts
+          path: |
+            workloads.jsonl
+            live.jsonl
+            layout.jsonl
+            layout.svg
+            dashboard.html
+            capacity_plan.md
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Soak campaign (section 6): long-run stability. CI runs the 20M-op scale
+  # (default + all-on, ~30 s each); the 200M-op campaign command is in
+  # tools/soak_campaign.py and docs/soak_report.md documents both.
+  # ---------------------------------------------------------------------------
+  soak:
+    name: soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Soak (20M ops per configuration, default + all-on)
+        run: |
+          python3 tools/soak_campaign.py --ops 20000000 --configs default,all-on \
+            --report soak_report.md
+      - name: Upload the stability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-report
+          path: |
+            soak_report.md
+            benchmarks/results/soak_*.jsonl
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Cross-allocator matrix (glibc + jemalloc + mimalloc + FastAlloc): the same

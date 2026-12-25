@@ -102,6 +102,31 @@ TEST(AuditFunctional, SizeRegimes) {
 
 // ---- repeated allocate/free (same pointer reuse) ------------------------
 TEST(AuditFunctional, RepeatedAllocFreeSamePointer) {
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: a freed block waits behind at least
+    // 256 newer frees, so LIFO identity is replaced by DELAYED reuse: the
+    // first block cannot return before the ring has turned over, and must
+    // return once it has.
+    void* first = nullptr;
+    int first_return = -1;
+    for (int i = 0; i < 10000; ++i) {
+        void* p = fast_malloc(128);
+        ASSERT_NE(p, nullptr);
+        if (i == 0) {
+            first = p;
+        } else {
+            if (p == first && first_return < 0) {
+                first_return = i;
+            }
+            if (i < 256) {
+                EXPECT_NE(p, first) << "reused before leaving the quarantine, i=" << i;
+            }
+        }
+        Fill(p, 128, i);
+        fast_free(p);
+    }
+    EXPECT_GE(first_return, 256) << "'first' never came back out of the quarantine";
+#else
     void* first = nullptr;
     for (int i = 0; i < 10000; ++i) {
         void* p = fast_malloc(128);
@@ -114,6 +139,7 @@ TEST(AuditFunctional, RepeatedAllocFreeSamePointer) {
         Fill(p, 128, i);
         fast_free(p);
     }
+#endif
 }
 
 // ---- allocate without free (leak-only, no crash; stats live grows) -------

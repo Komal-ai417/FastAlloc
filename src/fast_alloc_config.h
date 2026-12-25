@@ -116,6 +116,62 @@ inline const char* fast_getenv(const char* name) {
 #define FASTALLOC_THREAD_SANITIZER 0
 #endif
 
+// ============================================================================
+// Architecture experiments (see src/experiments.h and docs/adr/).
+//
+// Each macro is defined by its CMake option (-DFASTALLOC_EXPERIMENT_R01=ON ...)
+// and 0 otherwise. Everything the experiments add to the library is inside
+// #if blocks on these macros, so a default build is the reviewed design
+// byte for byte.
+// ============================================================================
+#if defined(FASTALLOC_EXPERIMENT_R01)
+#define FASTALLOC_EXPERIMENT_R01_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R01_ENABLED 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R02)
+#define FASTALLOC_EXPERIMENT_R02_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R02_ENABLED 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R05)
+#define FASTALLOC_EXPERIMENT_R05_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R05_ENABLED 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R10)
+#define FASTALLOC_EXPERIMENT_R10_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R10_ENABLED 0
+#endif
+#if defined(FASTALLOC_QUARANTINE)
+#define FASTALLOC_QUARANTINE_ENABLED 1
+#else
+#define FASTALLOC_QUARANTINE_ENABLED 0
+#endif
+// The quarantine is a Release(stamp)-build feature: the debug registry
+// already detects double frees exactly, so it is compiled out there.
+#if FASTALLOC_QUARANTINE_ENABLED && !FASTALLOC_DEBUG_ENABLED
+#define FASTALLOC_QUARANTINE_ACTIVE 1
+#else
+#define FASTALLOC_QUARANTINE_ACTIVE 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R01B)
+#define FASTALLOC_EXPERIMENT_R01B_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R01B_ENABLED 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R03)
+#define FASTALLOC_EXPERIMENT_R03_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R03_ENABLED 0
+#endif
+#if defined(FASTALLOC_EXPERIMENT_R02B)
+#define FASTALLOC_EXPERIMENT_R02B_ENABLED 1
+#else
+#define FASTALLOC_EXPERIMENT_R02B_ENABLED 0
+#endif
+
 namespace FastAlloc {
 
 // Configuration constants for the allocator

@@ -10,7 +10,7 @@
 
 <br>
 
-**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 131 cases in Release and 152 under `FASTALLOC_DEBUG` (plus 18 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, a randomized **differential fuzz campaign against the C library allocator**, a **cycle-level RDTSC latency harness**, and a one-command cross-allocator benchmark verdict tool. See [AUDIT_REPORT.md](AUDIT_REPORT.md) for the full audit of the engine.
+**FastAlloc** is a custom-built, ultra-low-latency memory allocator designed as a drop-in replacement for standard `malloc` and `free`. By combining platform-native Thread-Local Storage (TLS) caching with targeted lock-free structures and bounded OS-memory caching, FastAlloc reduces allocator overhead under heavy multi-threaded contention. It ships with a full memory-safety instrumentation mode, a Google Test suite of 178 cases in Release (252 including the audit suite) and 199 under `FASTALLOC_DEBUG` (plus 18 `new`/`delete`-override cases behind `FASTALLOC_OVERRIDE_NEW`), sanitizer-clean (ASan/UBSan/TSan/LSan) verification in CI, a randomized **differential fuzz campaign against the C library allocator**, a **cycle-level RDTSC latency harness**, and a one-command cross-allocator benchmark verdict tool. See [docs/qa_report.md](docs/qa_report.md) for the QA audit and [docs/fastalloc_review.md](docs/fastalloc_review.md) for the current review ledger.
 
 ---
 
@@ -220,6 +220,188 @@ see [docs/performance_report.md](docs/performance_report.md) for the full
 win/loss matrices, latency/memory/thread-lifecycle sections, and
 root causes.
 
+### Architecture experiments (R01–R12, opt-in)
+
+Section 9 of the audit brief asks for the allocator's design questions to be
+answered by prototype, one change at a time, with an architecture decision
+record (ADR) per experiment. Each experiment is a CMake option, compiled out
+entirely unless enabled, so the default library stays the reviewed design:
+
+| Option | Experiment | Runtime knobs | ADR |
+| :-- | :-- | :-- | :-- |
+| `FASTALLOC_EXPERIMENT_R01` | Cross-thread returns published in batches under a per-queue byte budget; a queue past its budget is drained by the publisher | `FASTALLOC_R01_BATCH` (1–64, default 32), `FASTALLOC_R01_PENDING_KB` (1–65536, default 64) | [ADR-001](docs/adr/ADR-001-pending-queue-byte-cap.md) |
+| `FASTALLOC_EXPERIMENT_R02` | Bounded transfer cache per (arena, class) for hot classes (≤ 256 B) + refill targets that halve when the arena had idle capacity | none | [ADR-006](docs/adr/ADR-006-transfer-cache.md) |
+| `FASTALLOC_EXPERIMENT_R05` | Time-based decay of the span cache behind an injectable clock: a sweep releases the oldest `cached × elapsed / interval` spans of each bin | `FASTALLOC_R05_DECAY_MS` (1–3600000, default 10000) | [ADR-003](docs/adr/ADR-003-span-cache-decay-clock.md) |
+| `FASTALLOC_EXPERIMENT_R10` | Adjacent pooled spans of one pool chunk are released in one OS call; dry-run hook counts merges without releasing | `FASTALLOC_R10_MERGE` (0/1, default 1) | [ADR-004](docs/adr/ADR-004-decommit-coalescing.md) |
+| `FASTALLOC_QUARANTINE` | Diagnostic build: freed small blocks wait in a bounded per-thread FIFO, poisoned, before they rejoin a free list (double free during the wait is rejected; a write during the wait is reported at eviction) | `FASTALLOC_QUARANTINE_SLOTS` (0–256, default 256), `FASTALLOC_QUARANTINE_KB` (1–4096, default 64) | [ADR-002](docs/adr/ADR-002-delayed-reuse-quarantine.md) |
+| `FASTALLOC_EXPERIMENT_R01B` | Flush/drain lists bucketed by destination slab: one `IsFull`/`IsEmpty` per group, blocks linked back-to-back; a full table falls back to the classic walk | `FASTALLOC_R01B_BUCKETS` (2–16, default 8) | [ADR-008](docs/adr/ADR-008-slab-grouped-flush.md) |
+| `FASTALLOC_EXPERIMENT_R03` | Page-local sharding of the global page bins: a span parks in the shard of its own first page | `FASTALLOC_R03_SHARDS` (1–8, default 4) | [ADR-009](docs/adr/ADR-009-page-bin-sharding.md) |
+| `FASTALLOC_EXPERIMENT_R02B` | Per-CPU arena selection (platform-gated: `sched_getcpu` on Linux/glibc, round-robin everywhere else) | none | [ADR-010](docs/adr/ADR-010-per-cpu-arenas.md) |
+
+Physical compaction (section 9's last item) is a recorded research
+alternative, not a prototype: moving live blocks under raw pointers is a
+correctness cliff - the reasoning and the revisit conditions are in
+[ADR-011](docs/adr/ADR-011-physical-compaction-research.md).
+
+Every experiment keeps the default behaviour selectable: an environment
+variable (or a test hook) returns the default policy, and `FASTALLOC_QUARANTINE`
+is inactive in a `FASTALLOC_DEBUG` build, where the registry already detects
+double frees exactly. R04 (thread-exit recycling at the 32-cache limit, 31/32/33
+retired caches) is exercised by `ConcurrencyTest.*RetiredCache*` in the regular
+suite; R09 (sizes around class, page, 2-MiB span and 4-MiB chunk boundaries) is
+the `boundary_sweep` scenario of the experiment benchmark.
+
+**Build, test and benchmark one experiment locally** (any of the options above):
+
+```bash
+cmake -S . -B build/exp-r01 -DCMAKE_BUILD_TYPE=Release \
+  -DFASTALLOC_EXPERIMENT_R01=ON -DFASTALLOC_BUILD_TESTS=ON -DFASTALLOC_BUILD_FUZZ=ON
+cmake --build build/exp-r01 -j
+ctest --test-dir build/exp-r01 --output-on-failure        # full suite + fast_alloc_experiment_tests
+./build/exp-r01/fast_alloc_experiment_tests --gtest_filter='R01Test.*'   # the experiment's own cases
+./build/exp-r01/fast_alloc_tests --gtest_filter='ConcurrencyTest.*'       # existing contracts under it
+
+# Sanitizer variants of the same configuration:
+cmake -S . -B build/exp-r01-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFASTALLOC_SANITIZE=thread \
+  -DFASTALLOC_EXPERIMENT_R01=ON -DFASTALLOC_BUILD_TESTS=ON
+cmake --build build/exp-r01-tsan -j && ctest --test-dir build/exp-r01-tsan --output-on-failure
+```
+
+**Compare every configuration on the same scenarios** (one process per
+configuration, identical operation counts, in-process payload verification;
+`--scale smoke` is the CI gate, `quick` the default, `full` the long run):
+
+```bash
+python3 benchmarks/experiments/run_experiments.py                 # builds baseline + all 5, runs, writes
+python3 benchmarks/experiments/run_experiments.py --no-build      # reuse binaries under the build root
+python3 benchmarks/experiments/run_experiments.py --scale smoke   # tiny; still exits non-zero on any failure
+# outputs: benchmarks/results/experiments_<config>_<scale>.jsonl, experiments_<scale>.jsonl,
+#          benchmarks/results/experiments_report.md (the side-by-side table)
+FASTALLOC_BENCH_REPS=5 python3 benchmarks/experiments/run_experiments.py --scale full   # medians of 5
+```
+
+The experiment benchmark alone: `./build/bench_experiments --smoke` (prints
+`EXPERIMENTS-OK` on success, exits 2 on any corrupted payload), `--quick`,
+`--full`, `--json FILE`, `--only cross_thread` to run one scenario.
+
+**CI**: the `experiments` job runs a matrix of ten rows on every push and pull
+request - each experiment in Release (complete suite + experiment tests + the
+quick benchmark JSON) and under a sanitizer (TSan for R01/R02, ASan+UBSan for
+R05/R10/R12); the `experiments-report` job assembles the JSON into the
+comparison table (`experiments_report.md`) and publishes it as an artifact.
+The default `build-test` and `benchmarks` jobs keep the experiments off and
+also run the experiment benchmark's smoke gate on the default build. The
+second-wave rows (`r01b-release`, `r03-release`, `r03-tsan`, `r02b-release`,
+`r01b-r03-r02b-release`) extend the matrix; the report includes their columns.
+
+### Workload families (section 12)
+
+`bench_workloads` (built in every configuration, ctest smoke
+`bench_workloads_smoke`) adds the three missing families - burst/overload
+(`burst_ramp`, with the burst phase's p99 allocation latency), fragmentation
+(`fragmentation`, with the resident/live ratio) and the producer/consumer
+matrix (`pc_matrix`, ten cells) - with the same self-contained interface:
+
+```bash
+./build/bench_workloads --smoke | --quick | --full      # WORKLOADS-OK on success
+./build/bench_workloads --quick --json workloads.jsonl  # JSONL for comparisons
+./build/bench_workloads --only pc_matrix                # one family
+```
+
+### Race models (section 10, R08)
+
+The allocator's concurrency protocols as deterministic interleaving models
+on the vendored `relacy_lite` harness - including one deliberately broken
+model that the harness must catch (its negative control):
+
+```bash
+ctest --test-dir build -R race_model --output-on-failure   # all five, 500 interleavings
+./build/fast_alloc_race_models --model pending_publication --seeds 5000
+./build/fast_alloc_race_models --model broken_publication --seeds 5000   # passes only if caught
+```
+
+See [models/README.md](models/README.md) for what each model checks.
+
+### Mutation-testing campaign (section 10)
+
+Twelve mutants at reviewed decision points, each with a killing test; the
+gate is the kill score (locally 12/12 = 100% after the campaign itself
+found and fixed three coverage gaps):
+
+```bash
+python3 scripts/mutation/run_mutation.py                  # the whole campaign (~75 s)
+python3 scripts/mutation/run_mutation.py --only M02       # one mutant
+python3 scripts/mutation/run_mutation.py --report docs/mutation_report.md
+```
+
+### Tools (section 15): replay debugger, live view, layout, dashboard
+
+All built by default (`-DFASTALLOC_BUILD_TOOLS=OFF` disables); every smoke
+runs through ctest (`-R tool_`):
+
+```bash
+# Replay debugger: step/break/info/layout over a byte program, checkpoints
+# and verified recovery (the checkpoint's logical state must be reproduced
+# exactly by replaying the prefix).
+./build/fast_alloc_replay_debugger --gen 2000 7 --run                  # batch, verify all
+./build/fast_alloc_replay_debugger --gen 2000 7                        # interactive
+./build/fast_alloc_replay_debugger --gen 2000 7 --checkpoint cp.json --at 900 --verify-recovery
+
+# Live allocator view: sampled RSS/live/cache series while a workload runs.
+./build/fast_alloc_live_view --duration-ms 2000 --interval-ms 100 --threads 4 --json live.jsonl
+
+# Memory-layout visualization: per-class TLS bins, per-page-size spans.
+./build/fast_alloc_layout_viz --json layout.jsonl --svg layout.svg
+
+# Offline HTML dashboard (self-contained, inline SVG).
+python3 tools/dashboard.py --live live.jsonl --layout layout.jsonl --out dashboard.html
+
+# Soak: the 200M-op stability campaign (CI runs the 20M scale).
+python3 tools/soak_campaign.py --report docs/soak_report.md             # 200M ops
+python3 tools/soak_campaign.py --ops 20000000 --configs default,all-on  # the CI scale
+```
+
+### Capacity planning (section 14)
+
+The RSS -> capacity model fits `RSS = overhead + slope * live` on a
+live-view/soak series and prints the capacity table with headroom:
+
+```bash
+python3 tools/capacity_plan.py --live live.jsonl --limit-mb 2048 --report docs/capacity_planning.md
+```
+
+The hot-path disassembly analysis (per-symbol instruction counts) is
+`scripts/asm_hot_paths.sh`; its measured table is
+[docs/assembly_analysis.md](docs/assembly_analysis.md).
+
+### AOSP trace ingestion (scaffolding)
+
+Ready for a capture from a device ([tools/aosp/README.md](tools/aosp/README.md)):
+parse + validate a malloc/free trace, convert it to a byte program and
+replay it through the oracle:
+
+```bash
+python3 tools/aosp/parse_aosp_trace.py --trace trace.txt
+python3 tools/aosp/parse_aosp_trace.py --trace trace.txt --byte-program trace.fpp
+python3 tools/aosp/parse_aosp_trace.py --trace trace.txt --oracle build/fast_alloc_replay_debugger --report oracle.md
+python3 tools/aosp/parse_aosp_trace.py --self-test      # the bundled sample, end to end
+```
+
+### Fuzzing with libFuzzer
+
+`FASTALLOC_BUILD_FUZZ=libfuzzer` (clang only) builds
+`fast_alloc_fuzz_libfuzzer` from the persistent-state harness; the corpus
+seeds are committed under `fuzz/corpus/`:
+
+```bash
+cmake -S . -B build-lf -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFASTALLOC_BUILD_FUZZ=libfuzzer
+cmake --build build-lf -j --target fast_alloc_fuzz_libfuzzer
+./build-lf/fast_alloc_fuzz_libfuzzer -max_total_time=300 -rss_limit_mb=4096 fuzz/corpus/
+```
+
+GCC users keep `standalone` (the legacy `ON` value): the same byte-program
+core, entropy-driven, no sanitizer dependency.
+
 ## Documentation
 
 For in-depth explanations of FastAlloc's internal mechanics, refer to the docs:
@@ -239,30 +421,43 @@ This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) 
 
 | Configuration | Tests | Status |
 | :--- | :--- | :--- |
-| Linux Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 131 | all pass, zero warnings |
-| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 152 (incl. death tests; 5 debug-only skips by design) | all pass |
-| Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 131 + 18 override cases | all pass |
-| Linux AddressSanitizer + UBSan | 131 | zero memory errors |
-| Linux ThreadSanitizer | 132 | **zero data races**; large realloc moves the span to a fresh mapping in these builds instead of growing it with `mremap`, see `docs/qa_report.md` §3 |
-| Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 131 | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
+| Linux Release (`-O3 -march=native`, `-Wall -Wextra -Werror`) | 25 ctest entries, 182 cases in `fast_alloc_tests` | all pass, zero warnings |
+| Linux Debug instrumentation (`FASTALLOC_DEBUG`) | 21 ctest entries (audit suite excluded by the documented Debug policy; death tests included, debug-only skips by design) | all pass |
+| Linux `new`/`delete` override (`FASTALLOC_OVERRIDE_NEW`) | 182 + 18 override cases | all pass |
+| Linux AddressSanitizer + UBSan | 22 ctest entries | zero memory errors |
+| Linux ThreadSanitizer | 22 ctest entries | **zero data races**; large realloc moves the span to a fresh mapping in these builds instead of growing it with `mremap`, see `docs/qa_report.md` §3 |
+| Linux LeakSanitizer (`-DFASTALLOC_SANITIZE=leak`) | 22 ctest entries | zero leaks (a local gate; CI's `leaks` job runs the benchmark matrix under LSan instead) |
 | Linux audit probes (`scripts/`, 16 ctest entries; filter with `ctest -R fast_alloc_probe`) | 16 | all pass (run by every POSIX ctest job: the Linux rows of build-test, sanitizers, Windows-VA emulation) |
 | Linux randomized differential vs libc (ctest `fast_alloc_fuzz_differential_smoke`) | 1 | all pass — `DIFF-CLEAN`; the dedicated `differential-fuzz` CI job adds seed sweeps + long campaigns |
-| Static analysis (clang-format 18.1.8 gate / clang-tidy 23.1.7 strict / cppcheck) | — | zero findings (see `.clang-format`, `.clang-tidy`, AUDIT_REPORT.md §4) |
+| Static analysis (clang-format 18.1.8 gate / clang-tidy 23.1.7 strict / cppcheck) | — | zero findings (see `.clang-format`, `.clang-tidy`, docs/qa_report.md §4) |
 | Valgrind memcheck (core suite + fuzz/differential/probe smoke matrix) | — | zero errors (CI `valgrind` job) |
-| Windows/MSVC Release and MSVC ASan | 131 expected | run by CI on every push (`windows-latest`); not run locally for the current tree, see `docs/qa_report.md` §4 |
-| Windows/MinGW UCRT64 Release | 131 | exercised by CI (`msys2-mingw` job) — closes the previously documented gap |
+| Windows/MSVC Release and MSVC ASan | 25 ctest entries expected | run by CI on every push (`windows-latest`); not run locally for the current tree, see `docs/qa_report.md` §4 |
+| Windows/MinGW UCRT64 Release | 25 ctest entries | exercised by CI (`msys2-mingw` job) — closes the previously documented gap |
 | Benchmark checksums (132 suite cells + 92 gbench configs) | — | zero failures |
+| Experiment benchmark (`bench_experiments`, 7 scenarios, in-process payload gate) | 1 ctest entry (`bench_experiments_smoke`, `EXPERIMENTS-OK`) | all pass in every configuration (default and each experiment) |
+| Linux experiment R01 (`-DFASTALLOC_EXPERIMENT_R01=ON`, Release) | 182 + 3 `R01Test` cases, 26 ctest entries | all pass; TSan 23/23 |
+| Linux experiment R02 (`-DFASTALLOC_EXPERIMENT_R02=ON`, Release) | 182 + 5 `R02Test`, 26 entries | all pass; TSan 23/23 |
+| Linux experiment R05 (`-DFASTALLOC_EXPERIMENT_R05=ON`, Release) | 182 + 8 `R05Test`, 26 entries | all pass; ASan+UBSan 23/23 |
+| Linux experiment R10 (`-DFASTALLOC_EXPERIMENT_R10=ON`, Release) | 182 + 5 `R10Test`, 26 entries | all pass; ASan+UBSan 23/23 |
+| Linux quarantine (`-DFASTALLOC_QUARANTINE=ON`, Release) | 182 + 9 `QuarantineTest`, 26 entries | all pass; ASan+UBSan 23/23 |
+| Experiments in Debug (`FASTALLOC_DEBUG` + R01 / quarantine) | — | all pass (quarantine inactive by design in Debug) |
+| All five experiments in one build | 182 + 30 experiment cases | all pass (interactions checked in one tree) |
 
 CI runs on every push (and nightly): ubuntu/windows × release/debug +
 clang builds, windows-msvc-asan (3x repeat), ASan+UBSan, TSan, LSan,
 the `new`/`delete` override job, Windows-VA emulation, the standalone +
 **randomized differential** fuzz campaigns, both benchmark jobs, the
+**experiments** matrix (each architecture experiment in Release with the
+complete suite and its own tests, plus TSan/ASan+UBSan rows; the quick
+benchmark JSON of the Release rows feeds the `experiments-report`
+comparison artifact), the
 **performance + microarchitecture** job (RDTSC percentiles, perf
 stat/record, FlameGraph, Cachegrind/Callgrind), the non-blocking
 **performance lab** (compiler/-O/LTO/PGO/-march A/B), **static analysis**
 (format/tidy/cppcheck), **CodeQL**, **valgrind** memcheck, **coverage**, and
 **MSYS2/MinGW** — see `docs/qa_report.md` §4 for the job table and
-[AUDIT_REPORT.md](AUDIT_REPORT.md) for what each leg added.
+[docs/fastalloc_review.md](docs/fastalloc_review.md) for the review
+evidence each leg produced.
 
 Reproduce locally:
 
@@ -276,6 +471,24 @@ cmake -B build-lsan -DFASTALLOC_SANITIZE=leak && cmake --build build-lsan && cte
 ctest --test-dir build -R fast_alloc_probe --output-on-failure
 ```
 
-See `docs/qa_report.md` for the full, evidence-backed QA report and
+Run the review's own checks (measurement-tool self-tests and fuzz-core
+property tests):
+
+```bash
+cmake -B build/fuzz -DFASTALLOC_BUILD_BENCHMARKS=OFF -DFASTALLOC_BUILD_FUZZ=ON \
+  -DFASTALLOC_BUILD_TESTS=ON && cmake --build build/fuzz --parallel
+ctest --test-dir build/fuzz -R 'fast_alloc_fuzz' --output-on-failure
+# Fuzz smoke entries are gated on exit code AND marker (RequireCleanExit.cmake):
+# a clean line plus a nonzero exit cannot pass them.
+
+cmake -B build/perf -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=ON
+cmake --build build/perf --parallel
+./build/perf/bench_suite --self-test   # exit 0: realloc corruption control + interval gate
+```
+
+See `docs/qa_report.md` for the full, evidence-backed QA report,
+`docs/fastalloc_review.md` for the current review ledger (findings register,
+before/after harness evidence, R01-R13 research table) and
+`docs/adr/` for architecture decision records, and
 `docs/api_reference.md` for the complete API contract (zero-size semantics,
 OOM behaviour, diagnostics API).

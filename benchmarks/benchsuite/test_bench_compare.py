@@ -103,9 +103,7 @@ class ParseSuite(unittest.TestCase):
         self.assertFalse(bench_compare.RUN_FAILURES)
 
     def test_failed_checksum_record_is_rejected_in_skip_run_mode(self):
-        # The regression this guards: a record with its top-level
-        # checksum_ok changed to false used to parse as true in
-        # phase_suite(..., skip_run=True).
+        # Ensure a record with checksum_ok=false is rejected in skip_run mode.
         self.write([make_record(checksum=False)])
         cells = self.parse(skip_run=True)
         self.assertEqual(cells, {})
