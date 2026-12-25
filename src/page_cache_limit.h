@@ -8,6 +8,7 @@
 // ============================================================================
 #include <cerrno>
 #include <cstdlib>
+#include <type_traits>
 
 namespace FastAlloc::detail {
 
@@ -26,7 +27,8 @@ template <class Size> constexpr Size MaxSaneMb() {
 // text (none, empty, zero, trailing garbage, out of range, or one strtoull
 // reports as overflowing) yields default_mb megabytes.
 template <class Size> Size PageCacheLimitBytes(const char* text, Size default_mb) {
-    static_assert(Size(0) - 1 > 0, "Size must be an unsigned integer type");
+    static_assert(std::is_unsigned_v<Size> && !std::is_same_v<Size, bool>,
+                  "Size must be an unsigned integer type");
     Size mb = default_mb;
     if (text && *text) {
         // strtoull, not atol: atol has undefined behavior on overflow and is

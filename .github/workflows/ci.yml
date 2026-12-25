@@ -368,6 +368,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Build MSan-instrumented libc++ (memory sanitizer only)
+        if: matrix.sanitizer == 'memory'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ninja-build
+          CLANG_MAJOR=$(clang -dumpversion | cut -d. -f1)
+          git clone --depth 1 --branch "release/${CLANG_MAJOR}.x" https://github.com/llvm/llvm-project.git /tmp/llvm-project
+          cmake -S /tmp/llvm-project/runtimes -B /tmp/libcxx-msan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
+            -DLLVM_USE_SANITIZER=Memory \
+            -DCMAKE_INSTALL_PREFIX=/tmp/msan-prefix
+          cmake --build /tmp/libcxx-msan --target install-cxx install-cxxabi
+          echo "MSAN_CXX_FLAGS=-stdlib=libc++ -isystem /tmp/msan-prefix/include/c++/v1" >> "$GITHUB_ENV"
+          echo "MSAN_LD_FLAGS=-stdlib=libc++ -L/tmp/msan-prefix/lib -Wl,-rpath,/tmp/msan-prefix/lib" >> "$GITHUB_ENV"
+
       - name: Configure
         run: |
           SAN=""
@@ -375,16 +393,16 @@ jobs:
           case "${{ matrix.sanitizer }}" in
             address-undefined) SAN="address,undefined" ;;
             thread)            SAN="thread" ;;
-            memory)            SAN="memory"; CC=clang CXX=clang++ ;;
+            memory)            SAN="memory"; CC=clang; CXX=clang++ ;;
           esac
-          # MSan needs every access instrumented: clang with
-          # -fsanitize=memory. The library sources are compiled into the
-          # fuzz/tools targets as well, so those harnesses are instrumented
-          # with it (the byte-program replay is the primary MSan surface:
-          # minimal STL, full allocator coverage per op).
+          # MSan needs every access instrumented, including the C++ standard
+          # library (hence the MSan-instrumented libc++ built above).
           CC=$CC CXX=$CXX cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                 -DFASTALLOC_BUILD_TESTS=ON \
-                -DFASTALLOC_SANITIZE="$SAN"
+                -DFASTALLOC_SANITIZE="$SAN" \
+                ${MSAN_CXX_FLAGS:+"-DCMAKE_CXX_FLAGS=$MSAN_CXX_FLAGS"} \
+                ${MSAN_LD_FLAGS:+"-DCMAKE_EXE_LINKER_FLAGS=$MSAN_LD_FLAGS"} \
+                ${MSAN_LD_FLAGS:+"-DCMAKE_SHARED_LINKER_FLAGS=$MSAN_LD_FLAGS"}
           if [ "${{ matrix.sanitizer }}" = "memory" ]; then
             # Tools are OFF for MSan: they compile the sources again but the
             # dashboard/soak plumbing is not the surface under test here.
@@ -597,6 +615,7 @@ jobs:
           # are compiled INTO the harness so ASan/UBSan instrument the
           # allocator itself. The corpus seeds are committed (fuzz/corpus/).
           cmake -S . -B build-libfuzzer -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DFASTALLOC_BUILD_TESTS=OFF -DFASTALLOC_BUILD_BENCHMARKS=OFF \
             -DFASTALLOC_BUILD_FUZZ=libfuzzer \
             -DFASTALLOC_SANITIZE=address,undefined
