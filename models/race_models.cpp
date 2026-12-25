@@ -167,7 +167,7 @@ std::vector<rlite::Step> MakeDrainer(int pops) {
 int RunPendingPublication(bool correct, std::uint64_t first_seed, std::uint64_t seeds) {
     const int publishers = 3, batch = 6, attempts = 8, pops = 12;
     rlite::Scheduler sched(correct ? "pending_publication" : "broken_publication");
-    sched.set_state_factory([publishers, batch]() -> std::shared_ptr<void> {
+    sched.set_state_factory([]() -> std::shared_ptr<void> {
         auto st = std::make_shared<PubState>();
         st->max_nodes = publishers * batch;
         st->next.assign(static_cast<std::size_t>(st->max_nodes), -1);
@@ -243,7 +243,7 @@ struct DrainState {
 int RunPartialDrain(std::uint64_t first_seed, std::uint64_t seeds) {
     const int publishers = 2, batch = 8, budget = 5, max_nodes = publishers * batch;
     rlite::Scheduler sched("partial_drain");
-    sched.set_state_factory([publishers, batch, max_nodes]() -> std::shared_ptr<void> {
+    sched.set_state_factory([]() -> std::shared_ptr<void> {
         auto st = std::make_shared<DrainState>();
         st->max_nodes = max_nodes;
         st->next.assign(max_nodes, -1);
@@ -292,14 +292,14 @@ int RunPartialDrain(std::uint64_t first_seed, std::uint64_t seeds) {
         // CAS in the real code) - a drainer that pops concurrently can never
         // see a batch the accounting has not charged.
         sched.add_thread({
-            [first, batch](rlite::Shared& sh) {
+            [first](rlite::Shared& sh) {
                 DrainState& st = *static_cast<DrainState*>(sh.state);
                 for (int i = 0; i < batch; ++i) {
                     st.inflight += st.bytes[static_cast<std::size_t>(first + i)];
                     st.parked_bytes += st.bytes[static_cast<std::size_t>(first + i)];
                 }
             },
-            [first, batch](rlite::Shared& sh) {
+            [first](rlite::Shared& sh) {
                 DrainState& st = *static_cast<DrainState*>(sh.state);
                 st.next[static_cast<std::size_t>(first + batch - 1)] = st.head;
                 st.head = first;
@@ -317,7 +317,7 @@ int RunPartialDrain(std::uint64_t first_seed, std::uint64_t seeds) {
     const int drain_rounds = 10;
     for (int r = 0; r < drain_rounds; ++r)
         sched.add_thread({
-            [budget](rlite::Shared& sh) {
+            [](rlite::Shared& sh) {
                 DrainState& st = *static_cast<DrainState*>(sh.state);
                 if (st.head == -1)
                     return;
@@ -356,7 +356,7 @@ struct StealState {
 int RunSteal(std::uint64_t first_seed, std::uint64_t seeds) {
     const int workers = 3, batch = 5, max_nodes = workers * batch, rounds = 8;
     rlite::Scheduler sched("steal");
-    sched.set_state_factory([workers, batch, max_nodes]() -> std::shared_ptr<void> {
+    sched.set_state_factory([]() -> std::shared_ptr<void> {
         auto st = std::make_shared<StealState>();
         st->max_nodes = max_nodes;
         st->next.assign(max_nodes, -1);
@@ -394,13 +394,13 @@ int RunSteal(std::uint64_t first_seed, std::uint64_t seeds) {
                     return;
                 locals->read = st.head;
             });
-            steps.push_back([locals, first, batch](rlite::Shared& sh) {
+            steps.push_back([locals, first](rlite::Shared& sh) {
                 StealState& st = *static_cast<StealState*>(sh.state);
                 if (locals->parked)
                     return;
                 st.next[static_cast<std::size_t>(first + batch - 1)] = locals->read;
             });
-            steps.push_back([locals, first, batch](rlite::Shared& sh) {
+            steps.push_back([locals, first](rlite::Shared& sh) {
                 StealState& st = *static_cast<StealState*>(sh.state);
                 if (locals->parked)
                     return;
@@ -453,7 +453,7 @@ struct TlsState {
 int RunTlsRetirement(std::uint64_t first_seed, std::uint64_t seeds) {
     const int arenas = 4, workers = 3, per = 6, max_nodes = workers * per;
     rlite::Scheduler sched("tls_retirement");
-    sched.set_state_factory([arenas, max_nodes]() -> std::shared_ptr<void> {
+    sched.set_state_factory([]() -> std::shared_ptr<void> {
         auto st = std::make_shared<TlsState>();
         st->status.assign(max_nodes, 0);
         st->arena.assign(max_nodes, 0);
@@ -467,7 +467,7 @@ int RunTlsRetirement(std::uint64_t first_seed, std::uint64_t seeds) {
     // After every step: no block deferred twice (deferred+reaped == nodes
     // touched), every queued block is in the deferred state, every queue
     // chain is acyclic.
-    sched.add_invariant([arenas](rlite::Shared& sh) -> const char* {
+    sched.add_invariant([](rlite::Shared& sh) -> const char* {
         TlsState& s = *static_cast<TlsState*>(sh.state);
         if (s.deferred + s.reaped > static_cast<std::uint64_t>(s.max_nodes))
             return "a block was deferred twice";
@@ -492,7 +492,7 @@ int RunTlsRetirement(std::uint64_t first_seed, std::uint64_t seeds) {
         const int first = w * per;
         std::vector<rlite::Step> steps;
         for (int a = 0; a < arenas; ++a) {
-            steps.push_back([first, per, a](rlite::Shared& sh) {
+            steps.push_back([first, a](rlite::Shared& sh) {
                 TlsState& st = *static_cast<TlsState*>(sh.state);
                 int prev = -1;
                 for (int i = 0; i < per; ++i) {

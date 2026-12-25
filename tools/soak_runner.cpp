@@ -44,7 +44,6 @@ using FastAlloc::fast_malloc;
 
 namespace {
 
-std::atomic<std::size_t> g_ops_left{0};
 std::atomic<std::size_t> g_failures{0};
 
 std::size_t RssBytes() {
