@@ -206,6 +206,9 @@ int main(int argc, char** argv) {
 
     if (json)
         std::fclose(json);
+    // Release the round buffer before comparing live bytes (relevant when
+    // FASTALLOC_OVERRIDE_NEW routes std::vector allocations through FastAlloc).
+    std::vector<std::size_t>().swap(rss_by_round);
     const std::uint64_t live = fast_alloc_stats().current_live_bytes;
     if (live != live0) {
         std::fprintf(stderr,

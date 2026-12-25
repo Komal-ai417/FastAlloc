@@ -500,11 +500,7 @@ jobs:
           -DCMAKE_CXX_FLAGS="-DFASTALLOC_WINVA_EMULATION"
 
       - name: Build
-        # ctest runs every registered test, the probes included: build every
-        # binary it may invoke, not only the two gtest suites. A registered
-        # test whose binary was not built is reported as "Not Run" and fails
-        # the job.
-        run: cmake --build build -j --target fast_alloc_test_binaries
+        run: cmake --build build -j
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
@@ -526,7 +522,7 @@ jobs:
               "$log" | head -40 | sed 's/^/::error::ctest: /'
           done
           if [ -d build ]; then
-            cmake --build build -j --target fast_alloc_test_binaries \
+            cmake --build build -j \
                   > ci-rebuild.log 2>&1
             grep -iE 'error C[0-9]+|error LNK[0-9]+|error MSB[0-9]+|CMake Error|fatal error' \
               ci-rebuild.log | head -40 | sed 's/^[[:space:]]*/::error::build: /'
@@ -561,7 +557,7 @@ jobs:
           -DFASTALLOC_BUILD_FUZZ=ON
 
       - name: Build fuzz harness (standalone)
-        run: cmake --build build -j --target fast_alloc_fuzz_standalone
+        run: cmake --build build -j --target fast_alloc_fuzz_standalone fast_alloc_fuzz_tests
 
       - name: Smoke campaign via ctest (20 s, seed pinned)
         run: ctest --test-dir build --output-on-failure -R "fast_alloc_fuzz_smoke|fast_alloc_fuzz_tests"
