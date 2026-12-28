@@ -43,8 +43,7 @@ bool ParsePositiveBudget(const char* text, double& out) {
 
 // Parse directly into the destination type. A partial conversion would run
 // a different replay, and a signed count could turn into a huge unsigned one.
-template <typename UInt>
-bool ParseUnsigned(const char* text, UInt& out) {
+template <typename UInt> bool ParseUnsigned(const char* text, UInt& out) {
     if (!text || !*text)
         return false;
     if (*text == '+')
