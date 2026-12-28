@@ -110,8 +110,10 @@ TEST(LargeAllocTest, ReallocGrowAcrossPagesPreservesData) {
 }
 
 TEST(LargeAllocTest, ReallocShrinkReleasesPagesInPlace) {
-    // Shrinking by >= 1 page occurs in place: the same pointer is returned
-    // and excess tail pages are returned to the OS.
+    // A pooled span may stay mapped. The logical size must still shrink.
+#if FASTALLOC_DEBUG_ENABLED && !defined(FAST_ALLOC_OVERRIDE_NEW)
+    const FastAllocStats before = fast_alloc_stats();
+#endif
     const std::size_t big = 512 * 1024;
     unsigned char* p = static_cast<unsigned char*>(fast_malloc(big));
     ASSERT_NE(p, nullptr);
@@ -121,10 +123,20 @@ TEST(LargeAllocTest, ReallocShrinkReleasesPagesInPlace) {
     unsigned char* q = static_cast<unsigned char*>(fast_realloc(p, 64 * 1024));
     ASSERT_NE(q, nullptr);
     EXPECT_EQ(q, p) << "large shrink should keep the front pages in place";
+#if FASTALLOC_DEBUG_ENABLED && !defined(FAST_ALLOC_OVERRIDE_NEW)
+    const FastAllocStats shrunk = fast_alloc_stats();
+    EXPECT_EQ(shrunk.current_live_blocks, before.current_live_blocks + 1);
+    EXPECT_EQ(shrunk.current_live_bytes, before.current_live_bytes + 64u * 1024);
+#endif
     for (std::size_t i = 0; i < 64 * 1024; i += 3) {
         ASSERT_EQ(q[i], 0x42);
     }
     fast_free(q);
+#if FASTALLOC_DEBUG_ENABLED && !defined(FAST_ALLOC_OVERRIDE_NEW)
+    const FastAllocStats after = fast_alloc_stats();
+    EXPECT_EQ(after.current_live_blocks, before.current_live_blocks);
+    EXPECT_EQ(after.current_live_bytes, before.current_live_bytes);
+#endif
 }
 
 // Verify that fast_realloc guards against overflow when rounding up request sizes.

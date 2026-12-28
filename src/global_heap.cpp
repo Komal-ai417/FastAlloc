@@ -48,6 +48,7 @@ struct PageBin {
     std::size_t count = 0;    // guarded by 'lock'
 };
 std::array<PageBin, MAX_CACHED_PAGES + 1> page_bins_{};
+static_assert(std::tuple_size_v<decltype(page_bins_)> == MAX_CACHED_PAGES + 1);
 
 // Lock-free "bin non-empty" hints (8 words x 64 bins). Written only under the
 // owning bin's lock with atomic RMWs; read without any lock during the
@@ -131,7 +132,7 @@ void* PageHeapAllocate(std::size_t size) {
     }
 #endif
     std::size_t pages = size / page_size;
-    if (pages <= MAX_CACHED_PAGES && pages > 0) {
+    if (pages > 0 && pages < page_bins_.size()) {
         // 1) Exact-size bin (common, cheapest).
         {
             auto& bin = page_bins_[pages];
@@ -254,7 +255,7 @@ void PageHeapFree(void* ptr, std::size_t size) {
     }
 #endif
     std::size_t pages = size / page_size;
-    if (pages <= MAX_CACHED_PAGES && pages > 0) {
+    if (pages > 0 && pages < page_bins_.size()) {
         auto& bin = page_bins_[pages];
         // Global high-water mark: never let the whole cache exceed the cap
         // because of this insertion.
@@ -300,7 +301,7 @@ void PageHeapFree(void* ptr, std::size_t size) {
 std::size_t PurgePageCacheLocked() {
     std::size_t released = 0;
     const std::size_t page_size = OSMemory::GetPageSize();
-    for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
+    for (std::size_t p = 1; p < page_bins_.size(); ++p) {
         auto& bin = page_bins_[p];
         AcquireBinLock(bin.lock);
         PageNode* node = bin.head;
@@ -1137,7 +1138,7 @@ std::size_t GlobalHeap::AuditPointers(const void* lo, const void* hi) {
             }
         }
     }
-    for (std::size_t p = 1; p <= MAX_CACHED_PAGES; ++p) {
+    for (std::size_t p = 1; p < page_bins_.size(); ++p) {
         const PageNode* node = page_bins_[p].head;
         if (reinterpret_cast<std::uintptr_t>(node) >= low &&
             reinterpret_cast<std::uintptr_t>(node) < high) {
