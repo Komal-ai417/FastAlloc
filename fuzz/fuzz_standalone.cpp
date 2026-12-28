@@ -6,14 +6,17 @@
 //        [../src/*.cpp] -pthread
 // Usage: ./fuzz_standalone <seconds> [seed] [fixed_ops]
 //   <seconds>    > 0, numeric: the time budget of the campaign
-//   [seed]       optional (default: derived from the clock)
+//   [seed]       unsigned decimal integer (default: derived from the clock)
 //   [fixed_ops]  optional: run exactly this many inputs instead of a time
 //                budget. Deterministic: the same seed and the same op count
 //                replay the exact same campaign (same programs, same
 //                allocator state sequence).
 // Invalid budgets (non-numeric, <= 0) are rejected with usage and exit 2.
 #include "fuzz_core.h"
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
@@ -32,31 +35,30 @@ bool ParsePositiveBudget(const char* text, double& out) {
     const double v = std::strtod(text, &end);
     if (errno != 0 || end == text || *end != '\0')
         return false;
-    if (v <= 0.0)
+    if (!std::isfinite(v) || v <= 0.0)
         return false;
     out = v;
     return true;
 }
 
-bool ParsePositiveCount(const char* text, std::size_t& out) {
+// Parse directly into the destination type. A partial conversion would run
+// a different replay, and a signed count could turn into a huge unsigned one.
+template <typename UInt>
+bool ParseUnsigned(const char* text, UInt& out) {
     if (!text || !*text)
         return false;
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long v = std::strtoull(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0')
-        return false;
-    if (v == 0)
-        return false;
-    out = static_cast<std::size_t>(v);
-    return true;
+    if (*text == '+')
+        ++text;
+    const char* end = text + std::strlen(text);
+    const auto result = std::from_chars(text, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
 }
 
 void PrintUsage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s <seconds> [seed] [fixed_ops]\n"
                  "  <seconds>   time budget, a number > 0\n"
-                 "  seed        optional RNG seed (default: clock)\n"
+                 "  seed        optional unsigned decimal RNG seed (default: clock)\n"
                  "  fixed_ops   optional: run exactly N inputs (deterministic replay)\n",
                  argv0);
 }
@@ -71,7 +73,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::size_t fixed_ops = 0;
-    if (argc > 3 && !ParsePositiveCount(argv[3], fixed_ops)) {
+    if (argc > 3 && (!ParseUnsigned(argv[3], fixed_ops) || fixed_ops == 0)) {
         std::fprintf(stderr, "invalid op count: '%s' (must be an integer > 0)\n", argv[3]);
         PrintUsage(argv[0]);
         return 2;
@@ -80,12 +82,11 @@ int main(int argc, char** argv) {
     if (argc > 2) {
         // A non-numeric seed is rejected the same way: it would silently
         // change the campaign instead of running the requested one.
-        if (std::atoi(argv[2]) == 0 && std::strcmp(argv[2], "0") != 0) {
+        if (!ParseUnsigned(argv[2], seed)) {
             std::fprintf(stderr, "invalid seed: '%s'\n", argv[2]);
             PrintUsage(argv[0]);
             return 2;
         }
-        seed = static_cast<unsigned>(std::atoi(argv[2]));
     } else {
         seed = static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count());
     }
