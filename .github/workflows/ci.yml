@@ -1499,7 +1499,10 @@ jobs:
       - name: perf record + report (hot-path attribution)
         shell: bash
         run: |
-          if taskset -c "$PERF_CPU" "${PERFBIN:-perf}" record -e cpu-clock:u -F 499 --call-graph fp \
+          # The :u event modifier limits samples, but kernel stack collection
+          # must also be excluded explicitly at perf_event_paranoid=2.
+          if taskset -c "$PERF_CPU" "${PERFBIN:-perf}" record -e cpu-clock:u -F 499 \
+            --user-callchains --call-graph fp \
             -o perf-out/perf.data -- ./build-rel/fast_alloc_rdtsc_bench "$PROFILE_WARMUP" "$PROFILE_SAMPLES" \
             > perf-out/perf-record.log 2>&1 && [[ -s perf-out/perf.data ]]; then
             "${PERFBIN:-perf}" report -i perf-out/perf.data --stdio > perf-out/perf_report.txt 2>&1 \
@@ -1507,7 +1510,7 @@ jobs:
             head -40 perf-out/perf_report.txt
           else
             rm -f perf-out/perf.data
-            tail -15 perf-out/perf-record.log
+            cat perf-out/perf-record.log
             echo "::warning::No usable perf recording. FlameGraph will use gperftools."
           fi
 
