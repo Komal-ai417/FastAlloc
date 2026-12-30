@@ -384,8 +384,8 @@ jobs:
             -DLLVM_USE_SANITIZER=Memory \
             -DCMAKE_INSTALL_PREFIX=/tmp/msan-prefix
           cmake --build /tmp/libcxx-msan --target install-cxx install-cxxabi
-          echo "MSAN_CXX_FLAGS=-stdlib=libc++ -isystem /tmp/msan-prefix/include/c++/v1" >> "$GITHUB_ENV"
-          echo "MSAN_LD_FLAGS=-stdlib=libc++ -L/tmp/msan-prefix/lib -Wl,-rpath,/tmp/msan-prefix/lib" >> "$GITHUB_ENV"
+          echo "MSAN_CXX_FLAGS=-fsanitize=memory -stdlib=libc++ -isystem /tmp/msan-prefix/include/c++/v1" >> "$GITHUB_ENV"
+          echo "MSAN_LD_FLAGS=-fsanitize=memory -stdlib=libc++ -L/tmp/msan-prefix/lib -Wl,-rpath,/tmp/msan-prefix/lib" >> "$GITHUB_ENV"
 
       - name: Configure
         run: |
