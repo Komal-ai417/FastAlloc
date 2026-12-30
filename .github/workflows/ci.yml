@@ -379,6 +379,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+            -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
             -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
             -DLLVM_USE_SANITIZER=Memory \
             -DCMAKE_INSTALL_PREFIX=/tmp/msan-prefix

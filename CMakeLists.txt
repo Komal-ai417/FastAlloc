@@ -565,7 +565,7 @@ if(FASTALLOC_BUILD_TOOLS AND NOT MSVC)
     # Smoke: checkpoint at op 900 and verify the recovery reproduces it.
     add_test(NAME tool_replay_checkpoint_smoke
         COMMAND ${CMAKE_COMMAND}
-            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_replay_debugger>\;--gen\;2000\;7\;--checkpoint\;/tmp/fa_cp_smoke.json\;--at\;900\;--verify-recovery
+            -DTEST_COMMAND=$<TARGET_FILE:fast_alloc_replay_debugger>\;--gen\;2000\;7\;--checkpoint\;${CMAKE_CURRENT_BINARY_DIR}/fa_cp_smoke.json\;--at\;900\;--verify-recovery
             -DMARKER=REPLAY-OK
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RequireCleanExit.cmake)
     set_tests_properties(tool_replay_checkpoint_smoke PROPERTIES TIMEOUT 120)
@@ -599,7 +599,7 @@ if(FASTALLOC_BUILD_TOOLS AND NOT MSVC)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/dashboard.py
                 --live ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixture_live.jsonl
                 --layout ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixture_layout.jsonl
-                --out /tmp/fa_dashboard_smoke.html)
+                --out ${CMAKE_CURRENT_BINARY_DIR}/fa_dashboard_smoke.html)
     endif()
 endif()
 
