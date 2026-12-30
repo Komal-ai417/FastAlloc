@@ -372,8 +372,8 @@ jobs:
         if: matrix.sanitizer == 'memory'
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ninja-build
           CLANG_MAJOR=$(clang -dumpversion | cut -d. -f1)
+          sudo apt-get install -y ninja-build "libclang-${CLANG_MAJOR}-dev"
           git clone --depth 1 --branch "release/${CLANG_MAJOR}.x" https://github.com/llvm/llvm-project.git /tmp/llvm-project
           cmake -S /tmp/llvm-project/runtimes -B /tmp/libcxx-msan -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
