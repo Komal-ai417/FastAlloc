@@ -234,10 +234,10 @@ jobs:
                 -DFASTALLOC_BUILD_TESTS=ON `
                 -DFASTALLOC_SANITIZE=address
       - name: Build
-        # BOTH gtest binaries: ctest runs every registered test, and the
-        # audit suite (fast_alloc_audit_tests) is registered too — building
-        # only fast_alloc_tests would leave it "Not Run" and fail the job.
-        run: cmake --build build --config Release -j --target fast_alloc_tests fast_alloc_audit_tests
+        # Build every executable backing a registered ctest entry (both gtest
+        # binaries plus the benchmark smoke/self-test binaries), otherwise
+        # ctest reports unbuilt ones as "Not Run" and fails the job.
+        run: cmake --build build --config Release -j --target fast_alloc_tests fast_alloc_audit_tests bench_experiments bench_workloads bench_suite
       - name: Stage MSVC ASan runtime + symbolizer
         shell: pwsh
         run: |
@@ -321,7 +321,7 @@ jobs:
           done
           if [ -d build ]; then
             cmake --build build --config Release -j \
-                  --target fast_alloc_tests fast_alloc_audit_tests \
+                  --target fast_alloc_tests fast_alloc_audit_tests bench_experiments bench_workloads bench_suite \
                   > ci-rebuild.log 2>&1
             grep -iE 'error C[0-9]+|error LNK[0-9]+|error MSB[0-9]+|CMake Error|fatal error' \
               ci-rebuild.log | head -40 | sed 's/^[[:space:]]*/::error::build: /'
