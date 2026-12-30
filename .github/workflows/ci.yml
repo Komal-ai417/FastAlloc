@@ -422,7 +422,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:allocator_may_return_null=1
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
           UBSAN_OPTIONS: halt_on_error=1
-          MSAN_OPTIONS: halt_on_error=1:exit_code=86
+          MSAN_OPTIONS: halt_on_error=1:exit_code=86:allocator_may_return_null=1
 
       - name: Surface failure details (annotations)
         # Same contract as the build-test job: failing tests / build errors
