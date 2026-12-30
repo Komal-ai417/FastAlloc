@@ -2025,6 +2025,7 @@ jobs:
               print(row)
           PY
           cmake -B build-rel-clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-Wno-invalid-feature-combination" \
             -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
             -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src"
           cmake --build build-rel-clang --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)"
@@ -2087,6 +2088,7 @@ jobs:
           SHARED=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
                   -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src")
           cmake -B build-pgo-gen -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-Wno-invalid-feature-combination" \
             -DCMAKE_CXX_FLAGS_RELEASE="$BASE -fprofile-generate" "${SHARED[@]}" >/dev/null
           cmake --build build-pgo-gen --target fast_alloc_rdtsc_bench fast_alloc_bench -j"$(nproc)" >/dev/null
           rm -f fa-*.profraw fa.profdata
@@ -2095,6 +2097,7 @@ jobs:
             --benchmark_min_time=0.05s >/dev/null 2>&1 || true
           "$PROFDATA" merge -output=fa.profdata fa-*.profraw
           cmake -B build-pgo-use -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-Wno-invalid-feature-combination" \
             -DCMAKE_CXX_FLAGS_RELEASE="$BASE -fprofile-use=$PWD/fa.profdata" "${SHARED[@]}" >/dev/null
           cmake --build build-pgo-use --target fast_alloc_rdtsc_bench -j"$(nproc)" >/dev/null
           TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
