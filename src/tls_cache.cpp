@@ -4,6 +4,7 @@
 #include "debug_aid.h"
 #include <atomic>
 #include <cstdlib>
+#include <cinttypes>
 #include <cstdio>
 #if FASTALLOC_QUARANTINE_ACTIVE
 #include <cstring>
@@ -82,7 +83,7 @@ void ReportBinHeadCorruption(std::size_t class_index, std::uintptr_t bad_head) {
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] corrupt TLS bin head: class=%zu "
-                     "head=%#zx (not a plausible block address). Bin "
+                     "head=%#" PRIxPTR " (not a plausible block address). Bin "
                      "re-derived from a fresh batch, allocator state "
                      "protected.\n",
                      class_index, bad_head);
@@ -96,7 +97,7 @@ void ReportWildFreelistLink(const char* where, std::size_t class_index, std::uin
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] wild freelist value at %s: "
-                     "class=%zu value=%#zx (not a plausible block address: "
+                     "class=%zu value=%#" PRIxPTR " (not a plausible block address: "
                      "outside the address range of the allocator's memory, "
                      "or not 16-byte aligned). Dropped, allocator state "
                      "protected.\n",

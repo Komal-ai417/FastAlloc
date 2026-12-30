@@ -10,6 +10,7 @@
 #include <atomic>
 #include <new>
 #include <limits>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 
@@ -51,7 +52,7 @@ inline void ReportNotALiveSmallBlock(const char* where, void* ptr, const char* r
     if (!reported.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
                      "[fastalloc-invariant] %s of %p rejected: %s "
-                     "(slab=%#zx, class_index=%u). The pointer is left alone, "
+                     "(slab=%#" PRIxPTR ", class_index=%u). The pointer is left alone, "
                      "allocator state is untouched.\n",
                      where, ptr, reason, reinterpret_cast<std::uintptr_t>(slab_field), class_index);
         std::fflush(stderr);
