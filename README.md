@@ -257,14 +257,33 @@ CI runs on every push (and nightly): ubuntu/windows × release/debug +
 clang builds, windows-msvc-asan (3x repeat), ASan+UBSan, TSan, LSan,
 the `new`/`delete` override job, Windows-VA emulation, the standalone +
 **randomized differential** fuzz campaigns, both benchmark jobs, the
-**performance + microarchitecture** job (RDTSC percentiles, perf
-stat/record, FlameGraph, Cachegrind/Callgrind), the non-blocking
+**performance + microarchitecture** job (RDTSC percentiles, CPU profiling,
+FlameGraph, Cachegrind/Callgrind), the non-blocking
 **performance lab** (compiler/-O/LTO/PGO/-march A/B), **static analysis**
 (format/tidy/cppcheck), **CodeQL**, **valgrind** memcheck, **coverage**, and
 **MSYS2/MinGW** — see `docs/qa_report.md` §4 for the job table and
 [AUDIT_REPORT.md](AUDIT_REPORT.md) for what each leg added.
 
-Reproduce locally:
+### CPU flame graph
+
+Download `performance-bundle` from the CI run and open
+`perf-out/flamegraph.svg` in a browser. The subtitle identifies the profiler
+and sample count. Hardware and software counters run independently. If
+`perf record` cannot provide user-space stacks, the job samples the same
+benchmark with gperftools. Missing hardware events are logged in
+`perf-out/perf-stat-hw.log`. Cachegrind provides simulated cache and branch
+counts.
+
+To render the saved stacks locally with Perl and Git, run these commands
+from the extracted bundle directory.
+
+```bash
+git clone https://github.com/brendangregg/FlameGraph
+git -C FlameGraph checkout 41fee1f99f9276008b7cd112fca19dc3ea84ac32
+perl FlameGraph/flamegraph.pl --title "FastAlloc CPU hotspots" < perf-out/stacks.folded > cpu.svg
+```
+
+### Reproduce the test suites locally
 
 ```bash
 cmake -B build -DFASTALLOC_DEBUG=ON && cmake --build build && ctest --test-dir build --output-on-failure
