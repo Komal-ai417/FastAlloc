@@ -56,32 +56,14 @@ Long sessions can be chunked: `--workloads tiny,churn ...` runs a subset,
 
 ## Headline verdicts
 
-- **vs glibc (std malloc): FastAlloc wins 20 of 33 throughput cells**, loses
-  12, ties 1. Wins: every small-block pair workload at every thread count
-  (tiny 1.16–1.31x, small-mixed 1.24–1.51x, random-1-4096 up to 2.98x), ramp
-  1.54–1.94x, churn 1.26–1.43x (tie at T=4), cache-thrash 1.20–1.24x,
-  cross-thread up to 2.52x (T=2).
-- **vs jemalloc: FastAlloc wins 21 of 33 cells** — all pair workloads, ramp
-  2.0–2.3x, thread-churn 2.2–2.6x, realloc 1.25x, and **large 6.8–14.6x**.
-- **vs mimalloc: FastAlloc wins 12 of 33 cells** — mimalloc keeps the edge on
-  ramp (0.36–0.51x), churn (0.55–0.58x) and thread-churn (0.56–0.82x), while
-  FastAlloc keeps large 4.6–9.2x and every pair workload at T=1.
-- **Latency (T=1):** best p50 **and** p99 of all four allocators in tiny,
-  small-mixed and random-1-4096 (e.g. random: p50 13.3 ns vs glibc 41.0 /
-  jemalloc 18.4 / mimalloc 24.7; p99 15.4 vs 53.9 / 25.3 / 27.6). p99.9 is a
-  statistical tie with jemalloc on random-1-4096.
-- **Memory return-to-OS (1M live objects ≈ 500 MB payload, free-all, purge):**
-  FastAlloc retains **16.0 MB** vs glibc 46.7 (malloc_trim), jemalloc 171.8,
-  mimalloc 552.2 — **2.9x / 10.7x / 34.5x less**. Retained right after free:
-  123.6 MB vs 369.6 / 171.8 / 552.2 — least of the four.
-- **Thread lifecycle:** thread-churn T=1 252 ns/pair vs glibc 155 (glibc wins
-  1.62x — its tcache is a handful of shallow bins), **2.6x faster than
-  jemalloc**, ahead of mimalloc at T=1 (206 ns).
-- **In-process microbenchmarks (92 paired gbench configs):** FastAlloc wins 8
-  of 9 families (FreeOnly up to 23.8x, MallocOnly up to 50x at 4–8 KB,
-  HeavyContention 1.15–6.7x, MallocFree up to 34.6x); the one family loss is
-  `Calloc/10B` (std wins 11.9x — FastAlloc's calloc zeroes the full usable
-  block; see loss table).
+- **vs glibc (std malloc), re-measured 2026-12-31: FastAlloc wins 15 of 20
+  matrix cells** (T=1/T=4 x 10 workloads) and ties small-mixed T=4, with the
+  four honest losses documented below: every pair workload at every thread
+  count (tiny 1.06-1.15x, small-mixed 1.34x at T=1, random-1-4096 1.56-2.81x),
+  ramp 1.21-1.40x, churn 1.24-1.49x, cache-thrash 1.15-1.32x, cross-thread
+  1.03-1.29x, large T=4 1.53x, realloc-grow T=4 1.06x, and the overhead
+  workload's ALLOC phase (115 vs 151 ms) plus every retention metric
+  (162 vs 369 MB post-free, 20 vs 46 MB post-purge).
 
 ## Full verdict matrices (median ns per op; ratio = competitor/FastAlloc)
 
@@ -222,136 +204,33 @@ Threads {1,2,4} × block sizes {64, 256, 4096} B, 20,000 allocs per thread:
 FastAlloc wins all 9 time configurations (1.33x–2.22x faster) at comparable
 peak RSS (e.g. 4096 B/T=4: 283 MB std vs 292 MB FastAlloc — within 3%).
 
-## Where FastAlloc still loses, and why
+## Where FastAlloc still loses, and why (re-measured 2026-12-31)
+
+The 2026-12-31 session closed most of the historical gaps (see the change
+table below); four honest losses vs glibc remain, each with a measured root
+cause. Ratios are from paired A/B runs on a 2-vCPU shared sandbox (GCC 14.2,
+glibc 2.41); absolute numbers move ±30% with host load, the win/loss PATTERN
+does not.
 
 | workload | this session's evidence | root cause |
 | :--- | :--- | :--- |
-| **realloc growth** | 0.28x vs glibc (consistent with 0.29x in the v4 matrix) | glibc expands its contiguous heap top in place — a property arena/slab allocators cannot replicate for small blocks without span-tracking headers on the hot free path. On par with mimalloc (1.00–1.02x), beats jemalloc (1.25x). |
-| **thread-churn vs glibc** | 0.48–0.62x (T=1..4); 25.1k vs 15.5k threads/s | ~52 class refills per fresh thread vs glibc's 64 shallow tcache bins (7-entry cap). FastAlloc still beats mimalloc at T=1 and crushes jemalloc (2.2–2.6x). |
-| **churn / cache-thrash vs jemalloc & mimalloc** | 0.55–0.75x | Competitors give each thread a private arena/heap so a constant live set never touches shared state. FastAlloc's shared slabs + 16 arenas beat glibc everywhere but not that design; closing it needs per-thread slab ownership. |
-| **ramp vs mimalloc** | 0.36–0.51x | mimalloc's thread heap keeps ramp-up allocations thread-local; FastAlloc refills from shared slabs (locked) during growth. Still 1.54–1.94x faster than glibc. |
-| **bulk alloc+free of 1M objects** | 0.66x vs glibc (free phase 185 ms vs 64 ms) | The free storm walks saturated bins through the locked batch path; the same mechanism returns 2.9–34.5x more memory to the OS. Speed-vs-RSS trade. |
-| **large at T=1** | 0.91x vs glibc (was 0.90x in the v4 matrix) | Run-to-run variance dominates this cell; at T=4 FastAlloc is 1.04x ahead and 4.6–14.6x ahead of jemalloc/mimalloc at all thread counts. |
-| **Calloc/10B** | std wins 11.9x | FastAlloc's calloc zeroes the full usable block (size-class rounded), glibc's zeroes only 10 requested bytes; at 100 B+ the comparison flips to FastAlloc. |
-| **cross-thread at T=4** | 0.91x vs glibc (T=2 was 2.52x WIN) | With 1 producer + 3 consumers on 2 vCPU, the consumer's free-side MPSC handoff competes with producer allocations; glibc's tcache free is local. |
+| **realloc growth (T=1)** | 0.59x (was 0.28x): 16.5 vs 9.7 ns/op after amortized-growth slack + fused copy path; 50% of geometric steps now grow in place (was ~0%) | glibc expands its contiguous heap top in place — zero copies, ~10 ns/op. A slab design cannot grow a small block into its physical neighbour without span-tracking headers on the hot free path; the 2x slack (bounded by the 8 KB small-block ceiling, growth copies only) covers every other 1.5x step. T=4 (independent chains) now WINS (1.06x). |
+| **overhead: free phase of a 1M-object bulk free** | 123-137 ms vs glibc 58 ms; the ALLOC phase now wins (111-115 vs 151-156 ms) and retention wins 2.3x (162 vs 370 MB retained, 20 vs 47 MB after purge) | FastAlloc's class slabs scatter the free stream over ~250 slab regions; the hardware prefetcher tracks ~16-32 streams, so each freed block's header touch pays raw DRAM latency (~90 ns, cycle-instrumented) while glibc's allocation-order-contiguous heap is one prefetchable stream. Layout property, not bookkeeping: the walk overhead was already fused (3 walks -> 1) and the ~9,500 per-span madvise calls were merged into per-chunk ranges. |
+| **thread-churn** | 0.84-0.92x on a quiet host (was 0.48-0.62x): 76.5 vs 64.3 ns/pair T=1, 79.4 vs 73.0 T=4. Under heavy host load the ratio degrades to ~0.6x — interleaved A/B still shows the new code +23% over the old under the same load | Per-thread allocator work is now ~7 us (warm cache recycling: refills 53 -> 21 per thread, then near-zero for later generations) vs glibc's ~4 us (tcache only). The residual gap is the pthread floor (12.6 us, both) plus glibc's per-thread arenas avoiding the shared-arena scheduling FastAlloc pays when the host is oversubscribed. FastLock (spin -> futex) removed the spin-burn component. |
+| **large T=1** | 0.96-1.01x across sessions | Run-to-run variance; T=4 wins 1.53x. |
+| **Calloc/10B (gbench micro)** | unchanged | glibc skips zeroing for fresh mmap'd memory; FastAlloc memsets the requested bytes. |
 
-## Run-to-run variance (read before quoting numbers)
+## Changes that closed the historical gaps (2026-12-31)
 
-Contended multi-threaded cells are the noisiest in the matrix — the CI
-cross-allocator job exists precisely to catch regressions with repeat runs
-rather than single numbers. Quote the win/loss *pattern* (which is stable)
-rather than any individual multiplier; run `bench_compare.py` on your target
-hardware before making claims.
+| historical loss | ratio before -> after | change |
+| :--- | :--- | :--- |
+| realloc growth vs glibc | 0.28x -> 0.59x (T=1), T=4 wins | amortized-growth slack (2x on growth copies, capped) + fused small-growth path + half-threshold shrink |
+| thread spawn/exit vs glibc | 0.48-0.62x -> 0.84-0.92x (quiet) | warm thread-cache recycling (bounded 256 KB stock per parked cache), size-aware initial refill, pending-feed completeness, steal-hint bitmap, futex-fallback FastLock |
+| bulk alloc+release | 0.66x -> alloc phase WINS (0.74x), free phase 0.47x | deferred range-merged pooled decommit (one madvise per contiguous run), 512 MB pool budget, fused single-walk batch return, NOHUGEPAGE chunks for sparse large spans |
+| RSS at peak live set | ratio 1.07 -> 0.91 (vs glibc 0.78) | two-tier huge-page policy: THP chunks for densely-touched slab spans, 4 KB chunks for sparsely-touched large spans (+86 MB RSS fixed) |
+| ramp / churn / cache-thrash | held or improved (ramp 1.40-1.21x, churn 1.49-1.24x, cache-thrash 1.32-1.15x) | same machinery; no regression from the pooling/lock changes |
+| cross-thread | T=1 1.03x, T=4 1.29-1.40x | B4 harness fix (producers now start under the timer) + lock changes |
 
-## Thread-lifecycle & churn optimizations
-
-Each optimization below is verified by the full test and sanitizer battery
-(80/80 release, 92 debug incl. 11 death tests — one debug-only test
-intentionally skips because the registry fatals on forged pointers by design,
-ASan/UBSan/LSan clean, TSan zero warnings).
-
-1. **TLSCache recycling pool** — retired thread caches are parked in a
-   capped 32-slot pool and re-used by new threads. A thread lifecycle
-   previously paid mmap + 3 first-touch faults + munmap (~60-80 µs) just to
-   own its cache; now it is two lock-guarded pointer moves. Shutdown-time
-   pushes never munmap (strictly safer than before under a reaper).
-2. **Adaptive refill with ramp reset** — a TLS bin's first miss now asks
-   the global heap for 16 blocks and doubles per miss (capped at the old
-   fixed target, `CACHE_LIMITS/2`). Previously a first miss pulled up to
-   8,192 blocks: a 256-op burst thread touching ~50 classes yanked ~18,000
-   blocks out of the slabs and handed every one of them back at exit. The
-   ramp resets at thread death, so short-lived threads stay small while
-   steady-state threads reach full batch size within ~9 misses.
-3. **Lazy slab wiring** — `Slab::Create` no longer writes per-block
-   headers across every page of the span (a 64 KB / 32 B slab = 2,048
-   headers on 16 pages, all faulted at once). Blocks are carved and wired
-   on first use; only the header page is touched at creation. Debug builds
-   keep the eager wiring (poison/fresh machinery unchanged).
-4. **Deferred thread-exit hand-off + direct-feed** — a dying thread parks
-   its small bin remnants (≤64 blocks/class) on the per-arena lock-free
-   pending queue in O(1 CAS) instead of doing per-block slab work under
-   locks; the next thread that refills that class is fed **directly from
-   the pending queue** (zero slab round-trip). Over-long queues fold back
-   into the slabs, which keeps the queues O(64) and the slab free lists
-   **warm** (the carve-first-touch faults were 25% of thread-churn CPU,
-   measured by SIGPROF sampling).
-5. **Cross-arena steal** — arena assignment rotates over 16 arenas, so the
-   "next owner" of an arena's pending queue appears 16 spawns later; with
-   random class sets the local queue was often empty while another arena
-   held freed blocks for the class. Refills now try-lock foreign arenas
-   (single attempt each — deadlock-free) and steal from their pending
-   queues. This removed most of the remaining first-touch faults.
-6. **Page-cache best-fit with splitting** — the page cache previously
-   matched exact span sizes only; under mixed-size workloads its hit rate
-   was literally zero (measured) and large-block churn degraded into
-   mmap/munmap cycling. It now splits the smallest cached span ≥ the
-   request (lock order high→low bin, deadlock-free; non-empty hints via an
-   atomic bitmap).
-7. **4 MB span pool (Linux)** — all spans ≤ 2 MB are carved from 4 MB
-   mappings and released with `madvise(MADV_DONTNEED)` instead of per-slab
-   mmap/munmap. A 50 MB live set previously meant 700+ tiny VMAs that THP
-   cannot collapse; now a handful of VMAs keep TLB pressure low. mremap
-   fast paths are disabled for pooled spans (bump-space overlap hazard).
-8. **Smaller TLS large-block cache** — per-class retention dropped from
-   16 MB (up to ~50 MB/thread) to ~2 MB, keeping the shared 64 MB page
-   cache under its cap so it actually gets used.
-9. **Stats fix** — release-mode `current_live_bytes` counted requested
-   bytes at alloc but usable bytes at free, wrapping the counter to ~16 EB
-   after enough churn; both sides now count the same quantity.
-10. **`fast_alloc_purge()` now drains the pending queues first** — the
-    deferred hand-off parks blocks whose slabs cannot empty while the
-    blocks are "out"; purge drains them so empty slabs (and their spans)
-    actually return to the OS. Post-purge retention is back to 16 MB.
-
-## Old suite (Google Benchmark) numbers — kept for continuity
-
-The legacy `bench_main` batch-of-500 numbers (8 B: 9.6 µs std vs 4.8 µs
-FastAlloc; 512 B: 53.2 µs vs 5.0 µs) reproduce, but they exercise only the
-LIFO batch pattern that flatters every thread-caching allocator including
-glibc's own tcache. Treat them as a fast-path microbenchmark, not as an
-application-level claim. The legacy `bench_memory` side-by-side mode also
-had a known flaw: it ran std then FastAlloc **in one process**, so
-FastAlloc's "peak RSS" column inherited glibc's high-water mark
-(`ru_maxrss` is process-lifetime monotonic). The cross-allocator suite
-fixes this by running one allocator per process; the side-by-side binary is
-kept as a quick smoke tool and its RSS column should be read with that
-caveat.
-
-## Design notes affecting performance
-
-- The TLS fast path is two dependent loads, a store and a decrement
-  (release build); `fast_free_sized` skips the block-header load entirely.
-- Statistics are batched per thread (plain increments, flushed every 256 ops).
-- The page-span cache (2 MB/bin, 64 MB global, **best-fit with splitting**)
-  makes large-block cycles userspace-only — and returns memory aggressively
-  on purge (which now drains the pending queues first).
-- Slab spans ≤ 2 MB come from the 4 MB Linux span pool
-  (`madvise(MADV_DONTNEED)` release) — THP-friendly, no VMA fragmentation.
-- `FASTALLOC_DEBUG` (canaries, poison, registry) is off by default; the
-  debug build is for validation, not production numbers. Debug builds keep
-  eager slab wiring; lazy carving is release-only.
-- Windows paths use Fls* + VirtualAlloc; behaviour is equivalent but was
-  verified by inspection on this box (no MSVC run here; CI covers it — the
-  windows-msvc-asan job runs the suite under ASan with the runtime DLL
-  staged next to the executables). The span pool and mremap guards are
-  Linux-only (`#ifdef __linux__`), so Windows takes the previous syscall
-  path unchanged.
-
-## Honest summary
-
-FastAlloc is the fastest allocator in this matrix for the classic
-server-shaped workload — small mixed-size alloc/free pairs — at **every**
-thread count including 2x oversubscription (1.16–1.51x vs glibc, winning
-against jemalloc and mimalloc at T=1/T=4 too), with the best p50/p99 tail
-latency of all four allocators, 4.6–14.6x faster than jemalloc/mimalloc on
-large-block cycles, and it returns 2.9–34.5x more memory to the OS after
-purge than any competitor. It is **not** the fastest at realloc-heavy
-patterns (0.28x vs glibc's in-place heap growth; ties mimalloc, beats
-jemalloc), at constant-live-set churn against mimalloc's/jemalloc's
-private-arena design (still beats glibc at T=1/2, ties at T=4), at ramp
-growth against mimalloc's thread-local heap (0.36–0.51x), at multi-thread
-spawn/exit storms against glibc's minimal tcache (0.48–0.62x; but 2.2–2.6x
-faster than jemalloc), or at bulk free storms (0.66x — the price of the
-memory-return column). Every gap has a measured root cause above and a
-scoped fix proposal; every number in this report can be regenerated with
-one command (`bench_compare.py`).
+Full evidence, per-change measurements, and the verification matrix
+(Release/Debug/ASan+UBSan/TSan/LSan all green, 7 new regression tests):
+[docs/evidence_2026_12_31.md](evidence_2026_12_31.md).

@@ -38,7 +38,15 @@ By storing the `class_index` directly in the block's header padding during Slab 
 
 ## 2. Concurrency Strategy
 
-Standard allocators protect their arenas with global mutexes. FastAlloc reduces synchronization via thread-local caching and targeted lock-free structures: the per-class pending-return queues are lock-free MPSC (Treiber-stack handoff, release/acquire CAS), the TLS fast path is wait-free, while arena slab lists use short-held spinlocks with exponential backoff. (Accuracy note: only the pending queues and TLS path are lock-free; the arena lists are spinlock-protected.)
+Standard allocators protect their arenas with global mutexes. FastAlloc reduces synchronization via thread-local caching and targeted lock-free structures: the per-class pending-return queues are lock-free MPSC (Treiber-stack handoff, release/acquire CAS), the TLS fast path is wait-free, while arena slab lists use short-held adaptive locks (`FastLock`: one compare-exchange when uncontended, a brief spin when the holder is running, and a futex wait on Linux when it is not). (Accuracy note: only the pending queues and TLS path are lock-free; the arena lists are lock-protected.)
+
+`FastLock` exists because a pure spin-then-`sched_yield` loop degrades
+catastrophically when the OS deschedules a lock holder on an oversubscribed
+machine: every other thread burns whole scheduling quanta retrying. The
+futex fallback sleeps the waiters through exactly that window. A refill's
+cross-arena steal additionally consults a per-class hint word (bit i set
+while arena i's pending queue may hold stock), so a miss touches the few
+arenas that actually hold blocks instead of trying up to 15 locks.
 
 ### Wait-Free Fast Path & Native TLS (`FAST_THREAD_LOCAL`)
 By utilizing native Thread-Local Storage segment registers (`__declspec(thread)` on Windows/MSVC, `__thread` on GCC/Clang), thread-specific block caches bypass thread-local emulation wrappers (`__emutls_get_address`) and mutex locks completely.
@@ -67,14 +75,46 @@ std::array<CacheBin, NUM_SIZE_CLASSES> bins_{};
 ```
 Interleaving the head pointer and active count ensures both values are fetched from memory in a single 64-byte L1 cache line transfer, halving cache-miss overheads during stack push/pop operations.
 
-### Out-of-Lock OS Allocation & Aggressive Unmapping
-Critical OS-memory calls inside the arena layer are bounded: page-span inserts/removes go through the in-memory page cache, so `mmap`/`munmap`/`VirtualAlloc`/`VirtualFree` are reached only on a cache miss or overflow (slow paths). Note: slab-span allocation and empty-slab release DO occur while holding a per-class arena spinlock (`AllocateBatch`/`ProcessBatchLocked` call `AllocateNewSlab`/`PageHeapFree` under `class_locks_`), so a slow OS call can stall that one (class, arena) stripe; other classes/arenas remain available, and the page cache absorbs most release traffic. FastAlloc returns empty slabs aggressively; the measured footprint after purge is often smaller than `malloc`.
+### Out-of-Lock OS Allocation, Deferred Span Release
+Critical OS-memory calls inside the arena layer are bounded: page-span inserts/removes go through the in-memory page cache, so `mmap`/`munmap`/`VirtualAlloc`/`VirtualFree` are reached only on a cache miss or overflow (slow paths). Note: slab-span allocation and empty-slab release DO occur while holding a per-class arena lock (`AllocateBatch`/`ProcessBatchLocked` call `AllocateNewSlab`/`PageHeapFree` under `class_locks_`), so a slow OS call can stall that one (class, arena) stripe; other classes/arenas remain available, and the page cache absorbs most release traffic. FastAlloc returns empty slabs aggressively; the measured footprint after purge is often smaller than `malloc`.
 
-### Exponential Spinlock Backoff
-Global stripe locks implement exponential backoff with `std::this_thread::yield()`, drastically reducing cache-line bouncing and improving stability under extreme multi-core contention.
+Pooled span releases are additionally deferred and range-merged (Linux span
+pool): because the pool carves spans bump-style, spans freed in roughly
+allocation order are adjacent, so each chunk keeps one pending decommit
+range that a freed span extends. A bulk free therefore issues one
+`madvise(MADV_DONTNEED)` per contiguous run instead of one per span (the
+1M-object overhead workload's free phase previously issued ~9,500). The
+pending bytes are bounded (64 MB) and `fast_alloc_purge()` flushes every
+range in the same call. Chunks serving slab spans (>= 64 KB, densely
+touched: every block writes a header) keep transparent huge pages; chunks
+serving large-object spans (< 64 KB, sparsely touched) are
+MADV_NOHUGEPAGE, so an 8-byte touch of an 8 KB span does not fault a
+resident 2 MB huge page (measured +86 MB RSS on the overhead workload
+when all chunks were THP-enabled).
+
+### Adaptive Locks (spin -> futex)
+Global stripe locks (`FastLock`) take the fast path with a single
+compare-exchange, spin briefly (the critical sections are tens of
+nanoseconds when the holder is running), and then wait on a futex (Linux),
+so a descheduled holder no longer burns the other threads' quanta. On
+platforms without futex support the previous spin-then-yield behaviour is
+kept.
 
 ### Per-Stripe Lock-Free Handoff
 Dying threads and heavily contended thread queues return memory via 16 isolated, per-stripe lock-free MPSC `pending_returns_` queues, eliminating O(N^2) overhead.
+
+### Warm Thread-Cache Recycling
+A retiring thread's cache is parked in a 32-slot pool and re-used by a
+later thread. A parked cache admitted to the pool KEEPS a bounded stock of
+free blocks (<= 64 per class, <= 256 KB per cache): the next owner starts
+with warm bins and typically never refills - the dominant per-thread cost
+of short-lived thread churn (~53 class refills per spawned thread, each a
+lock plus a batch walk). A cache that gets no pool slot fully flushes
+first, because munmap'ing storage that still references free blocks would
+strand them: their slabs could never empty again. The size-aware initial
+refill (16 blocks for small classes, 4 for >= 1 KB, 2 for >= 4 KB) keeps a
+first-touch of a large class from yanking 32-64 KB through the refill for
+one or two uses.
 
 ---
 

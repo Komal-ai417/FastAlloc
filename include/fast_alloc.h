@@ -75,6 +75,16 @@ void* fast_calloc(std::size_t num, std::size_t size);
  * Returns nullptr (errno EINVAL) for a pointer that is not a live block of
  * this allocator, leaving it alone; nullptr (ENOMEM) when the memory cannot
  * be obtained, leaving the block untouched.
+ *
+ * Growth policy (release builds): a growth that cannot happen in place
+ * allocates the new block with room for 2x the new request (capped at the
+ * 8 KB small-block ceiling), so the next geometric growth (1.5x-2x per
+ * step, the pattern of std::vector/std::string and repeated up-sizing)
+ * finds room in place instead of copying again. A resize that still fits
+ * within that room keeps its pointer and never copies; a block is moved to
+ * a smaller class only when the request falls below half its block size.
+ * The extra room is bounded internal fragmentation on blocks that GREW
+ * through realloc; plain fast_malloc never over-allocates.
  */
 void* fast_realloc(void* ptr, std::size_t new_size);
 
@@ -148,6 +158,14 @@ void fast_alloc_dump_leaks();
  * slabs emptied this way are released too. Blocks and large spans still held
  * in thread caches are not touched, and neither are slabs with live blocks;
  * fast_alloc_purge_thread_cache() flushes the calling thread's caches.
+ *
+ * Pooled span releases (Linux span pool) are deferred and range-merged - a
+ * freed span's pages are dropped with one madvise per contiguous run, not
+ * one per span. fast_alloc_purge() flushes every deferred range in the same
+ * call, so a purge returns all of it. Retired thread caches parked in the
+ * recycling pool (up to 32) may keep a bounded stock of free blocks (up to
+ * 256 KB each) for the next thread that recycles the cache; purge does not
+ * touch those, like the caches of live threads.
  */
 void fast_alloc_purge();
 

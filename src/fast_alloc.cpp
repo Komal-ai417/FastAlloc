@@ -959,8 +959,18 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
     if (new_size <= old_size) {
         bool should_shrink = false;
         if (FAST_LIKELY(!is_large)) {
+            // Shrink-copy only when the memory actually warrants it: the
+            // new class would hold the request in less than HALF the
+            // current block. A resize that stays within half keeps its
+            // block in place - in particular a block that carries growth
+            // slack (allocated at 2x its request, see the copy path below)
+            // is not shrunk right back for a resize that still fits within
+            // that slack; a "shrink" of one or two size classes saved at
+            // most a few hundred bytes and paid a full copy plus a bin
+            // round-trip. Below half, the copy reclaims at least the
+            // block's own size.
             std::size_t new_class_index = RequestToClass(new_size);
-            if (block->class_index > new_class_index + 1)
+            if (ClassIndexToSize(new_class_index) * 2 <= ClassIndexToSize(block->class_index))
                 should_shrink = true;
         } else {
             std::size_t page_size = EffectivePageSize();
@@ -1209,6 +1219,58 @@ void* fast_realloc(void* ptr, std::size_t new_size) {
     }
 
     // ---- Generic path: allocate, copy, free --------------------------------
+#if !FASTALLOC_DEBUG_ENABLED
+    // Fast sub-path (release builds) for small->small resizes (the
+    // vector/string-like pattern): the old block was validated above, so
+    // the new block is taken from its class's TLS bin and the old one
+    // returned to its bin directly, skipping the second full entry
+    // validation a fast_malloc + fast_free pair would run. Debug builds
+    // keep the generic path: its full canary/red-zone/registry validation
+    // of the old block is worth more there than the saved nanoseconds.
+    if (FAST_LIKELY(!is_large) && FAST_LIKELY(new_size <= MaxSmallRequest())) {
+        // Amortized-growth slack: a GROWTH copy allocates for 2x the new
+        // request (capped at the small-block maximum), so the next growth
+        // of a geometrically growing buffer (1.5x-2x per step, the pattern
+        // of std::vector/std::string and of repeated realloc up-sizing)
+        // finds room in place instead of copying again. The slack costs at
+        // most one extra size class of internal fragmentation on blocks
+        // that GREW through realloc, is bounded by the 8 KB small-block
+        // ceiling, and never applies to plain fast_malloc. Shrinks and
+        // same-class resizes take no slack.
+        std::size_t slack_size = new_size;
+        if (FAST_LIKELY(new_size > old_size)) {
+            if (new_size <= (MaxSmallRequest() >> 1))
+                slack_size = new_size << 1;
+            else
+                slack_size = MaxSmallRequest(); // 2x would overflow the slab path
+        }
+        const std::size_t new_class = RequestToClass(slack_size);
+        TLSCache& tls = TLSCache::GetFast();
+        FreeBlock* new_block = static_cast<FreeBlock*>(tls.AllocateBlock(new_class));
+        if (FAST_LIKELY(new_block != nullptr)) {
+            void* new_ptr = reinterpret_cast<char*>(new_block) + USER_OFFSET;
+            if (FAST_UNLIKELY(!IsPlausibleUserPtr(new_ptr))) {
+                ReportWildReturnValue(new_ptr);
+                return ReportAllocationFailure();
+            }
+            // Copy the smaller of the two sizes: the old usable size for a
+            // growth (the requested size is not stored; the bytes run to
+            // the class limit), the new size for a shrink (the new block is
+            // the smaller one).
+            std::memcpy(new_ptr, ptr, (old_size < new_size) ? old_size : new_size);
+            const std::size_t old_class = block->class_index;
+            if (tls.DeallocateBlock(old_class, block)) {
+                tls.CountSmallFree(UsableSize(old_class));
+            }
+            tls.CountSmallAlloc(UsableSize(new_class));
+            return new_ptr;
+        }
+        // The bin refill failed (allocation failure): report ENOMEM; the
+        // old block stays live and untouched.
+        return ReportAllocationFailure();
+    }
+#endif // !FASTALLOC_DEBUG_ENABLED
+
     void* new_ptr = fast_malloc(new_size);
     // The old block stays live and unchanged; ENOMEM is what a failed
     // resize reports.

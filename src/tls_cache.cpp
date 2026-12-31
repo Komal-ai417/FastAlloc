@@ -94,52 +94,61 @@ namespace {
 constexpr std::size_t kCachePoolCap = 32;
 
 struct CachePool {
-    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    FastLock lock;
     TLSCache* slots[kCachePoolCap]{};
+    // Number of reserved slots: parked caches plus in-flight reservations
+    // (a retiring thread that reserved a slot but has not parked its cache
+    // yet). A null entry below 'count' is an in-flight reservation.
     std::atomic<std::size_t> count{0}; // relaxed: fast-path emptiness hint + locked truth
 
-    void Push(TLSCache* c) {
-        // Spin briefly; thread exit is rare enough that contention here is
-        // negligible and a plain lock avoids the ABA hazards of a lock-free
-        // Treiber stack with recycled nodes.
-        int spins = 0;
-        while (lock.test_and_set(std::memory_order_acquire)) {
-            if (++spins > 64) {
-                std::this_thread::yield();
-                spins = 0;
-            } else
-                FAST_CPU_PAUSE();
-        }
-        if (count.load(std::memory_order_relaxed) < kCachePoolCap) {
-            slots[count.load(std::memory_order_relaxed)] = c;
+    void AcquirePoolLock() {
+        lock.lock();
+    }
+
+    // Reserves one pool slot. The caller MUST later park its cache with
+    // ParkReserved(); a cache parked with retained free blocks must never
+    // reach the "pool full -> munmap" path, so admission is decided BEFORE
+    // the retiring cache decides what to keep (see TLSCache::Retire).
+    bool TryReserve() {
+        AcquirePoolLock();
+        const bool ok = count.load(std::memory_order_relaxed) < kCachePoolCap;
+        if (ok)
             count.fetch_add(1, std::memory_order_relaxed);
-            lock.clear(std::memory_order_release);
-        } else {
-            lock.clear(std::memory_order_release);
-            std::size_t page_size = OSMemory::GetPageSize();
-            std::size_t alloc_size = (sizeof(TLSCache) + page_size - 1) & ~(page_size - 1);
-            OSMemory::FreePages(c, alloc_size);
-        }
+        lock.unlock();
+        return ok;
+    }
+
+    // Parks the cache into the slot reserved by TryReserve().
+    void ParkReserved(TLSCache* c) {
+        AcquirePoolLock();
+        const std::size_t n = count.load(std::memory_order_relaxed);
+        slots[(n > 0 ? n : 1) - 1] = c;
+        lock.unlock();
     }
 
     TLSCache* Pop() {
         if (count.load(std::memory_order_relaxed) == 0)
             return nullptr; // hint, racy-safe
         TLSCache* c = nullptr;
-        int spins = 0;
-        while (lock.test_and_set(std::memory_order_acquire)) {
-            if (++spins > 64) {
-                std::this_thread::yield();
-                spins = 0;
-            } else
-                FAST_CPU_PAUSE();
-        }
+        AcquirePoolLock();
         std::size_t n = count.load(std::memory_order_relaxed);
-        if (n > 0) {
+        while (n > 0) {
             c = slots[n - 1];
-            count.store(n - 1, std::memory_order_relaxed);
+            if (c)
+                break;
+            --n; // in-flight reservation: skip
         }
-        lock.clear(std::memory_order_release);
+        if (c) {
+            slots[n - 1] = nullptr;
+            // Trim the count past popped and in-flight slots.
+            std::size_t m = n - 1;
+            while (m > 0 && slots[m - 1] == nullptr)
+                --m;
+            count.store(m == 0 && slots[0] == nullptr ? 0 : m, std::memory_order_relaxed);
+        } else {
+            count.store(0, std::memory_order_relaxed);
+        }
+        lock.unlock();
         return c;
     }
 };
@@ -151,19 +160,33 @@ CachePool& CachePoolInstance() {
     return *pool;
 }
 
-// Park a retired cache in the pool or return to the OS.
-// flushed_ok == false is the shutdown path: the destructor was skipped
-// (other statics may be mid-teardown) and the raw storage is freed
-// directly. VirtualFree / munmap are exit-safe, and the pool is never used
-// - no thread will ever recycle this cache again.
-void RecycleOrFreeCache(TLSCache* cache, bool flushed_ok) {
-    if (flushed_ok) {
-        CachePoolInstance().Push(cache);
-        return;
-    }
+// Retire a cache at thread exit and park it in the pool, or release it.
+//
+// A cache that gets a pool slot may KEEP a bounded stock of free blocks in
+// its bins (TLSCache::Retire): the next owner of the recycled cache starts
+// with warm blocks and typically never refills - the measured dominant cost
+// of short-lived thread churn. A cache without a slot fully flushes first,
+// because munmap'ing storage that still references free blocks would strand
+// them: their slabs can never empty again.
+//
+// shutting_down == true is the shutdown path: the flush is skipped (other
+// statics may be mid-teardown) and the raw storage is freed directly.
+// VirtualFree / munmap are exit-safe, and the pool is never used - no
+// thread will ever recycle this cache again.
+void RetireAndRecycleCache(TLSCache* cache, bool shutting_down) {
     std::size_t page_size = OSMemory::GetPageSize();
     std::size_t alloc_size = (sizeof(TLSCache) + page_size - 1) & ~(page_size - 1);
-    OSMemory::FreePages(cache, alloc_size);
+    if (FAST_UNLIKELY(shutting_down)) {
+        OSMemory::FreePages(cache, alloc_size);
+        return;
+    }
+    const bool reserved = CachePoolInstance().TryReserve();
+    cache->Retire(/*keep_blocks=*/reserved);
+    if (FAST_LIKELY(reserved)) {
+        CachePoolInstance().ParkReserved(cache);
+    } else {
+        OSMemory::FreePages(cache, alloc_size);
+    }
 }
 
 } // namespace
@@ -177,20 +200,14 @@ DWORD TLSCache::tls_key_ = FLS_OUT_OF_INDEXES;
 static void WINAPI FlsCleanupCallback(PVOID ptr) {
     if (ptr) {
         TLSCache* cache = static_cast<TLSCache*>(ptr);
-        bool process_exiting = GlobalHeap::GetInstance().IsShuttingDown();
-        bool flushed_ok = true;
-        if (!process_exiting) {
-            cache->~TLSCache(); // flush cached blocks back to the global heap
-        } else {
-            // Shutting down: skip the flush (statics may be mid-teardown);
-            // the storage is freed directly by RecycleOrFreeCache.
-            // VirtualFree is one of the exit-safe calls; the pool is never
-            // parked into (no thread will reuse a cache).
-            flushed_ok = false;
-        }
+        const bool process_exiting = GlobalHeap::GetInstance().IsShuttingDown();
+        // Shutting down: skip the flush (statics may be mid-teardown); the
+        // storage is freed directly by RetireAndRecycleCache. VirtualFree is
+        // one of the exit-safe calls; the pool is never parked into (no
+        // thread will reuse a cache).
         fast_path_cache = nullptr;
         stats::CountTlsDestroy();
-        RecycleOrFreeCache(cache, flushed_ok);
+        RetireAndRecycleCache(cache, process_exiting);
     }
 }
 
@@ -208,20 +225,14 @@ pthread_key_t TLSCache::tls_key_;
 void TLSCache::TlsDestructor(void* ptr) {
     if (ptr) {
         TLSCache* cache = static_cast<TLSCache*>(ptr);
-        bool process_exiting = GlobalHeap::GetInstance().IsShuttingDown();
-        bool flushed_ok = true;
-        if (!process_exiting) {
-            cache->~TLSCache(); // flush cached blocks back to the global heap
-        } else {
-            // Shutting down: skip the flush (statics may be mid-teardown);
-            // the storage is freed directly by RecycleOrFreeCache. Pthread
-            // key destructors run on the exiting thread itself, so the
-            // direct munmap carries no reaper hazard.
-            flushed_ok = false;
-        }
+        const bool process_exiting = GlobalHeap::GetInstance().IsShuttingDown();
+        // Shutting down: skip the flush (statics may be mid-teardown); the
+        // storage is freed directly by RetireAndRecycleCache. Pthread key
+        // destructors run on the exiting thread itself, so the direct
+        // munmap carries no reaper hazard.
         fast_path_cache = nullptr;
         stats::CountTlsDestroy();
-        RecycleOrFreeCache(cache, flushed_ok);
+        RetireAndRecycleCache(cache, process_exiting);
     }
 }
 
@@ -254,6 +265,28 @@ TLSCache::TLSCache()
 #endif
 }
 
+void TLSCache::RecycleInit() {
+    // Re-initialization of a cache from the recycling pool. Retire()
+    // already left the cache in a fully consistent state: flushed bins
+    // zeroed, KEPT bins holding their bounded stock of free blocks (valid:
+    // stamped free, in no other container), large arrays empty, stats
+    // published. Re-running the constructor's ~9 KB of default member
+    // initializers would zero the kept stock (and is measured cost in the
+    // thread-churn path). Only the per-instance decisions are redone: a
+    // fresh arena from the rotation, fresh state stamps (process-wide
+    // constants today; re-deriving keeps this correct if that changes), and
+    // the creation counter.
+    arena_index_ = GlobalHeap::GetInstance().GetNextArena();
+#if !FASTALLOC_DEBUG_ENABLED
+    live_stamp_ = BlockLiveStamp();
+    free_stamp_ = BlockFreeStamp();
+#endif
+    stats::CountTlsCreate();
+#if FASTALLOC_LOGGING_ENABLED
+    LogEvent(LogLevel::Debug, "tls-recycle", "cache=%p arena=%u", (void*)this, arena_index_);
+#endif
+}
+
 TLSCache& TLSCache::GetSlow() {
     static bool key_init = [] {
         InitTlsKey();
@@ -269,10 +302,19 @@ TLSCache& TLSCache::GetSlow() {
     }
     std::size_t page_size = OSMemory::GetPageSize();
     std::size_t alloc_size = (sizeof(TLSCache) + page_size - 1) & ~(page_size - 1);
-    // Recycle a retired cache when possible: no mmap, no first-touch faults.
-    void* mem = CachePoolInstance().Pop();
-    if (!mem)
-        mem = OSMemory::AllocatePages(alloc_size);
+    // Recycle a retired cache when possible: no mmap, no first-touch faults,
+    // and no redundant re-initialization of the arrays the destructor
+    // already left zeroed (see RecycleInit).
+    if (TLSCache* recycled = CachePoolInstance().Pop()) {
+        recycled->RecycleInit();
+        if (FAST_UNLIKELY(!FlsSetValue(tls_key_, recycled))) {
+            std::fprintf(stderr, "FastAlloc ERROR: FlsSetValue failed; thread cache will not "
+                                 "be reclaimed at thread exit (memory retention).\n");
+        }
+        fast_path_cache = recycled;
+        return *recycled;
+    }
+    void* mem = OSMemory::AllocatePages(alloc_size);
     if (FAST_UNLIKELY(!mem)) {
         std::fprintf(stderr, "FastAlloc FATAL: cannot map memory for thread cache - aborting.\n");
         std::abort();
@@ -294,10 +336,20 @@ TLSCache& TLSCache::GetSlow() {
     }
     std::size_t page_size = OSMemory::GetPageSize();
     std::size_t alloc_size = (sizeof(TLSCache) + page_size - 1) & ~(page_size - 1);
-    // Recycle a retired cache when possible: no mmap, no first-touch faults.
-    void* mem = CachePoolInstance().Pop();
-    if (!mem)
-        mem = OSMemory::AllocatePages(alloc_size);
+    // Recycle a retired cache when possible: no mmap, no first-touch faults,
+    // and no redundant re-initialization of the arrays the destructor
+    // already left zeroed (see RecycleInit).
+    if (TLSCache* recycled = CachePoolInstance().Pop()) {
+        recycled->RecycleInit();
+        if (FAST_UNLIKELY(pthread_setspecific(tls_key_, recycled) != 0)) {
+            std::fprintf(stderr,
+                         "FastAlloc ERROR: pthread_setspecific failed; thread cache "
+                         "will not be reclaimed at thread exit (memory retention).\n");
+        }
+        fast_path_cache = recycled;
+        return *recycled;
+    }
+    void* mem = OSMemory::AllocatePages(alloc_size);
     if (FAST_UNLIKELY(!mem)) {
         std::fprintf(stderr, "FastAlloc FATAL: cannot mmap memory for thread cache - aborting.\n");
         std::abort();
@@ -317,11 +369,6 @@ TLSCache& TLSCache::GetSlow() {
 #endif
 }
 
-TLSCache::~TLSCache() {
-    FlushStats();
-    FlushToGlobalHeap();
-}
-
 void TLSCache::FlushStats() {
     if (stats_.ops == 0)
         return;
@@ -331,6 +378,71 @@ void TLSCache::FlushStats() {
     stats::CountLargeFree(stats_.large_frees, stats_.large_free_bytes);
     stats::CountRealloc(stats_.reallocs);
     stats_ = LocalStats{};
+}
+
+void TLSCache::Retire(bool keep_blocks) {
+    // Thread-exit retirement. Flushing every bin means the next thread that
+    // touches these classes refills from scratch: a class lock, a pending
+    // feed walk and a re-park walk per class, ~50 classes for a short-lived
+    // worker - the measured dominant cost of thread churn. A cache admitted
+    // to the recycling pool instead KEEPS a bounded stock of free blocks:
+    // the next owner pops them with zero slab work, and its own frees
+    // replenish the stock for the generation after it (malloc/free pairs
+    // leave the bin count unchanged). The keep is bounded twice - no more
+    // than kRecycleKeepBlocks per bin (matching the deferred-return cutoff)
+    // and kRecycleKeepBytes per cache - so pooled caches park at most
+    // kCachePoolCap * kRecycleKeepBytes (32 * 256 KB = 8 MB) of reusable
+    // blocks process-wide. Bins outside the bounds take the usual paths:
+    // small remnants to the lock-free pending queues, big bins into their
+    // slabs (so those actually drain and empty slabs reach the page cache).
+    //
+    // Kept blocks stay valid free blocks of live slabs: stamped free, in no
+    // other free container, and reachable only through this cache, exactly
+    // like the bins of a live thread. fast_alloc_purge() does not touch
+    // thread caches, parked ones included (documented in fast_alloc.h).
+    constexpr uint32_t kDeferMaxBin = 64;
+    constexpr uint32_t kRecycleKeepBlocks = 64;
+    constexpr std::size_t kRecycleKeepBytes = 256 * 1024;
+    FlushStats();
+    std::size_t kept_bytes = 0;
+    for (std::size_t i = 0; i < NUM_SIZE_CLASSES; ++i) {
+        if (!bins_[i].head)
+            continue;
+#if FASTALLOC_DEBUG_ENABLED
+        AuditBin(i);
+#endif
+        const bool keep = keep_blocks && bins_[i].count <= kRecycleKeepBlocks &&
+                          (static_cast<std::size_t>(bins_[i].count) * ClassIndexToSize(i)) <=
+                              kRecycleKeepBytes - kept_bytes;
+        if (keep) {
+            kept_bytes += static_cast<std::size_t>(bins_[i].count) * ClassIndexToSize(i);
+            // The ramp restarts for the next owner (its first miss, if any,
+            // asks small again).
+            bins_[i].next_refill = 0;
+            continue;
+        }
+        if (bins_[i].count <= kDeferMaxBin) {
+            // Lock-free deferred hand-off: the dying thread parks the bin
+            // list on the per-arena pending queue without taking any class
+            // lock or doing per-block slab work.
+            GlobalHeap::GetInstance().DeferBinToPending(i, bins_[i].head);
+        } else {
+            GlobalHeap::GetInstance().DeallocateBatchClass(i, bins_[i].head);
+        }
+        bins_[i].head = nullptr;
+        bins_[i].count = 0;
+        bins_[i].next_refill = 0;
+    }
+    for (std::size_t i = 0; i < NUM_LARGE_CLASSES; ++i) {
+        LargeFreeEntry* entry = large_free_bins_[i];
+        while (entry) {
+            LargeFreeEntry* next = entry->next;
+            GlobalHeap::GetInstance().DeallocateLarge(entry, entry->alloc_size);
+            entry = next;
+        }
+        large_free_bins_[i] = nullptr;
+        large_counts_[i] = 0;
+    }
 }
 
 void TLSCache::FlushToGlobalHeap() {
@@ -408,8 +520,17 @@ void* TLSCache::AllocateBlockSlow(std::size_t class_index) {
     // max_cache/2.
     CacheBin& bin = bins_[class_index];
     std::size_t target_count = bin.next_refill;
-    if (target_count == 0)
-        target_count = 16; // kInitialRefill
+    if (target_count == 0) {
+        // Size-aware initial refill. The size mix of a short-lived thread
+        // touches a handful of small classes many times, but one or two
+        // blocks of each of dozens of large classes: pulling 16 blocks of
+        // 2-4 KB for a single use yanks 32-64 KB through the refill and
+        // pushes the surplus back out at exit. Large classes start small;
+        // the doubling ramp still reaches the full batch for steady users
+        // within a few misses.
+        const std::size_t block_size = ClassIndexToSize(class_index);
+        target_count = block_size >= 4096 ? 2 : (block_size >= 1024 ? 4 : 16);
+    }
     std::size_t hard_cap = max_cache / 2;
     if (hard_cap == 0)
         hard_cap = 1;
@@ -599,20 +720,13 @@ std::size_t AuditCurrentThreadCache(const void* lo, const void* hi) {
     TLSCache* snapshot[kCachePoolCap];
     std::size_t n = 0;
     {
-        int spins = 0;
-        while (pool.lock.test_and_set(std::memory_order_acquire)) {
-            if (++spins > 64) {
-                std::this_thread::yield();
-                spins = 0;
-            } else
-                FAST_CPU_PAUSE();
-        }
+        pool.lock.lock();
         n = pool.count.load(std::memory_order_relaxed);
         if (n > kCachePoolCap)
             n = kCachePoolCap;
         for (std::size_t i = 0; i < n; ++i)
             snapshot[i] = pool.slots[i];
-        pool.lock.clear(std::memory_order_release);
+        pool.lock.unlock();
     }
     // Report outside the lock: the audit prints to stderr, and holding the
     // pool spinlock across I/O would serialize thread churn against it.

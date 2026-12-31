@@ -739,6 +739,12 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
     std::vector<SpscRing> ring_store((size_t)P);
     std::atomic<bool> producers_done{false};
     std::atomic<uint64_t> freed_count{0};
+    // Common ready/start gate: no producer may allocate before the timer
+    // starts (work completed outside the measured interval would inflate
+    // the throughput). Every producer announces readiness; the timer opens
+    // the gate only when all of them are waiting on it.
+    std::atomic<uint32_t> producers_ready{0};
+    std::atomic<bool> producers_go{false};
     uint64_t per_producer = ops / (uint64_t)P;
     // Exact accounting: producers push exactly P*per_producer blocks, and the
     // consumer exits only after freeing that many. (Plain 'ops' could exceed
@@ -777,6 +783,10 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
         for (int i = 0; i < P; ++i)
             producers.emplace_back([&, i]() {
                 FastRng rng(g_cfg.seed ^ (0x85EBCA6Bull * (uint64_t)(i + 1)));
+                // Ready before the gate; no allocator call runs until go.
+                producers_ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!producers_go.load(std::memory_order_acquire))
+                    cpu_relax();
                 for (uint64_t n = 0; n < per_producer; ++n) {
                     std::size_t sz = next_size(DIST_REALISTIC, rng);
                     if (sz < 8)
@@ -787,8 +797,12 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
                         cpu_relax();
                 }
             });
-        // measure from the moment producers start
+        // All producers parked at the gate: open it under the timer, so no
+        // counted operation can run outside the measured interval.
+        while (producers_ready.load(std::memory_order_acquire) < (uint32_t)P)
+            cpu_relax();
         uint64_t t0 = now_ns();
+        producers_go.store(true, std::memory_order_release);
         for (auto& t : producers)
             t.join();
         producers_done.store(true, std::memory_order_release);
@@ -917,60 +931,73 @@ static RepResult run_large(int threads, uint64_t ops) {
 // are tagged and verified after every step (realloc must preserve them).
 // Single-threaded by design (realloc contention is not the differentiator).
 
-static RepResult run_realloc_grow(uint64_t ops) {
+static RepResult run_realloc_grow(int threads, uint64_t ops) {
+    // Independent growth chains, one per requested thread, started together
+    // through the common gate (run_threaded). 1 op = one realloc step on any
+    // chain; --threads N therefore runs N chains in parallel instead of
+    // relabeling identical single-thread work (the previous behaviour).
     RepResult r;
     r.rss_start_mb = mb((double)current_rss_bytes());
     std::atomic<uint64_t> bad_tags{0};
+    std::atomic<uint64_t> done_total{0};
 
-    constexpr uint64_t kTagBase = 0xDEADBEEFull;
-    uint64_t t0 = now_ns();
-    uint64_t done = 0;
-    FastRng rng(g_cfg.seed ^ 0x5DEECE66Dull);
-    std::size_t init = 16;
-    void* p = g_api.malloc(init);
-    std::size_t cur = init;
-    // The tag counts steps WITHIN the current string: it restarts at 0 when
-    // the string restarts, so consecutive checks always compare against the
-    // tag the previous step of THIS string wrote.
-    std::size_t step = 0;
-    tag_store(p, cur, kTagBase + step);
-
-    while (done < ops) {
-        std::size_t want = cur + (cur >> 1) + 16; // 1.5x geometric
-        if (want > 8192) {                        // restart the string
-            g_api.free(p);
-            init = 16 + (std::size_t)(rng.next() % 16);
-            p = g_api.malloc(init);
-            cur = init;
-            step = 0;
-            tag_store(p, cur, kTagBase + step);
-            continue;
+    auto body = [&](GateDone* gd, uint64_t my_ops, uint32_t tid) {
+        constexpr uint64_t kTagBase = 0xDEADBEEFull;
+        FastRng rng(g_cfg.seed ^ 0x5DEECE66Dull ^ (0x9E3779B9ull * (uint64_t)(tid + 1)));
+        std::size_t init = 16;
+        void* p = g_api.malloc(init);
+        std::size_t cur = init;
+        // The tag counts steps WITHIN the current string: it restarts at 0
+        // when the string restarts, so consecutive checks always compare
+        // against the tag the previous step of THIS string wrote.
+        std::size_t step = 0;
+        uint64_t done = 0;
+        tag_store(p, cur, kTagBase + step);
+        if (gd) {
+            gd->arrive();
+            gd->wait_go();
         }
-        void* q = g_api.realloc(p, want);
-        if (!q && p) {
-            bad_tags.fetch_add(1);
-            break;
-        } // OOM -> bail
-        p = q;
-        cur = want;
-        // The OLD tag (written by the PREVIOUS step) must have survived the
-        // resize: check it BEFORE the new tag overwrites it. Checking only
-        // the newly written value would let a realloc that loses the payload
-        // pass unnoticed.
-        if (!tag_verify(p, 8, kTagBase + step))
-            bad_tags.fetch_add(1);
-        ++step;
-        tag_store(p, std::min(cur, (std::size_t)8), kTagBase + step);
-        if (!tag_verify(p, std::min(cur, (std::size_t)8), kTagBase + step))
-            bad_tags.fetch_add(1);
-        ++done;
-    }
-    g_api.free(p);
-    uint64_t t1 = now_ns();
+        while (done < my_ops) {
+            std::size_t want = cur + (cur >> 1) + 16; // 1.5x geometric
+            if (want > 8192) {                        // restart the string
+                g_api.free(p);
+                init = 16 + (std::size_t)(rng.next() % 16);
+                p = g_api.malloc(init);
+                cur = init;
+                step = 0;
+                tag_store(p, cur, kTagBase + step);
+                continue;
+            }
+            void* q = g_api.realloc(p, want);
+            if (!q && p) {
+                bad_tags.fetch_add(1);
+                break;
+            } // OOM -> bail
+            p = q;
+            cur = want;
+            // The OLD tag (written by the PREVIOUS step) must have survived
+            // the resize: check it BEFORE the new tag overwrites it.
+            if (!tag_verify(p, 8, kTagBase + step))
+                bad_tags.fetch_add(1);
+            ++step;
+            tag_store(p, std::min(cur, (std::size_t)8), kTagBase + step);
+            if (!tag_verify(p, std::min(cur, (std::size_t)8), kTagBase + step))
+                bad_tags.fetch_add(1);
+            ++done;
+        }
+        g_api.free(p);
+        done_total.fetch_add(done, std::memory_order_relaxed);
+        if (gd)
+            gd->mark_done();
+    };
 
-    // Untimed full-payload replay: grow one string with an offset-dependent
-    // pattern and verify the ENTIRE prefix after every step. The timed loop
-    // above checks tags; this replay proves the full payload survives.
+    uint64_t wall = run_threaded(threads, ops, body);
+    const uint64_t done = done_total.load();
+
+    // Untimed full-payload replay (single chain, main thread): grow one
+    // string with an offset-dependent pattern and verify the ENTIRE prefix
+    // after every step. The timed loop above checks tags; this replay proves
+    // the full payload survives.
     {
         unsigned char* rp = static_cast<unsigned char*>(g_api.malloc(16));
         std::size_t rcur = 16;
@@ -1003,12 +1030,17 @@ static RepResult run_realloc_grow(uint64_t ops) {
     }
 
     r.ops = done;
-    r.ns_per_op = (double)(t1 - t0) / (double)(done ? done : 1);
-    r.ops_per_sec = (double)done / ((double)(t1 - t0) / 1e9);
+    r.ns_per_op = (double)wall / (double)(done ? done : 1);
+    r.ops_per_sec = (double)done / ((double)wall / 1e9);
     r.checksum_ok = bad_tags.load() == 0;
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
-    r.note = "geometric 1.5x growth to 8KB, old tag + full-payload replay verified";
+    char nbuf[128];
+    std::snprintf(nbuf, sizeof nbuf,
+                  "%d chain(s), geometric 1.5x growth to 8KB, old tag + full-payload replay "
+                  "verified",
+                  threads);
+    r.note = nbuf;
     return r;
 }
 
@@ -1167,7 +1199,13 @@ static RepResult run_overhead(int threads) {
     double live_mb = mb((double)live.load());
     double rss_full = mb((double)current_rss_bytes());
     r.overhead_ratio = live.load() ? (double)current_rss_bytes() / (double)live.load() : -1;
-    r.native_resident_mb = mb(native_resident_bytes(&r.native_live_mb, &r.native_cache_mb));
+    {
+        double live = -1, cache = -1;
+        double resident = native_resident_bytes(&live, &cache);
+        r.native_resident_mb = mb(resident);
+        r.native_live_mb = mb(live);
+        r.native_cache_mb = mb(cache);
+    }
     double jem = (g_cfg.alloc == "std") ? jemalloc_resident_bytes() : -1;
     if (jem >= 0 && g_cfg.alloc == "std")
         r.native_resident_mb = mb(jem);
@@ -1503,7 +1541,7 @@ int main(int argc, char** argv) {
         else if (g_cfg.workload == "large")
             r = run_large(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "realloc-grow")
-            r = run_realloc_grow(rep_ops);
+            r = run_realloc_grow(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "overhead")
             r = run_overhead(g_cfg.threads);
         else {

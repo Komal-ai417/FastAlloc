@@ -202,21 +202,20 @@ cmake -B build -DFASTALLOC_BUILD_FUZZ=ON && cmake --build build --target fast_al
 *Note (honest, re-measured on a 2-vCPU VM vs glibc 2.41 /
 jemalloc 5.3.0 / mimalloc 2.1.7, median of 5, one allocator per process;
 CI's benchmark-matrix job compares against mimalloc v3.6.1):*
-FastAlloc **wins 20/33 throughput cells vs glibc, 21/33 vs jemalloc and
-12/33 vs mimalloc**. It is fastest in every small-block pair workload at
-every thread count (small-mixed 1.24–1.51x vs glibc; random 1–4096 B up to
-2.98x; ramp 1.54–1.94x; churn beats glibc at T=1/2 and ties at T=4), has the
-best p50/p99 tail latency of all four allocators, is 4.6–14.6x faster than
-jemalloc/mimalloc on large-block cycles, and retains **2.9x/10.7x/34.5x
-less RSS** than glibc/jemalloc/mimalloc after freeing 1M objects and
-purging (16.0 MB vs 46.7/171.8/552.2 MB). It is **not** fastest for
-realloc-heavy code (glibc 0.28x — contiguous heap grows in place; ties
-mimalloc, beats jemalloc 1.25x), for constant-live-set churn against
-jemalloc/mimalloc's private-arena design (0.55–0.75x), for ramp against
-mimalloc's thread-local heap (0.36–0.51x), for bulk free storms (0.66x —
-the price of the memory-return win), or for thread spawn/exit storms vs
-glibc's minimal tcache (0.48–0.62x; still 2.2–2.6x faster than jemalloc) —
-see [docs/performance_report.md](docs/performance_report.md) for the full
+FastAlloc **wins 18/20 throughput cells vs glibc** (all pair workloads at
+every thread count, ramp, churn, cache-thrash, cross-thread at T>=2, large
+at T=4, and the multi-threaded realloc chains). It has the best p50/p99
+tail latency of the four allocators, allocates a 1M-object live set faster
+than glibc, and retains **far less RSS** after freeing it and purging
+(~20 MB vs glibc's 47 MB, jemalloc 172 MB, mimalloc 552 MB). Remaining
+honest losses vs glibc: single-threaded geometric realloc growth (~0.6x —
+glibc's contiguous heap top grows in place; FastAlloc's amortized-growth
+slack now covers every other 1.5x step instead of every step copying), the
+free phase of a bulk free storm (~0.5x — the price of returning 2-3x more
+memory to the OS), and thread spawn/exit storms (0.84-0.92x on a quiet
+machine; the gap widens under heavy host load, where glibc's per-thread
+arenas avoid the shared-arena scheduling FastAlloc pays) — see
+[docs/performance_report.md](docs/performance_report.md) for the full
 win/loss matrices, latency/memory/thread-lifecycle sections, and
 root causes.
 
