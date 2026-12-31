@@ -666,6 +666,16 @@ if((FASTALLOC_BUILD_FUZZ STREQUAL "standalone" OR FASTALLOC_BUILD_FUZZ STREQUAL 
     set_tests_properties(fast_alloc_fuzz_smoke PROPERTIES
         TIMEOUT 120)
 
+    # Keep this under the existing fast_alloc_fuzz_smoke CI filter.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME fast_alloc_fuzz_smoke_arguments
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_standalone_args.py
+                    $<TARGET_FILE:fast_alloc_fuzz_standalone>)
+        set_tests_properties(fast_alloc_fuzz_smoke_arguments PROPERTIES TIMEOUT 30)
+    endif()
+
     # Randomized differential campaign vs the C library allocator: the
     # same deterministic op stream drives FastAlloc and std::malloc in
     # lockstep; content, liveness, zero-semantics, realloc-prefix and

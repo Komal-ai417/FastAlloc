@@ -8,11 +8,27 @@ Reads the JSONL emitted by bench_suite (via run_matrix.sh), aggregates each
 (allocator, workload, thread-count) cell as the median of its reps, and prints
 markdown tables: throughput per thread count, FastAlloc speedups, latency
 percentiles, memory overhead/retention, and thread scaling.
+
+Record acceptance (same policy as bench_compare.py):
+  The producer writes the checksum verdict at RECORD level
+  ({"checksum_ok": true|false, ...}); the per-rep objects carry no such field.
+  A record counts toward the tables ONLY when it is fully formed AND its
+  record-level checksum_ok is explicitly true. A missing or false verdict, a
+  malformed line, a record without required fields, or a record without
+  repetitions is a rejection: it is listed in the "Rejected records" section
+  and never averaged into a cell. A failed run's bogus rep next to a valid
+  rep used to land in the same median (a 1 ns failed sample beside a valid
+  100 ns sample reported 50.5 ns, flipping a genuine 0.75x loss into an
+  apparent 1.49x win).
+
+Exit status:
+  0  every record in the JSONL was accepted
+  1  at least one record was rejected (the tables are still printed, minus
+     the rejected data, so the log shows exactly which cells are missing)
 """
 import json
 import statistics as st
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 JSONL = Path(sys.argv[1] if len(sys.argv) > 1 else "bench_results.jsonl")
@@ -20,24 +36,59 @@ ALLOC_ORDER = ["glibc", "jemalloc", "mimalloc", "FastAlloc"]
 FAST = "FastAlloc"
 WLS = ["tiny", "small-mixed", "random-1-4096", "ramp", "churn", "cache-thrash",
        "cross-thread", "thread-churn", "large", "realloc-grow", "overhead"]
+REQUIRED = ("workload", "threads", "label", "reps")
 
 
-def load():
-    recs = []
-    for line in JSONL.read_text().splitlines():
+def load(path=None):
+    """Parse the JSONL into cells; returns (cells, rejected).
+
+    cells: {(workload, threads, label): [rep, ...]} from accepted records only.
+    rejected: one human-readable line per record that must not count.
+    """
+    path = Path(path if path is not None else JSONL)
+    cells, rejected = {}, []
+    for line in path.read_text().splitlines():
         line = line.strip()
-        if line:
-            recs.append(json.loads(line))
-    cells = {}
-    for d in recs:
-        key = (d["workload"], d["threads"], d["label"])
-        cells.setdefault(key, []).extend(d["reps"])
-    return cells
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception as exc:
+            rejected.append(f"malformed JSONL record: {line[:96]} ({exc})")
+            continue
+        if not isinstance(rec, dict):
+            rejected.append(f"JSONL record is not an object: {line[:96]}")
+            continue
+        missing = [k for k in REQUIRED if k not in rec]
+        if missing:
+            rejected.append(f"JSONL record missing field(s) {missing}: {line[:96]}")
+            continue
+        if not isinstance(rec["reps"], list) or not rec["reps"]:
+            rejected.append(f"JSONL record has no repetitions: {line[:96]}")
+            continue
+        if not isinstance(rec["workload"], str) or not isinstance(rec["label"], str) \
+                or not isinstance(rec["threads"], int) or isinstance(rec["threads"], bool):
+            rejected.append(f"JSONL record has unusable key field(s): {line[:96]}")
+            continue
+        if rec.get("checksum_ok") is not True:
+            rejected.append(f"checksum_ok is not true for {rec['label']} {rec['workload']}"
+                            f" T={rec['threads']}: record rejected")
+            continue
+        key = (rec["workload"], rec["threads"], rec["label"])
+        cells.setdefault(key, []).extend(rec["reps"])
+    return cells, rejected
+
+
+def median_or_none(xs):
+    """Median of the usable values: non-numeric, None and < 0 never count."""
+    xs = [x for x in xs
+          if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
+    return st.median(xs) if xs else None
 
 
 def med(cells, wl, t, a):
     v = cells.get((wl, t, a))
-    return st.median([r["ns_per_op"] for r in v]) if v else None
+    return median_or_none([r.get("ns_per_op") for r in v]) if v else None
 
 
 def speed_table(cells, t):
@@ -71,7 +122,7 @@ def speedup_table(cells, t):
 
 
 def main():
-    cells = load()
+    cells, rejected = load()
     print(f"# FastAlloc benchmark matrix ({JSONL.name})\n")
     for t in (1, 2, 4):
         print(f"\n## Throughput (T={t})\n")
@@ -84,11 +135,18 @@ def main():
     for wl in ("tiny", "small-mixed", "random-1-4096"):
         for a in ALLOC_ORDER:
             v = cells.get((wl, 1, a))
-            if v and v[0].get("p50", -1) > 0:
-                p50 = st.median([r["p50"] for r in v])
-                p99 = st.median([r["p99"] for r in v])
-                p999 = st.median([r["p999"] for r in v])
-                print(f"| {wl} | {a} | {p50:.1f} | {p99:.1f} | {p999:.1f} |")
+            if not v:
+                continue
+            # The producer writes p50/p99/p999 as a set (all > 0 for the
+            # latency workloads, all -1 otherwise); a row shows up only
+            # when every percentile is usable, never as a sentinel or a
+            # crash on a half-populated one.
+            p50 = median_or_none([r.get("p50") for r in v])
+            p99 = median_or_none([r.get("p99") for r in v])
+            p999 = median_or_none([r.get("p999") for r in v])
+            if p50 is None or p99 is None or p999 is None:
+                continue
+            print(f"| {wl} | {a} | {p50:.1f} | {p99:.1f} | {p999:.1f} |")
     print("\n## Memory (overhead workload, 1M objects)\n")
     print("| metric | " + " | ".join(ALLOC_ORDER) + " |")
     print("|" + "---|" * (len(ALLOC_ORDER) + 1))
@@ -113,6 +171,17 @@ def main():
             row.append(f"{1e9 / v / 1e6:>10.2f}" if v else f"{'-':>10}")
         print(f"| T={t} | " + " | ".join(row) + " |")
 
+    if rejected:
+        print("\n## Rejected records\n")
+        print("These records are EXCLUDED from every table above; cells that "
+              "relied on them show '-'. A rejected record is a failed run "
+              "(checksum/structure), never a result to average in.\n")
+        for reason in rejected:
+            print(f"- {reason}")
+        print(f"\n{len(rejected)} record(s) rejected.")
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
