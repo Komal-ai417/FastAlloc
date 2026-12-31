@@ -55,6 +55,26 @@ public:
     static bool IsPoolBacked(void* ptr);
 
     /**
+     * @brief Releases a pooled span's pages (Linux span pool).
+     *
+     * MADV_DONTNEED on the span, deferred and range-merged per chunk: a
+     * span freed adjacent to the chunk's pending decommit range extends it,
+     * so bulk frees issue one madvise per contiguous run instead of one per
+     * span. The pending bytes are bounded (64 MB); fast_alloc_purge()
+     * flushes everything via FlushPendingReleases(). No-op where no pool
+     * exists (non-Linux).
+     */
+    static void DecommitPooledSpan(void* ptr, std::size_t size);
+
+    /**
+     * @brief Immediately decommits every pending pooled release range.
+     *
+     * Called by fast_alloc_purge() so a purge returns all deferred pages in
+     * the same call. No-op where no pool exists (non-Linux).
+     */
+    static void FlushPendingReleases();
+
+    /**
      * @brief Pages that stay readable after their span was returned to the OS.
      *
      * Freeing a pointer whose span is gone reads the block header in front of

@@ -41,6 +41,12 @@ std::size_t FastAllocTestPurgePageCache(); // drop everything, return bytes free
 // Pages kept readable in front of spans already returned to the OS.
 std::size_t FastAllocTestKeptPages();     // kept right now
 std::size_t FastAllocTestKeptPageLimit(); // never more than this many
+
+// Bytes currently parked in deferred pooled-decommit ranges (os_memory.cpp);
+// zero on platforms without the Linux span pool. fast_alloc_purge() flushes
+// them, driving this back to zero.
+std::size_t FastAllocTestPendingReleaseBytes();
+
 } // namespace FastAlloc
 
 using namespace FastAlloc;
