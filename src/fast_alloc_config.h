@@ -33,6 +33,19 @@
 #define FAST_UNLIKELY(x) (x)
 #endif
 
+// Portable pause/yield intrinsic for spin loops.
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#define FAST_CPU_PAUSE() _mm_pause()
+#elif defined(__i386__) || defined(__x86_64__)
+#define FAST_CPU_PAUSE() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#define FAST_CPU_PAUSE() asm volatile("yield" ::: "memory")
+#else
+#include <thread>
+#define FAST_CPU_PAUSE() std::this_thread::yield()
+#endif
+
 // ---------------------------------------------------------------------------
 // Cross-compiler builtins (MSVC has no __builtin_*; these shims keep every
 // translation unit portable across GCC/Clang/MSVC. All are release-path.)

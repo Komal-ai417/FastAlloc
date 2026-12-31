@@ -59,6 +59,11 @@ public:
     }
     static TLSCache& GetSlow();
 
+    // Re-initialization of a cache taken from the recycling pool: the
+    // destructor left every array zeroed before the cache was parked, so
+    // only the per-instance decisions (arena, stamps, counters) are redone.
+    void RecycleInit();
+
     inline void* AllocateBlock(std::size_t class_index) {
         CacheBin& bin = bins_[class_index];
         FreeBlock* block = bin.head;
@@ -135,8 +140,16 @@ public:
     void DeallocateLargeCached(void* ptr, std::size_t alloc_size);
 
     // Flush every cached block and large entry back to the global heap.
-    // Used by fast_alloc_purge_thread_cache() and by the destructor.
+    // Used by fast_alloc_purge_thread_cache().
     void FlushToGlobalHeap();
+
+    // Thread-exit retirement: publish stats, then either keep a bounded
+    // stock of free blocks in the bins (a cache admitted to the recycling
+    // pool - its next owner starts warm) or flush everything (no pool slot:
+    // the storage is about to be released, and free blocks it still
+    // referenced could never return to their slabs). Large spans always
+    // flush.
+    void Retire(bool keep_blocks);
 
     // Diagnostic pointer scan: inspect bin and large-cache heads for pointers in [lo, hi).
     std::size_t AuditPointers(const void* lo, const void* hi) const;
@@ -178,8 +191,6 @@ public:
             FlushStats();
     }
     void FlushStats();
-
-    ~TLSCache();
 
 private:
     TLSCache();

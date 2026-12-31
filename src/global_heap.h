@@ -1,6 +1,7 @@
 #pragma once
 #include "slab.h"
 #include "fast_alloc_config.h"
+#include "fast_lock.h"
 #include <atomic>
 #include <array>
 #include <thread>
@@ -14,38 +15,9 @@
 
 namespace FastAlloc {
 
-// Portable pause/yield intrinsic for spin loops.
-#if defined(_MSC_VER)
-#define FAST_CPU_PAUSE() _mm_pause()
-#elif defined(__i386__) || defined(__x86_64__)
-#define FAST_CPU_PAUSE() __builtin_ia32_pause()
-#elif defined(__aarch64__) || defined(__arm__)
-#define FAST_CPU_PAUSE() asm volatile("yield" ::: "memory")
-#else
-#define FAST_CPU_PAUSE() std::this_thread::yield()
-#endif
-
-class ScopedSpinLock {
-    std::atomic_flag& flag_;
-
-public:
-    explicit ScopedSpinLock(std::atomic_flag& f) : flag_(f) {
-        int spins = 0;
-        while (flag_.test_and_set(std::memory_order_acquire)) {
-            if (++spins > 64) {
-                std::this_thread::yield();
-                spins = 0;
-            } else {
-                FAST_CPU_PAUSE();
-            }
-        }
-    }
-    ~ScopedSpinLock() { flag_.clear(std::memory_order_release); }
-    ScopedSpinLock(const ScopedSpinLock&) = delete;
-    ScopedSpinLock& operator=(const ScopedSpinLock&) = delete;
-    ScopedSpinLock(ScopedSpinLock&&) = delete;
-    ScopedSpinLock& operator=(ScopedSpinLock&&) = delete;
-};
+// ScopedSpinLock and ScopedFastLock: the arena/page/pool locks are FastLock
+// (adaptive spin -> futex); the alias keeps the existing call sites' spelling.
+using ScopedSpinLock = ScopedFastLock;
 
 class GlobalHeap {
 public:
@@ -140,18 +112,21 @@ private:
     static_assert(sizeof(PendingList) == 64, "PendingList must fill one cache line");
 
     struct alignas(64) Arena {
-        std::array<std::atomic_flag, NUM_SIZE_CLASSES> class_locks_{};
+        std::array<FastLock, NUM_SIZE_CLASSES> class_locks_{};
         std::array<Slab*, NUM_SIZE_CLASSES> partial_slabs_{};
         std::array<Slab*, NUM_SIZE_CLASSES> full_slabs_{};
         std::array<PendingList, NUM_SIZE_CLASSES> pending_returns_{};
-
-        Arena() {
-            for (auto& lock : class_locks_)
-                lock.clear();
-        }
     };
 
     std::array<Arena, NUM_ARENAS> arenas_;
+
+    // Steal hints: bit i of steal_hint_[class] is set while arena i's
+    // pending queue for that class may hold blocks (set on every CAS push,
+    // cleared when a drain or steal finds the queue empty; a stale bit costs
+    // one try-lock). Keeps a refill's cross-arena scan from touching up to
+    // 15 locks when only one or two arenas hold stock.
+    static_assert(NUM_ARENAS <= 32, "steal hint word must cover every arena");
+    std::array<std::atomic<std::uint32_t>, NUM_SIZE_CLASSES> steal_hint_{};
 
     // Drain pending returns into slabs
     void DrainPendingReturns(uint32_t arena_index, std::size_t class_index);
@@ -165,6 +140,10 @@ private:
     // Split a single-class free list by each block's own slab arena.
     // heads/tails are caller-provided arrays of NUM_ARENAS entries.
     void SplitListByArena(FreeBlock* head, FreeBlock** heads, FreeBlock** tails);
+
+    // Return one validated block to its slab (list transitions, empty-slab
+    // release). Caller holds arena.class_locks_[class_index].
+    void ReturnBlockToSlab(Arena& arena, std::size_t class_index, FreeBlock* node);
 
     Slab* AllocateNewSlab(std::size_t class_index, uint32_t arena_index);
 
