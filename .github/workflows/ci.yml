@@ -1164,6 +1164,7 @@ jobs:
             | xargs -0 clang-format --dry-run --Werror
 
       - name: clang-tidy (strict gate; .clang-tidy drives errors-as-errors)
+        shell: bash
         run: |
           cmake -B build-tidy -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-13
           clang-tidy -p build-tidy src/*.cpp 2>&1 | tee tidy.log
@@ -1171,6 +1172,7 @@ jobs:
             || { echo "[X] clang-tidy findings above"; exit 1; }
 
       - name: cppcheck (findings fail)
+        shell: bash
         run: |
           # --language=c++ is required: without it cppcheck guesses C for
           # plain headers and aborts with syntaxError.
@@ -1786,7 +1788,7 @@ jobs:
         run: |
           cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-13 \
             -DFASTALLOC_BUILD_FUZZ=ON \
-            -DCMAKE_CXX_FLAGS="--coverage -O0"
+            -DCMAKE_CXX_FLAGS="--coverage -O0 -fprofile-update=atomic"
           cmake --build build-cov \
             --target fast_alloc_tests fast_alloc_audit_tests \
             fast_alloc_fuzz_differential fast_alloc_test_binaries -j"$(nproc)"
@@ -1801,10 +1803,26 @@ jobs:
           ./build-cov/fast_alloc_fuzz_differential 10 42 >/dev/null
 
       - name: gcovr report
+        shell: bash
         run: |
           mkdir -p coverage-out
-          gcovr --root . --filter src/ --txt --xml -o coverage-out/coverage.xml \
-            --html-details coverage-out/coverage.html 2>&1 | tee coverage-out/summary.txt
+          gcovr --root . --filter src/ --gcov-executable gcov-13 \
+            --txt coverage-out/summary.txt --xml coverage-out/coverage.xml \
+            --html-details coverage-out/coverage.html 2>&1 | tee coverage-out/gcovr.log
+          test -s coverage-out/summary.txt
+          test -s coverage-out/coverage.html
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import PurePosixPath
+
+          root = ET.parse("coverage-out/coverage.xml").getroot()
+          if root.tag != "coverage" or int(root.get("lines-covered", "0")) <= 0:
+              raise SystemExit("Expected a Cobertura report with executed lines")
+          files = {PurePosixPath(c.attrib["filename"]).name for c in root.iter("class")}
+          missing = {"fast_alloc.cpp", "global_heap.cpp"} - files
+          if missing:
+              raise SystemExit(f"Core sources absent from coverage: {sorted(missing)}")
+          PY
           tail -5 coverage-out/summary.txt
 
       - name: Upload coverage report
@@ -1814,7 +1832,7 @@ jobs:
           name: coverage-report
           path: coverage-out/
           retention-days: 30
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # ===========================================================================
   # MSYS2/MINGW — the README documents UCRT64 as a supported build, but no
