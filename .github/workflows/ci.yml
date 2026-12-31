@@ -1783,6 +1783,9 @@ jobs:
       # 50 ms TSC calibration or the sorting of latency samples.
       PROFILE_WARMUP: "50000000"
       PROFILE_SAMPLES: "200000"
+      # Repeat the same scenarios for ~45k CPU stacks without enlarging the latency arrays.
+      PROFILE_CPU_SECONDS: "45"
+      PROFILE_HZ: "999"
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -1895,16 +1898,18 @@ jobs:
         run: |
           # The :u event modifier limits samples, but kernel stack collection
           # must also be excluded explicitly at perf_event_paranoid=2.
-          if taskset -c "$PERF_CPU" "${PERFBIN:-perf}" record -e cpu-clock:u -F 499 \
+          if taskset -c "$PERF_CPU" "${PERFBIN:-perf}" record -e cpu-clock:u -F "$PROFILE_HZ" \
             --user-callchains --call-graph fp \
-            -o perf-out/perf.data -- ./build-rel/fast_alloc_rdtsc_bench "$PROFILE_WARMUP" "$PROFILE_SAMPLES" \
+            -o perf-out/perf.data -- ./build-rel/fast_alloc_rdtsc_bench \
+            "$PROFILE_WARMUP" "$PROFILE_SAMPLES" "$PROFILE_CPU_SECONDS" \
             > perf-out/perf-record.log 2>&1 && [[ -s perf-out/perf.data ]]; then
+            tail -5 perf-out/perf-record.log
             "${PERFBIN:-perf}" report -i perf-out/perf.data --stdio > perf-out/perf_report.txt 2>&1 \
               || echo "::warning::perf report failed. See perf_report.txt."
             head -40 perf-out/perf_report.txt
           else
             rm -f perf-out/perf.data
-            cat perf-out/perf-record.log
+            tail -20 perf-out/perf-record.log
             echo "::warning::No usable perf recording. FlameGraph will use gperftools."
           fi
 
@@ -1940,14 +1945,19 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends google-perftools libgoogle-perftools-dev
             bench=./build-rel/fast_alloc_rdtsc_bench
             taskset -c "$PERF_CPU" env LD_PRELOAD=libprofiler.so CPUPROFILE=perf-out/cpu.prof \
-              CPUPROFILE_FREQUENCY=499 "$bench" "$PROFILE_WARMUP" "$PROFILE_SAMPLES" \
-              2>&1 | tee perf-out/gperftools.log
+              CPUPROFILE_FREQUENCY="$PROFILE_HZ" "$bench" \
+              "$PROFILE_WARMUP" "$PROFILE_SAMPLES" "$PROFILE_CPU_SECONDS" \
+              > perf-out/gperftools.log 2>&1 || { tail -20 perf-out/gperftools.log; exit 1; }
+            tail -5 perf-out/gperftools.log
             google-pprof --collapsed "$bench" perf-out/cpu.prof > "$folded"
             source_name=gperftools
           fi
 
           samples=$(awk '{s += $NF} END {print s+0}' "$folded")
           (( samples > 0 )) || { echo "::error::CPU profile contains no samples"; exit 1; }
+          if (( samples < 30000 || samples > 60000 )); then
+            echo "::warning::$source_name recorded $samples CPU samples outside the 30,000–60,000 target."
+          fi
           "${RENDER[@]}" --title "FastAlloc — CPU hotspots" \
             --subtitle "$(git rev-parse --short HEAD) / $source_name / $samples samples" \
             < "$folded" > "$RUNNER_TEMP/flamegraph.svg"

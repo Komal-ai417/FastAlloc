@@ -469,6 +469,23 @@ benchmark with gperftools. Missing hardware events are logged in
 `perf-out/perf-stat-hw.log`. Cachegrind provides simulated cache and branch
 counts.
 
+For the flame graph, CI requests 999 Hz and runs the allocator scenarios for
+45 CPU seconds in one process. The harness calibrates once and checks CPU time
+between full passes. This gives roughly 45,000 stack samples. CI warns if the
+observed count falls outside 30,000–60,000. The first two arguments control
+warm-up and latency measurements per pass. Omit the third to run just once.
+
+To reproduce the recording on Linux with user-space perf access, run
+
+```bash
+cmake -B build-rel -DCMAKE_BUILD_TYPE=Release -DFASTALLOC_MARCH=x86-64-v3 \
+  -DCMAKE_CXX_FLAGS="-g1 -fno-omit-frame-pointer"
+cmake --build build-rel --target fast_alloc_rdtsc_bench -j
+perf record -e cpu-clock:u -F 999 --user-callchains --call-graph fp \
+  -- ./build-rel/fast_alloc_rdtsc_bench 50000000 200000 45 > rdtsc-profile.log
+perf report --stdio | head -n 10
+```
+
 To render the saved stacks locally with Perl and Git, run these commands
 from the extracted bundle directory.
 
