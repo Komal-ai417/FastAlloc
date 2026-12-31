@@ -255,7 +255,15 @@ TEST(AuditMemory, InteriorPointerFreeIsSafeOrDetected) {
     EXPECT_NE(other, p) << "a live block was handed out a second time";
     fast_free(other);
     fast_free(p);
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: p waits; the next allocation cannot be it, and
+    // once it leaves it is recycled exactly like any freed block.
+    EXPECT_NE(fast_malloc(128), p) << "reused while still in the quarantine";
+    DrainQuarantineForTest();
     EXPECT_EQ(fast_malloc(128), p) << "the block was not recycled after its own free";
+#else
+    EXPECT_EQ(fast_malloc(128), p) << "the block was not recycled after its own free";
+#endif
 #else
     void* p = fast_malloc(128); // debug: plain alloc/free
     ASSERT_NE(p, nullptr);
@@ -409,7 +417,16 @@ TEST(AuditMemory, ScribbleAroundBlockThenFreeGuardsHold) {
     ASSERT_NE(first, nullptr);
     fast_free(first);
     void* second = fast_malloc(100);
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: the block waits in the ring; it is recycled
+    // once it leaves (the allocator still serves meanwhile).
+    ASSERT_NE(second, nullptr);
+    EXPECT_NE(second, first) << "reused while still in the quarantine";
+    DrainQuarantineForTest();
+    EXPECT_EQ(fast_malloc(100), first) << "recycling broken after scribble";
+#else
     EXPECT_EQ(second, first) << "recycling broken after scribble";
+#endif
     fast_free(second);
 }
 
@@ -518,6 +535,12 @@ TEST(AuditMemory, NonHeadDoubleFreeGuardedByStateStamp) {
     fast_free(a); // bin: A (head)
     fast_free(b); // bin: B -> A (B is head; A is NOT head)
     fast_free(a); // non-head double free: must be dropped, not linked
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: a and b wait in the ring; the double free was
+    // rejected at entry (the block already carries the FREE stamp). Once both
+    // have left, the same assertion holds: the bin held exactly {A, B}.
+    DrainQuarantineForTest();
+#endif
     // The next two same-class allocations must return exactly the two
     // freed blocks (either LIFO order), never a duplicate.
     void* x = fast_malloc(72);
@@ -1469,6 +1492,12 @@ TEST(AuditMemory, ReallocOfFreedSmallBlockIsRejected) {
     std::vector<void*> ptrs;
     ptrs.reserve(kAllocs);
     bool block_came_back = false;
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Diagnostic quarantine: nothing was freed since p, so p still waits in
+    // the ring; let it leave before looking for it (the rejected calls did
+    // not touch the ring entry).
+    DrainQuarantineForTest();
+#endif
     for (int i = 0; i < kAllocs; ++i) {
         void* q = fast_malloc(kSize);
         ASSERT_NE(q, nullptr);

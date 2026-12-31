@@ -745,8 +745,23 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
     // the push total due to integer division and hang the loop forever.)
     uint64_t total_pushed = (uint64_t)P * per_producer;
 
+    // Common ready/start gate (the same contract run_threaded uses): every
+    // producer and the consumer ARRIVE before the timer starts, and no
+    // counted operation may run outside [t0, t1]. The old driver took t0
+    // after constructing the producers, so producer 0 could finish a large
+    // share of its work before the interval opened; that work completed
+    // outside the measurement. First-push timestamps make the guarantee
+    // checkable: every producer's first push must lie at or after t0.
+    GateDone gate;
+    // first_push[i]: when producer i pushed its first block (0 = never).
+    std::vector<std::atomic<uint64_t>> first_push((size_t)P);
+    for (auto& fp : first_push)
+        fp.store(0, std::memory_order_relaxed);
+
     std::thread consumer([&]() {
         std::vector<uint64_t> expect((size_t)P, 0);
+        gate.arrive();
+        gate.wait_go();
         while (true) {
             bool progressed = false;
             for (int i = 0; i < P; ++i) {
@@ -770,6 +785,7 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
             if (!progressed)
                 cpu_relax();
         }
+        gate.mark_done();
     });
     // NOTE: producer sizes are >= 8 so 8-byte tags are always written.
     {
@@ -777,6 +793,10 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
         for (int i = 0; i < P; ++i)
             producers.emplace_back([&, i]() {
                 FastRng rng(g_cfg.seed ^ (0x85EBCA6Bull * (uint64_t)(i + 1)));
+                gate.arrive();
+                gate.wait_go(); // no counted work before the timer opens
+                uint64_t first = now_ns();
+                first_push[(size_t)i].store(first, std::memory_order_relaxed);
                 for (uint64_t n = 0; n < per_producer; ++n) {
                     std::size_t sz = next_size(DIST_REALISTIC, rng);
                     if (sz < 8)
@@ -786,17 +806,46 @@ static RepResult run_cross_thread(int threads, uint64_t ops) {
                     while (!ring_store[(size_t)i].push(p))
                         cpu_relax();
                 }
+                // Idempotent: the consumer's exit condition needs SOME
+                // producer to have finished; every one of them stores true.
+                producers_done.store(true, std::memory_order_release);
+                gate.mark_done();
             });
-        // measure from the moment producers start
+        // Open the interval only after EVERY participant is ready and
+        // waiting; take the clock reading, release the gate, then wait for
+        // all of them to finish before closing the interval. Teardown (the
+        // joins) stays outside the interval, as in run_threaded.
+        while (gate.ready.load(std::memory_order_acquire) < (uint32_t)(P + 1))
+            cpu_relax();
         uint64_t t0 = now_ns();
+        gate.go.store(true, std::memory_order_release);
+        while (gate.done.load(std::memory_order_acquire) < (uint32_t)(P + 1))
+            cpu_relax();
+        uint64_t t1 = now_ns();
         for (auto& t : producers)
             t.join();
-        producers_done.store(true, std::memory_order_release);
         consumer.join();
-        uint64_t t1 = now_ns();
         r.ops = total_pushed;
         r.ns_per_op = (double)(t1 - t0) / (double)total_pushed;
         r.ops_per_sec = (double)total_pushed / ((double)(t1 - t0) / 1e9);
+        // The interval-covering guard: a producer that ran ahead of the gate
+        // (the old defect) leaves a first-push timestamp before t0, and that
+        // fails the checksum exactly like a corrupted payload would.
+        uint64_t outside = 0;
+        for (int i = 0; i < P; ++i) {
+            uint64_t fp = first_push[(size_t)i].load(std::memory_order_relaxed);
+            if (fp != 0 && fp < t0)
+                ++outside;
+        }
+        if (outside != 0) {
+            r.checksum_ok = false;
+            char obuf[96];
+            std::snprintf(obuf, sizeof obuf,
+                          "DEFECT: %llu producers started work before the interval",
+                          (unsigned long long)outside);
+            r.note = obuf;
+            return r;
+        }
     }
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
@@ -915,62 +964,92 @@ static RepResult run_large(int threads, uint64_t ops) {
 // ============================================================================
 // One op = one realloc step. A block grows 16 -> ~8KB in 1.5x steps; contents
 // are tagged and verified after every step (realloc must preserve them).
-// Single-threaded by design (realloc contention is not the differentiator).
+// T threads = T independent growth chains started together through the
+// common gate (run_threaded); the reported ops count completed realloc calls.
 
-static RepResult run_realloc_grow(uint64_t ops) {
+static RepResult run_realloc_grow(int threads, uint64_t ops) {
     RepResult r;
     r.rss_start_mb = mb((double)current_rss_bytes());
     std::atomic<uint64_t> bad_tags{0};
+    // Completed realloc calls and workers that actually ran a chain: the
+    // requested thread count must be the number of concurrent chains, never
+    // three labels for one thread's work (run_matrix.sh drives T=1,2,4).
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint32_t> nonempty_workers{0};
 
-    constexpr uint64_t kTagBase = 0xDEADBEEFull;
-    uint64_t t0 = now_ns();
-    uint64_t done = 0;
-    FastRng rng(g_cfg.seed ^ 0x5DEECE66Dull);
-    std::size_t init = 16;
-    void* p = g_api.malloc(init);
-    std::size_t cur = init;
-    // The tag counts steps WITHIN the current string: it restarts at 0 when
-    // the string restarts, so consecutive checks always compare against the
-    // tag the previous step of THIS string wrote.
-    std::size_t step = 0;
-    tag_store(p, cur, kTagBase + step);
-
-    while (done < ops) {
-        std::size_t want = cur + (cur >> 1) + 16; // 1.5x geometric
-        if (want > 8192) {                        // restart the string
-            g_api.free(p);
-            init = 16 + (std::size_t)(rng.next() % 16);
-            p = g_api.malloc(init);
-            cur = init;
-            step = 0;
-            tag_store(p, cur, kTagBase + step);
-            continue;
+    // Per-worker independent geometric chains. run_threaded supplies the
+    // ready/start gate: every worker arrives, the timer opens, work starts,
+    // the last worker's completion closes it. 1 op = 1 realloc.
+    auto body = [&](GateDone* gd, uint64_t my_ops, uint32_t tid) {
+        if (my_ops > 0)
+            nonempty_workers.fetch_add(1, std::memory_order_relaxed);
+        FastRng rng(g_cfg.seed ^ (0x9E3779B9ull * (uint64_t)(tid + 1)));
+        const uint64_t tag_base = (uint64_t)tid << 48;
+        if (gd) {
+            gd->arrive();
+            gd->wait_go();
         }
-        void* q = g_api.realloc(p, want);
-        if (!q && p) {
-            bad_tags.fetch_add(1);
-            break;
-        } // OOM -> bail
-        p = q;
-        cur = want;
-        // The OLD tag (written by the PREVIOUS step) must have survived the
-        // resize: check it BEFORE the new tag overwrites it. Checking only
-        // the newly written value would let a realloc that loses the payload
-        // pass unnoticed.
-        if (!tag_verify(p, 8, kTagBase + step))
-            bad_tags.fetch_add(1);
-        ++step;
-        tag_store(p, std::min(cur, (std::size_t)8), kTagBase + step);
-        if (!tag_verify(p, std::min(cur, (std::size_t)8), kTagBase + step))
-            bad_tags.fetch_add(1);
-        ++done;
-    }
-    g_api.free(p);
-    uint64_t t1 = now_ns();
+        uint64_t done = 0;
+        std::size_t init = 16;
+        void* p = g_api.malloc(init);
+        std::size_t cur = init;
+        // The tag counts steps WITHIN the current string: it restarts at 0 when
+        // the string restarts, so consecutive checks always compare against the
+        // tag the previous step of THIS string wrote.
+        std::size_t step = 0;
+        if (p)
+            tag_store(p, cur, tag_base + step);
+        else
+            bad_tags.fetch_add(1); // a 16-byte block must come back
+        while (p && done < my_ops) {
+            std::size_t want = cur + (cur >> 1) + 16; // 1.5x geometric
+            if (want > 8192) {                        // restart the string
+                g_api.free(p);
+                init = 16 + (std::size_t)(rng.next() % 16);
+                p = g_api.malloc(init);
+                cur = init;
+                step = 0;
+                if (p)
+                    tag_store(p, cur, tag_base + step);
+                else {
+                    bad_tags.fetch_add(1);
+                    break;
+                }
+                continue;
+            }
+            void* q = g_api.realloc(p, want);
+            if (!q && p) {
+                bad_tags.fetch_add(1);
+                break;
+            } // OOM -> bail
+            p = q;
+            cur = want;
+            // The OLD tag (written by the PREVIOUS step) must have survived the
+            // resize: check it BEFORE the new tag overwrites it. Checking only
+            // the newly written value would let a realloc that loses the payload
+            // pass unnoticed.
+            if (!tag_verify(p, 8, tag_base + step))
+                bad_tags.fetch_add(1);
+            ++step;
+            tag_store(p, std::min(cur, (std::size_t)8), tag_base + step);
+            if (!tag_verify(p, std::min(cur, (std::size_t)8), tag_base + step))
+                bad_tags.fetch_add(1);
+            ++done;
+        }
+        if (p)
+            g_api.free(p);
+        completed.fetch_add(done, std::memory_order_relaxed);
+        if (gd)
+            gd->mark_done();
+    };
+
+    uint64_t wall = run_threaded(threads, ops, body);
 
     // Untimed full-payload replay: grow one string with an offset-dependent
     // pattern and verify the ENTIRE prefix after every step. The timed loop
     // above checks tags; this replay proves the full payload survives.
+    // Deliberately single-threaded and untimed: it verifies allocator
+    // behaviour, not throughput.
     {
         unsigned char* rp = static_cast<unsigned char*>(g_api.malloc(16));
         std::size_t rcur = 16;
@@ -1002,13 +1081,19 @@ static RepResult run_realloc_grow(uint64_t ops) {
         g_api.free(rp);
     }
 
-    r.ops = done;
-    r.ns_per_op = (double)(t1 - t0) / (double)(done ? done : 1);
-    r.ops_per_sec = (double)done / ((double)(t1 - t0) / 1e9);
+    r.ops = completed.load();
+    r.ns_per_op = r.ops ? (double)wall / (double)r.ops : 0.0;
+    r.ops_per_sec = r.ops ? (double)r.ops / ((double)wall / 1e9) : 0.0;
     r.checksum_ok = bad_tags.load() == 0;
     r.rss_end_mb = mb((double)current_rss_bytes());
     r.rss_peak_mb = mb((double)peak_rss_bytes());
-    r.note = "geometric 1.5x growth to 8KB, old tag + full-payload replay verified";
+    r.extra_a = nonempty_workers.load();
+    char nbuf[192];
+    std::snprintf(nbuf, sizeof nbuf,
+                  "geometric 1.5x growth to 8KB, %u/%d workers, %llu/%llu reallocs, old tag + "
+                  "full-payload replay verified",
+                  (unsigned)r.extra_a, threads, (unsigned long long)r.ops, (unsigned long long)ops);
+    r.note = nbuf;
     return r;
 }
 
@@ -1095,6 +1180,127 @@ static int realloc_grow_selftest() {
     std::printf("  self-test OK: healthy chain clean, corrupted chain detected (%zu hits)\n",
                 caught);
     return 0;
+}
+
+// The cross-thread gate self-test: prove that no counted operation can run
+// outside the timed interval. Positive control: with the ready/start gate, a
+// deliberately DELAYED producer and a very small input still keep every
+// producer's first push at or after t0 (all work inside the interval).
+// Negative control: an artificially advanced t0 (the old driver's defect:
+// the timer opened only after producers had started) must be flagged by the
+// same first-push guard the workload uses.
+static int cross_thread_gate_selftest() {
+    const int P = 8;
+    const uint64_t per_producer = 1; // very small input
+    GateDone gate;
+    std::vector<SpscRing> rings((size_t)P);
+    std::vector<std::atomic<uint64_t>> first_push((size_t)P);
+    for (auto& fp : first_push)
+        fp.store(0, std::memory_order_relaxed);
+    const uint64_t total_pushed = (uint64_t)P * per_producer;
+    std::atomic<uint64_t> freed{0};
+
+    std::thread consumer([&]() {
+        gate.arrive();
+        gate.wait_go();
+        // Exit condition counts freed blocks (the real workload's pattern):
+        // never a flag the main thread sets only after the gate closes.
+        while (freed.load(std::memory_order_relaxed) < total_pushed) {
+            for (int i = 0; i < P; ++i) {
+                while (void* p = rings[(size_t)i].pop()) {
+                    g_api.free(p);
+                    freed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        gate.mark_done();
+    });
+    {
+        std::vector<std::thread> producers;
+        for (int i = 0; i < P; ++i) {
+            producers.emplace_back([&, i]() {
+                if (i == 0) {
+                    // The intentionally delayed producer: 100ms of pre-gate
+                    // latency. With the gate this cannot exclude ANY counted
+                    // work from the interval; it only postpones t0.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                gate.arrive();
+                gate.wait_go();
+                first_push[(size_t)i].store(now_ns(), std::memory_order_relaxed);
+                for (uint64_t n = 0; n < per_producer; ++n) {
+                    void* p = g_api.malloc(64);
+                    while (!rings[(size_t)i].push(p))
+                        cpu_relax();
+                }
+                gate.mark_done(); // every participant counts itself out
+            });
+        }
+        while (gate.ready.load(std::memory_order_acquire) < (uint32_t)(P + 1))
+            cpu_relax();
+        const uint64_t t0 = now_ns();
+        gate.go.store(true, std::memory_order_release);
+        while (gate.done.load(std::memory_order_acquire) < (uint32_t)(P + 1))
+            cpu_relax();
+        const uint64_t t1 = now_ns();
+        for (auto& t : producers)
+            t.join();
+        consumer.join();
+        if (t1 < t0) {
+            std::printf("  self-test FAIL: the interval closed before it opened "
+                        "(t0=%llu, t1=%llu)\n",
+                        (unsigned long long)t0, (unsigned long long)t1);
+            return 42;
+        }
+        if (freed.load() != total_pushed) {
+            std::printf("  self-test FAIL: consumer freed %llu of %llu blocks\n",
+                        (unsigned long long)freed.load(), (unsigned long long)total_pushed);
+            return 42;
+        }
+
+        // The SAME guard the workload uses: first pushes before t0.
+        auto outside = [&](uint64_t probe_t0) {
+            uint64_t c = 0;
+            for (int i = 0; i < P; ++i) {
+                uint64_t fp = first_push[(size_t)i].load(std::memory_order_relaxed);
+                if (fp != 0 && fp < probe_t0)
+                    ++c;
+            }
+            return c;
+        };
+        // (1) positive: the real t0 precedes every first push.
+        if (outside(t0) != 0) {
+            std::printf("  self-test FAIL: %llu producers pushed before the real t0\n",
+                        (unsigned long long)outside(t0));
+            return 42;
+        }
+        // (2) negative: simulate the OLD defect - a timer that opens only
+        // AFTER work has already started. Probe t0 one nanosecond after the
+        // earliest actual first push: that push (and any tied with it) is
+        // then provably outside the interval, and the guard must flag it.
+        uint64_t earliest = UINT64_MAX;
+        for (int i = 0; i < P; ++i) {
+            uint64_t fp = first_push[(size_t)i].load(std::memory_order_relaxed);
+            if (fp != 0 && fp < earliest)
+                earliest = fp;
+        }
+        const uint64_t t0_late = earliest + 1;
+        uint64_t flagged = 0;
+        for (int i = 0; i < P; ++i) {
+            uint64_t fp = first_push[(size_t)i].load(std::memory_order_relaxed);
+            if (fp != 0 && fp < t0_late)
+                ++flagged;
+        }
+        if (flagged == 0) {
+            std::printf("  self-test FAIL: an advanced t0 was not detected (guard broken)\n");
+            return 42;
+        }
+        std::printf("  self-test OK: gated run keeps all %d producers' first pushes inside "
+                    "[t0,t1] (delayed producer included); a t0 advanced past the first push "
+                    "flags %llu of %d (guard active)\n",
+                    P, (unsigned long long)flagged, P);
+        return 0;
+    }
 }
 
 // ============================================================================
@@ -1408,9 +1614,16 @@ int main(int argc, char** argv) {
                 g_cfg.warmup = std::atoi(v);
         } else if (a == "--self-test") {
             setup_allocator();
-            const int rc = realloc_grow_selftest();
+            // Both measurement-tool self-tests: the realloc-grow
+            // verification must catch a corrupted payload, and the
+            // cross-thread gate must keep all counted work inside the
+            // timed interval (and flag a timer that opens late).
+            int rc = realloc_grow_selftest();
             if (rc == 0)
-                std::printf("SELF-TEST-OK realloc-grow verification catches corruption\n");
+                rc = cross_thread_gate_selftest();
+            if (rc == 0)
+                std::printf("SELF-TEST-OK realloc-grow corruption control + cross-thread "
+                            "interval gate\n");
             return rc;
         } else if (a == "--list") {
             for (const auto& w : kWorkloads)
@@ -1503,7 +1716,7 @@ int main(int argc, char** argv) {
         else if (g_cfg.workload == "large")
             r = run_large(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "realloc-grow")
-            r = run_realloc_grow(rep_ops);
+            r = run_realloc_grow(g_cfg.threads, rep_ops);
         else if (g_cfg.workload == "overhead")
             r = run_overhead(g_cfg.threads);
         else {

@@ -15,17 +15,21 @@
 //   8. bin-evict hand-off (fill a TLS bin past its cap -> global flush)
 //   9. zero-size malloc + free(nullptr) (degenerate in/out paths)
 //
-// Usage: ./fast_alloc_rdtsc_bench [warmup] [samples]
+// Usage: ./fast_alloc_rdtsc_bench [warmup] [samples] [profile_cpu_seconds]
+// For CPU profiling, repeat complete passes in one process after a single calibration.
 // Pin to one core for stable numbers (the CI does: taskset -c 2).
 // ============================================================================
 #include "fast_alloc.h"
 #include "fast_alloc_config.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <numeric>
 #include <vector>
 
@@ -120,20 +124,7 @@ template <class F> std::vector<uint64_t> sample_ops(F&& body, size_t warmup, siz
     return cyc;
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
-    const size_t warmup = argc > 1 ? static_cast<size_t>(std::atoi(argv[1])) : 20000;
-    const size_t samples = argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200000;
-
-    std::printf("=== FastAlloc RDTSC Latency Harness ===\n");
-    double tsc_hz = 0;
-    if (estimate_tsc_hz(tsc_hz)) {
-        std::printf("[*] TSC calibrated: %.3f GHz\n", tsc_hz / 1e9);
-    } else {
-        std::printf("[*] RDTSCP unavailable - synthetic counter, RELATIVE numbers only\n");
-    }
-
+void run_scenarios(size_t warmup, size_t samples, double tsc_hz) {
     // 1. malloc/free LIFO per size family (paired op = alloc + free).
     {
         static const struct {
@@ -299,6 +290,51 @@ int main(int argc, char** argv) {
             auto cyc = sample_ops([] { fast_free(nullptr); }, warmup / 8, samples / 10);
             print_report("free(nullptr)", report(std::move(cyc)), samples / 10, tsc_hz);
         }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const size_t warmup = argc > 1 ? static_cast<size_t>(std::atoi(argv[1])) : 20000;
+    const size_t samples = argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200000;
+    unsigned profile_seconds = 0;
+    if (argc > 3) {
+        const char* end = argv[3] + std::strlen(argv[3]);
+        const auto parsed = std::from_chars(argv[3], end, profile_seconds);
+        if (argc != 4 || parsed.ec != std::errc{} || parsed.ptr != end || profile_seconds == 0) {
+            std::fprintf(stderr, "Expected a positive integer for profile_cpu_seconds\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("=== FastAlloc RDTSC Latency Harness ===\n");
+    double tsc_hz = 0;
+    if (estimate_tsc_hz(tsc_hz)) {
+        std::printf("[*] TSC calibrated: %.3f GHz\n", tsc_hz / 1e9);
+    } else {
+        std::printf("[*] RDTSCP unavailable - synthetic counter, RELATIVE numbers only\n");
+    }
+
+    if (profile_seconds == 0) {
+        run_scenarios(warmup, samples, tsc_hz);
+    } else {
+        // On Linux the process clock excludes time descheduled on a shared runner.
+        // Check only between passes so the clock never touches a timed operation.
+        const auto start = std::clock();
+        size_t passes = 0;
+        double elapsed = 0;
+        do {
+            run_scenarios(warmup, samples, tsc_hz);
+            ++passes;
+            const auto now = std::clock();
+            if (start == std::clock_t(-1) || now == std::clock_t(-1) || now < start) {
+                std::fprintf(stderr, "Process CPU clock unavailable\n");
+                return EXIT_FAILURE;
+            }
+            elapsed = static_cast<double>(now - start) / CLOCKS_PER_SEC;
+        } while (elapsed < profile_seconds);
+        std::printf("[*] Profiled %zu passes in %.3f CPU seconds\n", passes, elapsed);
     }
 
     // Return everything and purge so repeated runs start clean.

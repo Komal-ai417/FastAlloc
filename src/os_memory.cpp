@@ -89,6 +89,11 @@ std::atomic<std::size_t> g_kept_header_page_next{0};
 std::atomic<std::size_t> g_kept_header_page_count{0};
 std::atomic_flag g_kept_header_page_lock = ATOMIC_FLAG_INIT;
 
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+// R10 test hook: FreePages() calls (page-granular path only).
+std::atomic<std::uint64_t> g_free_pages_calls{0};
+#endif
+
 // A kept page is a mapping of its own by the time it is evicted.
 void ReleaseKeptHeaderPage(void* page) {
 #if defined(_WIN32)
@@ -463,12 +468,16 @@ struct SpanPool {
         // Lock-free read is safe: chunk base/limit are immutable after
         // publication; 'count' is release-incremented in Carve and
         // acquire-loaded here, which orders the record fields.
+        return Find(ptr) != nullptr;
+    }
+
+    const Chunk* Find(const void* ptr) const {
         std::size_t n = count.load(std::memory_order_acquire);
         for (std::size_t i = 0; i < n; ++i) {
             if (ptr >= chunks[i].base && ptr < chunks[i].limit)
-                return true;
+                return &chunks[i];
         }
-        return false;
+        return nullptr;
     }
 };
 
@@ -489,9 +498,35 @@ bool OSMemory::IsPoolBacked(void* ptr) {
     return ptr && Pool().Contains(ptr);
 }
 
+bool OSMemory::SamePoolChunk(const void* a, const void* b) {
+    if (!a || !b)
+        return false;
+    const Chunk* chunk = Pool().Find(a);
+    return chunk && b >= chunk->base && b < chunk->limit;
+}
+
+bool OSMemory::ReleaseMergedPoolSpans(void* ptr, std::size_t size) {
+    // The R10 merge rule admitted only spans that SamePoolChunk joined, so the
+    // whole run is inside one chunk of this pool.
+    if (!ptr || size == 0 || !Pool().Contains(ptr))
+        return false;
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+    g_free_pages_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return madvise(ptr, size, MADV_DONTNEED) == 0;
+}
+
 #else // non-Linux / Windows / emulation: no span pool
 
 bool OSMemory::IsPoolBacked(void*) {
+    return false;
+}
+
+bool OSMemory::SamePoolChunk(const void*, const void*) {
+    return false;
+}
+
+bool OSMemory::ReleaseMergedPoolSpans(void*, std::size_t) {
     return false;
 }
 
@@ -531,6 +566,10 @@ void* OSMemory::AllocatePages(std::size_t size) {
 void OSMemory::FreePages(void* ptr, std::size_t size) {
     if (!ptr)
         return;
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+    // Page-granular path only (slab/span release); never a per-block counter.
+    g_free_pages_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
 #if defined(_WIN32) || FASTALLOC_WINVA
     // Reservation-aware release: decommit the (possibly interior) span,
     // MEM_RELEASE the whole reservation only when its last live span is
@@ -588,6 +627,15 @@ std::size_t OSMemory::KeptHeaderPages() {
 std::size_t OSMemory::KeptHeaderPageLimit() {
     return kKeptHeaderPageLimit;
 }
+
+#if FASTALLOC_EXPERIMENT_R10_ENABLED
+std::uint64_t OSMemory::FreePagesCalls() {
+    return g_free_pages_calls.load(std::memory_order_relaxed);
+}
+void OSMemory::ResetFreePagesCalls() {
+    g_free_pages_calls.store(0, std::memory_order_relaxed);
+}
+#endif
 
 std::size_t FastAllocTestKeptPages() {
     return OSMemory::KeptHeaderPages();

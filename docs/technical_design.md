@@ -201,3 +201,68 @@ race between two owners that never held them at the same time (see
 - `FASTALLOC_PAGE_CACHE_MB` is parsed once, in `src/page_cache_limit.h`, into a
   byte count whose product cannot wrap in a 32-bit `size_t`; every value that
   is not a positive integer within the range yields the default.
+
+## 7. Architecture Experiments (opt-in, v2.0.x)
+
+Section 9 of the audit brief asked for the allocator's open design questions
+to be settled by prototype rather than by argument. Each prototype is a CMake
+option (`src/experiments.h`, `docs/adr/ADR-001..007`) and is compiled out
+entirely when off; the default library is unchanged, and every experiment
+keeps the default policy selectable at run time.
+
+- **R01 - batched cross-thread returns (ADR-001).** `GlobalHeap::PublishPending`
+  cuts a single-class, single-arena list into batches of at most
+  `FASTALLOC_R01_BATCH` blocks and publishes each with one CAS ("one message
+  per batch"). Every (arena, class) queue carries a byte budget
+  (`FASTALLOC_R01_PENDING_KB`); a publisher that pushes the queue past it
+  drains the queue under a try-lock, so remote memory never strands past one
+  budget. The accounting is exact at quiescence: bytes are added before the
+  CAS that links a batch (a drainer that exchanges the head before the link
+  cannot take it) and subtracted by the drainer for exactly the blocks it
+  took. Extra memory: one `uint64` per (arena, class) = 64 KB.
+- **R02 - bounded transfer cache (ADR-006).** For the 16 hot classes
+  (block sizes 16-256 B) each arena holds a 128-slot array of free blocks,
+  guarded by the class lock. The TLS overflow flush parks up to the free room
+  with no slab work; a refill takes from the transfer cache (this arena first,
+  then a foreign arena under the try-lock of the cross-arena steal) before
+  any slab walk. A refill served entirely by the transfer cache halves the
+  next refill target (the arena had idle capacity); any other outcome keeps
+  the doubling ramp. `PurgePageCache` drains the transfer caches so their
+  slabs can empty. Bound: 16 x 16 x 128 pointers = 256 KB; at most 8 MiB of
+  blocks parked process-wide.
+- **R05 - time-based span decay (ADR-003).** The page bins are LIFO, so their
+  tails are the spans parked longest ago. A sweep releases the oldest
+  `floor(cached * elapsed / interval)` spans of every bin and all of them
+  once a full interval has elapsed (`FASTALLOC_R05_DECAY_MS`). Sweeps run on
+  page-cache traffic once a quarter interval has passed (one sweeper at a
+  time) and on the explicit hook, which ignores the cadence. The clock is the
+  steady clock or a manual reading a test installed; a clock that went
+  backwards rolls the last-sweep reading back and releases nothing. The
+  retention caps of the default design still apply; an explicit purge still
+  releases everything.
+- **R10 - coalesced release (ADR-004).** On release (purge or decay sweep)
+  the spans of one bin are sorted by address and adjacent spans of one pool
+  chunk (`OSMemory::SamePoolChunk`) are released as one run with a single
+  `madvise(MADV_DONTNEED)`. Direct mappings keep the per-span path because
+  each keeps its header page; Windows keeps the per-span path (reservation
+  boundaries). The dry-run hook walks and counts identically but performs no
+  OS call (the spans leave the cache either way, as libpas' dry run consumes
+  its log). `FASTALLOC_R10_MERGE=0` restores one call per span.
+- **R12 - bounded quarantine (ADR-002, diagnostic).** In a Release build with
+  `FASTALLOC_QUARANTINE`, `TLSCache::DeallocateBlock` stamps the block FREE
+  (so a second free is rejected at once), poisons it and parks it in a
+  per-thread FIFO bounded by `FASTALLOC_QUARANTINE_SLOTS` entries and
+  `FASTALLOC_QUARANTINE_KB` bytes; the oldest entry leaves when a newer free
+  needs room, its poison is verified (a write through a dangling pointer
+  during the wait is reported) and it is linked into its bin. Thread exit and
+  `fast_alloc_purge_thread_cache()` drain the ring first. Tests that pin
+  recycling routing call `DrainQuarantineForTest()` first. Extra memory: 4 KB
+  of ring per thread plus the delayed blocks (<= 256 x 8 KB).
+- **R04** is exercised by `ConcurrencyTest.*RetiredCache*` (31/32/33 retired
+  caches around the 32-slot pool limit, with the pool event counters armed by
+  a test hook): every retiring cache is parked or released exactly once, the
+  pool never exceeds 32, and a recycled cache serves its new owner from
+  clean state. **R09** is the `boundary_sweep` scenario of
+  `bench_experiments` (requests around class, page, 2-MiB span and 4-MiB
+  chunk boundaries: cost, class rounding waste, pool backing, span
+  allocations, RSS delta).

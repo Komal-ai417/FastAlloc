@@ -6,6 +6,11 @@
 #include <array>
 #include <cstdint>
 
+#if FASTALLOC_EXPERIMENT_R02_ENABLED || FASTALLOC_QUARANTINE_ACTIVE ||                             \
+    FASTALLOC_EXPERIMENT_R02B_ENABLED
+#include "experiments.h"
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -108,6 +113,14 @@ public:
         }
         block->canary = free_stamp_;
 #endif
+#if FASTALLOC_QUARANTINE_ACTIVE
+        // R12: the block carries the FREE stamp already, so a second
+        // free while it waits is rejected above. It waits in this thread's
+        // bounded quarantine and rejoins a free list only when it leaves
+        // (delayed reuse); with the quarantine disabled it links at once.
+        if (QuarantinePush(class_index, block))
+            return true;
+#endif
         CacheBin& bin = bins_[class_index];
         if (FAST_UNLIKELY(bin.head == block)) {
             // Unreachable for a block that passed the state check, because
@@ -118,14 +131,7 @@ public:
                                "class");
             return false;
         }
-        block->next = bin.head;
-        bin.head = block;
-        bin.count++;
-
-        if (FAST_UNLIKELY(bin.count >= CACHE_LIMITS[class_index])) {
-            DeallocateBlockSlow(class_index);
-        }
-        return true;
+        return LinkFreeBlockIntoBin(class_index, block);
     }
 
     void DeallocateBlockSlow(std::size_t class_index);
@@ -140,6 +146,27 @@ public:
 
     // Diagnostic pointer scan: inspect bin and large-cache heads for pointers in [lo, hi).
     std::size_t AuditPointers(const void* lo, const void* hi) const;
+
+    // This thread's per-class TLS bin counts (section-15 tools hook).
+    [[nodiscard]] std::size_t BinCountsForTest(std::uint32_t* counts, std::size_t max) const;
+
+#if FASTALLOC_EXPERIMENT_R02_ENABLED
+    // Next refill batch size of this thread's bin (R02 test hook).
+    [[nodiscard]] std::uint32_t RefillTargetForTest(std::size_t class_index) const {
+        return bins_[class_index].next_refill;
+    }
+#endif
+#if FASTALLOC_EXPERIMENT_R02B_ENABLED
+    // Arena this thread's cache serves from (R02B test hook): the CPU
+    // selection is visible to tests without exposing TLSCache internals.
+    [[nodiscard]] std::uint32_t ArenaIndexForTest() const { return arena_index_; }
+#endif
+
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // Entries and bytes waiting in this thread's quarantine (R12 test hook).
+    [[nodiscard]] std::size_t QuarantineCountForTest() const { return quarantine_count_; }
+    [[nodiscard]] std::size_t QuarantineBytesForTest() const { return quarantine_bytes_; }
+#endif
 
     // ------------------------------------------------------------------
     // Hot-path statistics batching.
@@ -183,6 +210,43 @@ public:
 
 private:
     TLSCache();
+
+    // Links an already-FREE-stamped block into its bin (the TLS LIFO) and
+    // runs the overflow flush when the bin reaches its limit. The liveness
+    // check is the caller's.
+    inline bool LinkFreeBlockIntoBin(std::size_t class_index, FreeBlock* block) {
+        CacheBin& bin = bins_[class_index];
+        block->next = bin.head;
+        bin.head = block;
+        bin.count++;
+        if (FAST_UNLIKELY(bin.count >= CACHE_LIMITS[class_index])) {
+            DeallocateBlockSlow(class_index);
+        }
+        return true;
+    }
+
+#if FASTALLOC_QUARANTINE_ACTIVE
+    // R12: bounded FIFO of freed small blocks, per thread. An entry waits until
+    // a newer free evicts it (both limits apply: entries and bytes). Bounds:
+    // kR12Capacity pointers of state, at most min(slots, bytes) of delayed
+    // blocks per thread (defaults: 256 entries / 64 KiB).
+    struct QuarantineEntry {
+        FreeBlock* block;
+        std::size_t bytes;
+    };
+    // True if the block was queued; false if the quarantine is disabled.
+    bool QuarantinePush(std::size_t class_index, FreeBlock* block);
+    // Oldest entry out: poison verified, then linked into its bin.
+    void QuarantineEvictOne();
+    // Every entry out (thread exit, purge of this thread's cache).
+    void QuarantineDrain();
+
+    static constexpr std::size_t kQuarantineCapacity = experiments::kR12Capacity;
+    std::array<QuarantineEntry, kQuarantineCapacity> quarantine_{};
+    std::size_t quarantine_head_{0}; // next slot to write
+    std::size_t quarantine_count_{0};
+    std::size_t quarantine_bytes_{0};
+#endif
 
     // ------------------------------------------------------------------
     // CacheBin: head + count + adaptive refill sizing.
